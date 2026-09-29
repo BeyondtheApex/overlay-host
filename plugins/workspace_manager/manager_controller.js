@@ -1,0 +1,160 @@
+(function (global) {
+  const {useCallback, useEffect, useMemo, useState} = React;
+
+  function message(error) { return String(error && (error.message || error) || error); }
+
+  function useManagerController(api) {
+    const [workspaces, setWorkspaces] = useState([]);
+    const [packages, setPackages] = useState([]);
+    const [scripts, setScripts] = useState([]);
+    const [nativePlugins, setNativePlugins] = useState([]);
+    const [settings, setSettings] = useState({maxFrameRate: 60, excludeFromCapture: false});
+    const [profiles, setProfiles] = useState({profiles: []});
+    const [profileForm, setProfileForm] = useState({id: '', name: ''});
+    const [panel, setPanel] = useState('browser');
+    const [selected, setSelected] = useState({workspace: 0, tab: 0});
+    const [workspaceName, setWorkspaceName] = useState('');
+    const [address, setAddress] = useState('');
+    const [packageForm, setPackageForm] = useState({source: '', id: '', version: '', kind: 'script'});
+    const [error, setError] = useState('');
+    const [busy, setBusy] = useState(false);
+
+    const refresh = useCallback(async () => {
+      try {
+        const next = await api.load();
+        setWorkspaces(next.workspaces);
+        setPackages(next.packages);
+        setScripts(next.scripts);
+        setNativePlugins(next.nativePlugins);
+        setSettings(next.settings);
+        setProfiles(next.profiles);
+        setSelected(current => {
+          const workspace = next.workspaces.find(item => item.id === next.session.activeWorkspace) || next.workspaces[0];
+          if (!workspace) return {workspace: 0, tab: 0};
+          const tab = current.workspace === workspace.id && (workspace.tabs || []).some(item => item.id === current.tab)
+            ? current.tab : (workspace.activeTab || (workspace.tabs || [])[0]?.id || 0);
+          return {workspace: workspace.id, tab};
+        });
+        setError('');
+      } catch (e) { setError(message(e)); }
+    }, [api]);
+
+    useEffect(() => { refresh(); }, [refresh]);
+
+    const active = useMemo(
+      () => workspaces.find(item => item.id === selected.workspace) || workspaces[0],
+      [workspaces, selected.workspace]
+    );
+    const activeTab = active && (active.tabs || []).find(item => item.id === selected.tab);
+    useEffect(() => { setAddress(activeTab ? activeTab.url : ''); }, [activeTab && activeTab.id, activeTab && activeTab.url]);
+    useEffect(() => {
+      api.showPage(panel === 'browser' && activeTab ? activeTab.page : 0).catch(e => setError(message(e)));
+      if (panel === 'browser' && activeTab && !activeTab.page)
+        api.selectTab(active.id, activeTab.id).then(refresh).catch(e => setError(message(e)));
+    }, [active && active.id, activeTab && activeTab.id, activeTab && activeTab.page, api, panel, refresh]);
+
+    const run = useCallback(async action => {
+      try { return await action(); }
+      catch (e) { setError(message(e)); return undefined; }
+    }, []);
+
+    const selectTab = useCallback((workspace, tab) => run(async () => {
+      await api.selectTab(workspace, tab);
+      setSelected({workspace, tab});
+      await refresh();
+    }), [api, refresh, run]);
+
+    const selectWorkspace = useCallback(space => {
+      const tab = space.activeTab || (space.tabs || [])[0]?.id;
+      return tab ? selectTab(space.id, tab) : run(async () => {
+        await api.selectWorkspace(space.id);
+        setSelected({workspace: space.id, tab: 0});
+        await refresh();
+      });
+    }, [api, refresh, run, selectTab]);
+
+    const selectProfile = useCallback(id => run(async () => {
+      setProfiles(await api.selectProfile(id));
+    }), [api, run]);
+    const createProfile = useCallback(() => run(async () => {
+      setProfiles(await api.createProfile(profileForm.id.trim(), profileForm.name.trim()));
+      setProfileForm({id: '', name: ''});
+    }), [api, profileForm, run]);
+
+    const createWorkspace = useCallback(event => run(async () => {
+      event && event.preventDefault();
+      if (!workspaceName.trim()) return;
+      await api.createWorkspace(workspaceName.trim());
+      setWorkspaceName('');
+      await refresh();
+    }), [api, refresh, run, workspaceName]);
+
+    const navigate = useCallback(event => run(async () => {
+      event && event.preventDefault();
+      if (!active || !address.trim()) return;
+      if (!activeTab) {
+        const result = await api.createTab(active.id, address.trim());
+        setSelected({workspace: active.id, tab: result.tab});
+      } else await api.navigate(activeTab.id, address.trim());
+      await refresh();
+    }), [active, activeTab, address, api, refresh, run]);
+
+    const createTab = useCallback(() => run(async () => {
+      if (!active) return;
+      const result = await api.createTab(active.id, 'about:blank');
+      setSelected({workspace: active.id, tab: result.tab});
+      await refresh();
+    }), [active, api, refresh, run]);
+
+    const tabCommand = useCallback(command => {
+      if (activeTab) return run(() => api.tabCommand(command, activeTab.id).then(refresh));
+      return Promise.resolve();
+    }, [activeTab, api, refresh, run]);
+
+    const removeWorkspace = useCallback(id => run(() => api.removeWorkspace(id).then(refresh)), [api, refresh, run]);
+    const closeTab = useCallback(id => run(() => api.closeTab(id).then(refresh)), [api, refresh, run]);
+    const togglePackage = useCallback(item => run(() => api.togglePackage(item).then(refresh)), [api, refresh, run]);
+    const removePackage = useCallback(item => run(() => api.removePackage(item).then(refresh)), [api, refresh, run]);
+
+    const installPackage = useCallback(link => run(async () => {
+      if (!packageForm.source || !packageForm.id || !packageForm.version) return;
+      setBusy(true);
+      try {
+        await api.installPackage(packageForm, link);
+        setPackageForm({source: '', id: '', version: '', kind: packageForm.kind});
+        await refresh();
+      } finally { setBusy(false); }
+    }), [api, packageForm, refresh, run]);
+
+    const updatePackage = useCallback(() => run(async () => {
+      if (!packageForm.source || !packageForm.id || !packageForm.version) return;
+      setBusy(true);
+      try {
+        await api.updatePackage(packageForm);
+        await refresh();
+      } finally { setBusy(false); }
+    }), [api, packageForm, refresh, run]);
+
+    const saveSettings = useCallback(() => run(async () => {
+      const maxFrameRate = Number(settings.maxFrameRate);
+      if (!Number.isInteger(maxFrameRate)) throw new Error('Maximum frame rate must be a whole number.');
+      if (maxFrameRate < 1 || maxFrameRate > 240)
+        throw new Error('Maximum frame rate must be between 1 and 240 FPS.');
+      const next = await api.updateSettings({
+        maxFrameRate,
+        excludeFromCapture: Boolean(settings.excludeFromCapture)
+      });
+      setSettings(next || {maxFrameRate, excludeFromCapture: Boolean(settings.excludeFromCapture)});
+    }), [api, run, settings]);
+
+    return {
+      active, activeTab, address, busy, closeTab, createWorkspace, error, installPackage,
+      nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, scripts, selectTab,
+      selectWorkspace, selected, setAddress, setPackageForm, setWorkspaceName, tabCommand, createTab,
+      setPanel, setSettings, togglePackage, updatePackage, workspaceName, workspaces, settings,
+      profiles, profileForm, setProfileForm, selectProfile, createProfile
+    };
+  }
+
+  global.OverlayManagerController = {useManagerController};
+})(window);

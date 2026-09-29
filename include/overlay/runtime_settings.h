@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <string>
+
+namespace overlay {
+
+// Host-owned settings that affect the compositor rather than individual plugins.
+// Keep this deliberately small: every exposed value has an immediate runtime effect.
+class RuntimeSettings final {
+public:
+    struct Snapshot {
+        uint32_t max_frame_rate{60};
+        bool exclude_from_capture{false};
+    };
+
+    void set_path(std::filesystem::path path);
+    bool load(std::string* error);
+    Snapshot snapshot() const;
+    bool update_max_frame_rate(uint32_t max_frame_rate, std::string* error);
+    bool update_exclude_from_capture(bool enabled, std::string* error);
+    bool update(Snapshot settings, std::string* error);
+
+private:
+    bool save_locked(std::string* error) const;
+
+    mutable std::mutex mutex_;
+    std::filesystem::path path_;
+    Snapshot settings_;
+    bool load_failed_{};
+};
+
+} // namespace overlay

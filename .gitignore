@@ -1,0 +1,12 @@
+build/
+build_cef/
+build_cef_release/
+data/
+third_party/
+.tmp-react/
+
+# Local build/bootstrap helpers
+build_local.bat
+build_manual.bat
+test_vs.bat
+build_cef_release/

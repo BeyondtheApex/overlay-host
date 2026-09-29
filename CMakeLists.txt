@@ -1,0 +1,206 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(overlay_host VERSION 0.1.0 LANGUAGES CXX)
+
+include(FetchContent)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "MSVC runtime" FORCE)
+endif()
+
+option(OVERLAY_BUILD_TESTS "Build core tests" ON)
+option(OVERLAY_BUILD_SAMPLE_PLUGIN "Build the native sample plugin" ON)
+option(OVERLAY_BUILD_HOST "Build the native host executable" ON)
+if(OVERLAY_BUILD_HOST AND NOT WIN32)
+    message(FATAL_ERROR "The host currently implements Windows + CEF + D3D12 only; no second platform is implemented")
+endif()
+
+if(WIN32 AND OVERLAY_BUILD_HOST)
+    set(CEF_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cef_binary_154.0.26+ge72305f+chromium-154.0.8037.58_windows64_minimal" CACHE PATH "CEF binary distribution root")
+    if(NOT IS_DIRECTORY "${CEF_ROOT}")
+        message(FATAL_ERROR "CEF_ROOT must point to the CEF binary distribution")
+    endif()
+    # The host is a normal in-process CEF executable. Bootstrap/installer mode
+    # requires a separate bootstrap.exe entry point and is not used here.
+    set(USE_SANDBOX OFF CACHE BOOL "Enable CEF sandbox" FORCE)
+    set(CMAKE_MODULE_PATH "${CEF_ROOT}/cmake" ${CMAKE_MODULE_PATH})
+    find_package(CEF REQUIRED)
+    add_subdirectory("${CEF_LIBCEF_DLL_WRAPPER_PATH}" "${CMAKE_BINARY_DIR}/libcef_dll_wrapper")
+
+    set(SLANG_RHI_BUILD_TESTS OFF CACHE BOOL "Build slang-rhi tests" FORCE)
+    set(SLANG_RHI_BUILD_TESTS_WITH_GLFW OFF CACHE BOOL "Build slang-rhi GLFW tests" FORCE)
+    set(SLANG_RHI_BUILD_EXAMPLES OFF CACHE BOOL "Build slang-rhi examples" FORCE)
+    set(SLANG_RHI_INSTALL OFF CACHE BOOL "Install slang-rhi" FORCE)
+    set(SLANG_RHI_ENABLE_D3D11 OFF CACHE BOOL "Enable slang-rhi D3D11 backend" FORCE)
+    set(SLANG_RHI_ENABLE_D3D12 ON CACHE BOOL "Enable slang-rhi D3D12 backend" FORCE)
+    set(SLANG_RHI_ENABLE_VULKAN OFF CACHE BOOL "Enable slang-rhi Vulkan backend" FORCE)
+    set(SLANG_RHI_ENABLE_CUDA OFF CACHE BOOL "Enable slang-rhi CUDA backend" FORCE)
+    set(SLANG_RHI_ENABLE_OPTIX OFF CACHE BOOL "Enable slang-rhi OptiX" FORCE)
+    set(SLANG_RHI_ENABLE_WGPU OFF CACHE BOOL "Enable slang-rhi WebGPU backend" FORCE)
+    set(SLANG_RHI_ENABLE_NVAPI OFF CACHE BOOL "Enable slang-rhi NVAPI" FORCE)
+    set(SLANG_RHI_ENABLE_AGILITY_SDK OFF CACHE BOOL "Enable slang-rhi Agility SDK" FORCE)
+    set(SLANG_RHI_FETCH_SLANG ON CACHE BOOL "Fetch Slang compiler/runtime" FORCE)
+    set(SLANG_RHI_FETCH_DXC ON CACHE BOOL "Fetch DXC for D3D12" FORCE)
+    FetchContent_Declare(slang_rhi
+        GIT_REPOSITORY https://github.com/shader-slang/slang-rhi.git
+        GIT_TAG 82c03494bed8e2d42d65555e33b30a18d3d8f071
+        GIT_SHALLOW FALSE
+    )
+    FetchContent_MakeAvailable(slang_rhi)
+endif()
+
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
+add_library(overlay_core STATIC
+    src/core/browser_profiles.cpp
+    src/platform/json_file.cpp
+    src/core/command_registry.cpp
+    src/core/event_bus.cpp
+    src/core/focus_controller.cpp
+    src/core/input_router.cpp
+    src/core/shared_buffer_manager.cpp
+    src/core/workspace_store.cpp
+    src/core/operation_manager.cpp
+    src/core/service_manager.cpp
+    src/core/plugin_catalog.cpp
+    src/core/script_plugin_manager.cpp
+    src/core/scene.cpp
+    src/core/plugin_manager.cpp
+    src/core/control_plane.cpp
+)
+
+target_include_directories(overlay_core PUBLIC include)
+target_link_libraries(overlay_core PUBLIC nlohmann_json::nlohmann_json)
+target_compile_definitions(overlay_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(overlay_core PRIVATE /EHsc)
+endif()
+
+if(WIN32)
+    target_sources(overlay_core PRIVATE
+        src/platform/win32/single_instance.cpp
+        src/platform/win32/host_paths.cpp
+        src/platform/win32/overlay_window.cpp
+        src/platform/win32/surface_window.cpp
+        src/platform/win32/window_capture_protection.cpp
+        src/platform/win32/direct_composition_output.cpp
+    )
+    target_sources(overlay_core PRIVATE src/render/render_core.cpp)
+    target_link_libraries(overlay_core PUBLIC user32 advapi32 shell32 ole32 imm32 dcomp dxgi d3d11 d3d12 slang-rhi)
+    target_include_directories(overlay_core PUBLIC "${slang_rhi_SOURCE_DIR}/include")
+else()
+    target_link_libraries(overlay_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+if(OVERLAY_BUILD_HOST)
+    add_executable(overlay_host
+        src/host/main.cpp
+        src/host/browser_workspace_controller.cpp
+        src/host/cef_scene_state.cpp
+        src/host/cef_input_adapter.cpp
+        src/host/desktop_input_bridge.cpp
+        src/host/input_coordinator.cpp
+        src/host/native_output_manager.cpp
+        src/host/runtime_settings.cpp
+        src/host/control_server.cpp
+    )
+    target_include_directories(overlay_host PRIVATE include)
+    target_link_libraries(overlay_host PRIVATE overlay_core)
+
+    if(WIN32)
+        add_dependencies(overlay_host overlay_sample_plugin)
+        add_library(overlay_cef STATIC src/host/cef_runtime.cpp)
+        target_include_directories(overlay_cef PUBLIC include "${CEF_INCLUDE_PATH}")
+        target_compile_definitions(overlay_cef PUBLIC OVERLAY_WITH_CEF=1 NOMINMAX WIN32_LEAN_AND_MEAN
+            ${CEF_COMPILER_DEFINES})
+        target_compile_options(overlay_cef PRIVATE /EHsc)
+        target_link_libraries(overlay_cef PUBLIC overlay_core libcef_dll_wrapper)
+        SET_EXECUTABLE_TARGET_PROPERTIES(overlay_host)
+        # CEF's helper appends /std:c++20 after CMake's standard flag. Keep that
+        # flag for its wrapper but never downgrade our own C++23 host sources.
+        get_target_property(host_options overlay_host COMPILE_OPTIONS)
+        string(REPLACE "/std:c++20" "" host_options "${host_options}")
+        set_property(TARGET overlay_host PROPERTY COMPILE_OPTIONS "${host_options}")
+        target_link_libraries(overlay_host PRIVATE overlay_cef)
+        target_compile_definitions(overlay_host PRIVATE OVERLAY_WITH_CEF=1)
+        target_include_directories(overlay_host PRIVATE "${CEF_INCLUDE_PATH}")
+        target_compile_options(overlay_host PRIVATE /EHsc)
+        target_compile_definitions(overlay_host PRIVATE _HAS_EXCEPTIONS=1 NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(overlay_host PRIVATE "${CEF_LIB_RELEASE}")
+        target_link_libraries(overlay_host PRIVATE delayimp crypt32 wintrust)
+        set_target_properties(overlay_host PROPERTIES WIN32_EXECUTABLE TRUE)
+        add_custom_command(TARGET overlay_host POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:overlay_sample_plugin>" "$<TARGET_FILE_DIR:overlay_host>/overlay_sample_plugin.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/sample/page.html" "$<TARGET_FILE_DIR:overlay_host>/page.html"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/script/plugin_runner.mjs" "$<TARGET_FILE_DIR:overlay_host>/plugin_runner.mjs"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/script_sample" "$<TARGET_FILE_DIR:overlay_host>/script_sample"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/workspace_manager" "$<TARGET_FILE_DIR:overlay_host>/workspace_manager"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/libcef.dll" "$<TARGET_FILE_DIR:overlay_host>/libcef.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/chrome_elf.dll" "$<TARGET_FILE_DIR:overlay_host>/chrome_elf.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_RESOURCE_DIR}/icudtl.dat" "$<TARGET_FILE_DIR:overlay_host>/icudtl.dat"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/v8_context_snapshot.bin" "$<TARGET_FILE_DIR:overlay_host>/v8_context_snapshot.bin"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CEF_RESOURCE_DIR}" "$<TARGET_FILE_DIR:overlay_host>/Resources"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_RESOURCE_DIR}/chrome_100_percent.pak" "$<TARGET_FILE_DIR:overlay_host>/chrome_100_percent.pak"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_RESOURCE_DIR}/chrome_200_percent.pak" "$<TARGET_FILE_DIR:overlay_host>/chrome_200_percent.pak"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_RESOURCE_DIR}/resources.pak" "$<TARGET_FILE_DIR:overlay_host>/resources.pak"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/d3dcompiler_47.dll" "$<TARGET_FILE_DIR:overlay_host>/d3dcompiler_47.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/dxcompiler.dll" "$<TARGET_FILE_DIR:overlay_host>/dxcompiler.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/dxil.dll" "$<TARGET_FILE_DIR:overlay_host>/dxil.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/vulkan-1.dll" "$<TARGET_FILE_DIR:overlay_host>/vulkan-1.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/vk_swiftshader.dll" "$<TARGET_FILE_DIR:overlay_host>/vk_swiftshader.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/vk_swiftshader_icd.json" "$<TARGET_FILE_DIR:overlay_host>/vk_swiftshader_icd.json"
+            COMMAND mt.exe -nologo -manifest "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win32/overlay_host.exe.manifest" -outputresource:"$<TARGET_FILE:overlay_host>"\;\#1
+        )
+    endif()
+
+    add_executable(overlay_cli src/host/cli_main.cpp)
+    target_link_libraries(overlay_cli PRIVATE nlohmann_json::nlohmann_json)
+    if(MSVC)
+        target_compile_options(overlay_cli PRIVATE /EHsc)
+    endif()
+    if(WIN32)
+        target_link_libraries(overlay_cli PRIVATE Ws2_32)
+    endif()
+endif()
+
+if(OVERLAY_BUILD_SAMPLE_PLUGIN)
+    add_library(overlay_sample_plugin SHARED plugins/sample/plugin.cpp)
+    target_include_directories(overlay_sample_plugin PRIVATE include)
+    set_target_properties(overlay_sample_plugin PROPERTIES PREFIX "")
+endif()
+
+if(OVERLAY_BUILD_TESTS)
+    enable_testing()
+    add_library(overlay_lifecycle_test_plugin SHARED tests/lifecycle_test_plugin.cpp)
+    target_include_directories(overlay_lifecycle_test_plugin PRIVATE include)
+    set_target_properties(overlay_lifecycle_test_plugin PROPERTIES PREFIX "")
+    if(MSVC)
+        target_compile_options(overlay_lifecycle_test_plugin PRIVATE /EHsc)
+    endif()
+    add_executable(overlay_core_tests tests/core_tests.cpp)
+    target_sources(overlay_core_tests PRIVATE src/host/runtime_settings.cpp)
+    target_include_directories(overlay_core_tests PRIVATE include)
+    target_link_libraries(overlay_core_tests PRIVATE overlay_core)
+    target_compile_definitions(overlay_core_tests PRIVATE OVERLAY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        OVERLAY_TEST_PLUGIN_PATH="$<TARGET_FILE:overlay_lifecycle_test_plugin>")
+    add_dependencies(overlay_core_tests overlay_lifecycle_test_plugin)
+    if(MSVC)
+        target_compile_options(overlay_core_tests PRIVATE /EHsc)
+    endif()
+    add_test(NAME overlay_core_tests COMMAND overlay_core_tests)
+    add_executable(overlay_storage_tests tests/storage_tests.cpp src/host/runtime_settings.cpp)
+    target_link_libraries(overlay_storage_tests PRIVATE overlay_core)
+    if(MSVC)
+        target_compile_options(overlay_storage_tests PRIVATE /EHsc)
+    endif()
+    add_test(NAME overlay_storage_tests COMMAND overlay_storage_tests)
+    set_tests_properties(overlay_storage_tests PROPERTIES TIMEOUT 30)
+endif()

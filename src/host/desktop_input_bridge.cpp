@@ -1,0 +1,122 @@
+#include <overlay/desktop_input_bridge.h>
+
+#include <windowsx.h>
+
+#include <algorithm>
+
+namespace overlay {
+
+DesktopInputBridge::DesktopInputBridge(ControlPlane& control_plane, CefRuntime& cef, InputCoordinator& input, platform::OverlayWindow& window,
+                                       ovl_id camera, ovl_id output, int origin_x, int origin_y,
+                                       uint32_t width, uint32_t height,
+                                       std::unordered_map<ovl_id, DomSnapshot>& dom_regions,
+                                       std::mutex& dom_regions_mutex,
+                                       std::unordered_map<ovl_id, std::pair<uint32_t, uint32_t>>& page_sizes,
+                                       std::unordered_map<ovl_id, ovl_id>& view_pages,
+                                       std::unordered_map<ovl_id, ovl_id>& surface_pages,
+                                       std::unordered_map<ovl_id, PopupSurface>& popup_surfaces)
+    : control_plane_(control_plane), cef_(cef), input_(input), window_(window), camera_(camera), output_(output),
+      origin_x_(origin_x), origin_y_(origin_y), width_(width), height_(height), dom_regions_(dom_regions),
+      dom_regions_mutex_(dom_regions_mutex), page_sizes_(page_sizes), view_pages_(view_pages), surface_pages_(surface_pages), popup_surfaces_(popup_surfaces) {}
+
+std::optional<ovl_id> DesktopInputBridge::page_for_view_locked(ovl_id view_id) const {
+    if (const auto direct = view_pages_.find(view_id); direct != view_pages_.end()) return direct->second;
+    return std::nullopt;
+}
+
+bool DesktopInputBridge::hit_test(int screen_x, int screen_y) const {
+    if (capture_.page) return true;
+    const int x = screen_x - origin_x_, y = screen_y - origin_y_;
+    if (x < 0 || y < 0 || x >= static_cast<int>(width_) || y >= static_cast<int>(height_)) return false;
+    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y), width_, height_, output_);
+    if (!hit) return false;
+    std::lock_guard lock(dom_regions_mutex_);
+    const auto page = page_for_view_locked(hit->view);
+    if (!page) return false;
+    if (const auto popup = popup_surfaces_.find(*page); popup != popup_surfaces_.end() && popup->second.view == hit->view) return true;
+    const auto found = dom_regions_.find(*page);
+    if (found == dom_regions_.end() || found->second.width <= 0.0f || found->second.height <= 0.0f) return true;
+    const float page_width = found->second.width;
+    const float page_height = found->second.height;
+    const float px = hit->u * page_width, py = hit->v * page_height;
+    const DomRegion* selected = nullptr;
+    for (const auto& region : compose_dom_regions(found->second)) {
+        if (!region.input_declared) continue;
+        if (px >= region.x && py >= region.y && px <= region.x + region.width &&
+            py <= region.y + region.height && (!selected || region.order >= selected->order)) selected = &region;
+    }
+    return !selected || selected->capture;
+}
+
+void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lparam) {
+    if (message == WM_CAPTURECHANGED) {
+        if (capture_.page) cef_.send_mouse_click(capture_.page, capture_.page_x, capture_.page_y, capture_.button, true, 1);
+        capture_ = {};
+        return;
+    }
+    POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    if (message == WM_MOUSEWHEEL) GetCursorPos(&point);
+    else { point.x += origin_x_; point.y += origin_y_; }
+    const int x = point.x - origin_x_, y = point.y - origin_y_;
+    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y), width_, height_, output_);
+    if (!hit && !capture_.page) return;
+    std::lock_guard lock(dom_regions_mutex_);
+    ovl_id page = capture_.page;
+    std::optional<PickResult> selected_hit = hit;
+    if (selected_hit) {
+        const auto view_page = page_for_view_locked(selected_hit->view);
+        if (!view_page) return;
+        page = *view_page;
+    }
+    const auto found = dom_regions_.find(page);
+    const auto size = page_sizes_.find(page);
+    if (found == dom_regions_.end() && size == page_sizes_.end()) return;
+    int page_x = capture_.page_x, page_y = capture_.page_y;
+    if (selected_hit) {
+        const auto popup = popup_surfaces_.find(page);
+        if (popup != popup_surfaces_.end() && popup->second.view == selected_hit->view) {
+            page_x = popup->second.x + static_cast<int>(selected_hit->u * popup->second.width);
+            page_y = popup->second.y + static_cast<int>(selected_hit->v * popup->second.height);
+        } else {
+            const float page_width = size != page_sizes_.end() ? static_cast<float>(size->second.first) : found->second.width;
+            const float page_height = size != page_sizes_.end() ? static_cast<float>(size->second.second) : found->second.height;
+            page_x = static_cast<int>(selected_hit->u * page_width);
+            page_y = static_cast<int>(selected_hit->v * page_height);
+        }
+    } else {
+        page_x += x - capture_.screen_x;
+        page_y += y - capture_.screen_y;
+    }
+    if (message == WM_MOUSEMOVE) cef_.send_mouse_move(page, page_x, page_y);
+    else if (message == WM_MOUSEWHEEL) cef_.send_mouse_wheel(page, page_x, page_y, 0, GET_WHEEL_DELTA_WPARAM(wparam));
+    else {
+        const int button = (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) ? 1 :
+            (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP) ? 2 : 0;
+        const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
+        const bool double_click = message == WM_LBUTTONDBLCLK;
+        const int click_count = up ? (capture_.page ? capture_.click_count : 1) : (double_click ? 2 : 1);
+        if (!up) {
+            input_.activate_overlay({output_, selected_hit ? selected_hit->view : 0, page, InputDomain::DesktopOverlay});
+            capture_ = {page, page_x, page_y, x, y, button, click_count};
+            SetCapture(static_cast<HWND>(window_.native_handle()));
+        } else if (capture_.page && capture_.button == button) {
+            capture_ = {};
+            ReleaseCapture();
+        }
+        cef_.send_mouse_move(page, page_x, page_y);
+        cef_.send_mouse_click(page, page_x, page_y, button, up, click_count);
+    }
+    if (capture_.page) {
+        capture_.page_x = page_x;
+        capture_.page_y = page_y;
+        capture_.screen_x = x;
+        capture_.screen_y = y;
+    }
+}
+
+void DesktopInputBridge::install() {
+    window_.set_hit_test_callback([this](int x, int y) { return hit_test(x, y); });
+    window_.set_mouse_callback([this](uint32_t message, uintptr_t wparam, intptr_t lparam) { mouse(message, wparam, lparam); });
+}
+
+} // namespace overlay

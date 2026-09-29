@@ -1,0 +1,123 @@
+#pragma once
+
+#include <overlay/browser_profiles.h>
+
+#include <cstdint>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(OVERLAY_WITH_CEF)
+#include <include/cef_app.h>
+#include <include/cef_client.h>
+#endif
+
+namespace overlay {
+
+struct CefAcceleratedFrame {
+    int64_t browser_id{};
+    uint32_t width{};
+    uint32_t height{};
+    uint32_t element_type{};
+    void* shared_texture_handle{};
+    uint32_t format{};
+    uint64_t sequence{};
+};
+
+using CefFrameCallback = std::function<void(const CefAcceleratedFrame&)>;
+using CefDomRegionsCallback = std::function<void(int64_t, const std::string&)>;
+using CefKeyboardFocusCallback = std::function<void(int64_t, bool)>;
+using CefImeRangeCallback = std::function<void(int64_t, int, int, int, int)>;
+using CefPopupCallback = std::function<void(int64_t, bool, int, int, uint32_t, uint32_t)>;
+using CefHostCallCallback = std::function<std::string(int64_t, const std::string&, const std::string&)>;
+using CefHostApiPolicy = std::function<bool(const std::string&)>;
+using CefNavigationCallback = std::function<void(int64_t, const std::string&, const std::string&, bool, const std::string&)>;
+
+class CefRuntime final {
+public:
+    struct PageStatus {
+        int64_t page_id{};
+        int64_t browser_id{};
+        bool browser_created{};
+        bool loading{};
+        bool devtools{};
+        bool renderer_crashed{};
+        std::string url;
+    };
+    CefRuntime();
+    ~CefRuntime();
+
+    CefRuntime(const CefRuntime&) = delete;
+    CefRuntime& operator=(const CefRuntime&) = delete;
+
+    static int execute_process(int argc, char** argv);
+    // Applies to subsequently created Pages and, once CEF is initialized, to
+    // every live windowless browser.
+    void set_windowless_frame_rate(uint32_t frame_rate);
+    void set_navigation_callback(CefNavigationCallback callback);
+    uint32_t windowless_frame_rate() const { return windowless_frame_rate_; }
+    bool set_capture_protection(bool enabled, std::string* error = nullptr);
+    bool initialize(const BrowserStoragePaths& storage, std::string* error);
+    bool create_page(const std::string& url, uint32_t width, uint32_t height,
+                     CefFrameCallback callback, CefDomRegionsCallback dom_callback,
+                     CefKeyboardFocusCallback focus_callback, CefImeRangeCallback ime_range_callback,
+                     CefPopupCallback popup_callback,
+                     int64_t* page_id, std::string* error, bool expose_host_api = false,
+                     CefHostCallCallback host_call = {}, CefHostApiPolicy host_api_policy = {});
+    bool send_mouse_move(int64_t page_id, int x, int y, bool leave = false);
+    bool send_mouse_click(int64_t page_id, int x, int y, int button, bool mouse_up, int click_count = 1);
+    bool send_mouse_wheel(int64_t page_id, int x, int y, int delta_x, int delta_y);
+    bool set_focus(int64_t page_id, bool focused);
+    bool send_key_event(int64_t page_id, uint32_t virtual_key, uint32_t scan_code,
+                        bool key_up, uint32_t modifiers, uint32_t character = 0);
+    bool send_ime_composition(int64_t page_id, const std::string& text,
+                              int selection_start, int selection_end, bool commit);
+    bool cancel_ime_composition(int64_t page_id);
+    bool resize_page(int64_t page_id, uint32_t width, uint32_t height);
+    bool set_page_visible(int64_t page_id, bool visible);
+    bool request_frame(int64_t page_id);
+    bool navigate_page(int64_t page_id, const std::string& url);
+    bool go_back(int64_t page_id);
+    bool go_forward(int64_t page_id);
+    bool reload_page(int64_t page_id, bool ignore_cache = false);
+    bool show_devtools(int64_t page_id, std::string* error = nullptr);
+    bool close_devtools(int64_t page_id, std::string* error = nullptr);
+    bool query_page(int64_t page_id, PageStatus* status, std::string* error = nullptr) const;
+    bool close_page(int64_t page_id, std::string* error = nullptr);
+    void close_all_pages();
+    void pump();
+    void shutdown();
+    void send_host_response(int64_t page_id, const std::string& payload);
+    bool initialized() const { return initialized_; }
+
+private:
+#if defined(OVERLAY_WITH_CEF)
+    class App;
+    class Client;
+    CefRefPtr<App> app_;
+    std::vector<CefRefPtr<Client>> clients_;
+    CefRefPtr<CefRequestContext> host_context_;
+    CefRefPtr<CefRequestContext> browser_context_;
+    void remove_client(Client* client);
+    bool enqueue_host_call(std::function<void()> task);
+    std::mutex host_calls_mutex_;
+    std::condition_variable host_calls_ready_;
+    std::deque<std::function<void()>> host_calls_;
+    std::thread host_call_worker_;
+    bool host_calls_stopping_{false};
+#endif
+    std::vector<void*> devtools_windows_;
+    bool initialized_{false};
+    uint32_t windowless_frame_rate_{60};
+    bool capture_protected_{false};
+    CefNavigationCallback navigation_callback_;
+    uint64_t frame_sequence_{1};
+    int64_t next_page_id_{1};
+};
+
+}

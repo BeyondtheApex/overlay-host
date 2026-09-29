@@ -1,0 +1,6 @@
+{
+  "id": "workspace-manager",
+  "version": "0.1.0",
+  "kind": "script",
+  "entry": "plugin.mts"
+}

@@ -1,0 +1,269 @@
+#include <overlay/overlay_window.h>
+#include <overlay/window_capture_protection.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <windowsx.h>
+#include <hidusage.h>
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+
+namespace {
+
+constexpr wchar_t kWindowClass[] = L"OverlayHost.SurfaceWindow";
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    auto* owner = reinterpret_cast<overlay::platform::OverlayWindow*>(
+        GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+        owner = static_cast<overlay::platform::OverlayWindow*>(create->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(owner));
+    }
+    if (owner) return static_cast<LRESULT>(owner->handle_message(window, message, wparam, lparam));
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+bool register_class(HINSTANCE instance) {
+    static bool registered = false;
+    if (registered) return true;
+    WNDCLASSEXW descriptor{sizeof(WNDCLASSEXW)};
+    descriptor.hInstance = instance;
+    descriptor.lpfnWndProc = window_proc;
+    descriptor.lpszClassName = kWindowClass;
+    descriptor.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    descriptor.hbrBackground = nullptr;
+    registered = RegisterClassExW(&descriptor) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    return registered;
+}
+
+}
+#endif
+
+namespace overlay::platform {
+
+OverlayWindow::~OverlayWindow() { destroy(); }
+
+bool OverlayWindow::create(const wchar_t* title, int x, int y, int width, int height) {
+#if defined(_WIN32)
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    if (!register_class(instance)) return false;
+    HWND window = CreateWindowExW(
+        // Do not set WS_EX_TRANSPARENT here.  That style makes the HWND
+        // effectively skip hit testing before our per-DOM WM_NCHITTEST
+        // policy can decide whether this point is captured or passed through.
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED |
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        kWindowClass, title, WS_POPUP,
+        x, y, width, height, nullptr, nullptr, instance, this);
+    if (!window) return false;
+    window_ = window;
+    should_close_ = false;
+    // Keep the DirectComposition surface fully opaque to the compositor.
+    SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+    RAWINPUTDEVICE devices[2]{};
+    devices[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
+    devices[0].usUsage = HID_USAGE_GENERIC_MOUSE;
+    devices[0].dwFlags = RIDEV_INPUTSINK;
+    devices[0].hwndTarget = window;
+    devices[1].usUsagePage = HID_USAGE_PAGE_GENERIC;
+    devices[1].usUsage = HID_USAGE_GENERIC_KEYBOARD;
+    devices[1].dwFlags = RIDEV_INPUTSINK;
+    devices[1].hwndTarget = window;
+    if (!RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE))) {
+        DestroyWindow(window);
+        window_ = nullptr;
+        return false;
+    }
+    return true;
+#else
+    (void)title; (void)x; (void)y; (void)width; (void)height;
+    return false;
+#endif
+}
+
+void OverlayWindow::destroy() {
+#if defined(_WIN32)
+    if (window_) {
+        RAWINPUTDEVICE devices[2]{};
+        devices[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
+        devices[0].usUsage = HID_USAGE_GENERIC_MOUSE;
+        devices[0].dwFlags = RIDEV_REMOVE;
+        devices[1].usUsagePage = HID_USAGE_PAGE_GENERIC;
+        devices[1].usUsage = HID_USAGE_GENERIC_KEYBOARD;
+        devices[1].dwFlags = RIDEV_REMOVE;
+        RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE));
+        DestroyWindow(static_cast<HWND>(window_));
+    }
+#endif
+    window_ = nullptr;
+    capture_protected_ = false;
+}
+
+std::vector<InputEvent> OverlayWindow::drain_input_events() {
+    std::lock_guard lock(input_mutex_);
+    std::vector<InputEvent> result;
+    result.swap(input_events_);
+    return result;
+}
+
+intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
+                                        uintptr_t wparam, intptr_t lparam) {
+#if defined(_WIN32)
+    try {
+    const HWND window = static_cast<HWND>(native_window);
+    switch (message) {
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+    case WM_NCHITTEST:
+        if (hit_test_callback_) {
+            POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (hit_test_callback_(point.x, point.y)) return HTCLIENT;
+        }
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_SETCURSOR:
+        return TRUE;
+    case WM_NCACTIVATE:
+        return FALSE;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_CAPTURECHANGED:
+        if (mouse_callback_) mouse_callback_(message, wparam, lparam);
+        return 0;
+    case WM_INPUT: {
+        UINT size = 0;
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &size,
+                            sizeof(RAWINPUTHEADER)) != 0 || size == 0) return 0;
+        std::vector<uint8_t> buffer(size);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, buffer.data(), &size,
+                            sizeof(RAWINPUTHEADER)) != size) return 0;
+        const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
+        InputEvent event{};
+        event.timestamp = GetTickCount64();
+        if (raw->header.dwType == RIM_TYPEMOUSE) {
+            const RAWMOUSE& mouse = raw->data.mouse;
+            event.kind = (mouse.usButtonFlags != 0 || mouse.usButtonData != 0)
+                ? (mouse.usButtonFlags & RI_MOUSE_WHEEL ? InputEventKind::MouseWheel : InputEventKind::MouseButton)
+                : InputEventKind::MouseMove;
+            event.flags = mouse.usButtonFlags;
+            event.code = mouse.usButtonData;
+            event.value_x = mouse.lLastX;
+            event.value_y = mouse.lLastY;
+        } else if (raw->header.dwType == RIM_TYPEKEYBOARD) {
+            const RAWKEYBOARD& keyboard = raw->data.keyboard;
+            event.kind = InputEventKind::Keyboard;
+            event.flags = keyboard.Flags;
+            event.code = keyboard.VKey;
+            event.value_x = keyboard.MakeCode;
+        }
+        {
+            std::lock_guard lock(input_mutex_);
+            constexpr size_t kMaxQueuedInputEvents = 4096;
+            if (input_events_.size() >= kMaxQueuedInputEvents) {
+                input_events_.erase(input_events_.begin(), input_events_.begin() + 1024);
+            }
+            input_events_.push_back(event);
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        should_close_ = true;
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+    } catch (const std::exception& exception) {
+        std::cerr << "overlay window callback failed: " << exception.what() << "\n";
+        return 0;
+    } catch (...) {
+        std::cerr << "overlay window callback failed with unknown exception\n";
+        return 0;
+    }
+#else
+    (void)native_window; (void)message; (void)wparam; (void)lparam;
+    return 0;
+#endif
+}
+
+void OverlayWindow::set_hit_test_callback(std::function<bool(int, int)> callback) {
+    hit_test_callback_ = std::move(callback);
+}
+
+void OverlayWindow::set_mouse_callback(std::function<void(uint32_t, uintptr_t, intptr_t)> callback) {
+    mouse_callback_ = std::move(callback);
+}
+
+void OverlayWindow::show() {
+#if defined(_WIN32)
+    if (window_) ShowWindow(static_cast<HWND>(window_), SW_SHOWNOACTIVATE);
+#endif
+}
+
+void OverlayWindow::hide() {
+#if defined(_WIN32)
+    if (window_) ShowWindow(static_cast<HWND>(window_), SW_HIDE);
+#endif
+}
+
+void OverlayWindow::resize(int x, int y, int width, int height) {
+#if defined(_WIN32)
+    if (window_) SetWindowPos(static_cast<HWND>(window_), HWND_TOPMOST, x, y, width, height,
+                              SWP_NOACTIVATE | SWP_SHOWWINDOW);
+#else
+    (void)x; (void)y; (void)width; (void)height;
+#endif
+}
+
+bool OverlayWindow::set_capture_protection(bool enabled, std::string* error) {
+    if (!window_) {
+        if (error) *error = "overlay window is not created";
+        return false;
+    }
+    if (!set_window_capture_protection(window_, enabled, error)) return false;
+    capture_protected_ = enabled;
+    return true;
+}
+
+void OverlayWindow::pump_messages() {
+#if defined(_WIN32)
+    update_mouse_passthrough();
+    MSG message;
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        if (message.message == WM_QUIT) should_close_ = true;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+#endif
+}
+
+void OverlayWindow::update_mouse_passthrough() {
+#if defined(_WIN32)
+    if (!window_ || !hit_test_callback_) return;
+    POINT point{};
+    if (!GetCursorPos(&point)) return;
+    const bool should_passthrough = !hit_test_callback_(point.x, point.y);
+    if (should_passthrough == mouse_passthrough_) return;
+    HWND window = static_cast<HWND>(window_);
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (should_passthrough) style |= WS_EX_TRANSPARENT;
+    else style &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    mouse_passthrough_ = should_passthrough;
+#endif
+}
+
+}

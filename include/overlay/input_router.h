@@ -1,0 +1,74 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace overlay {
+
+enum class RoutedInputKind : uint32_t { MouseMove = 1, MouseButton = 2, MouseWheel = 3, Keyboard = 4, Text = 5, ImeComposition = 6 };
+
+// This type deliberately contains no Win32/CEF types. Platform code translates
+// native messages at the boundary before they enter the shared router.
+struct RoutedInputEvent {
+    RoutedInputKind kind{};
+    uint32_t flags{};
+    uint32_t code{};
+    int32_t value_x{};
+    int32_t value_y{};
+    uint64_t timestamp{};
+    uint32_t modifiers{};
+    bool pressed{};
+};
+
+enum InputModifier : uint32_t {
+    InputModifierShift = 1u << 0,
+    InputModifierControl = 1u << 1,
+    InputModifierAlt = 1u << 2,
+    InputModifierMeta = 1u << 3,
+};
+
+struct InputDispatchResult {
+    bool consumed{}; // Consumption applies to host routing. Raw Input never suppresses another application.
+};
+
+class InputRouter final {
+public:
+    using RegistrationId = uint64_t;
+    using Handler = std::function<bool(const RoutedInputEvent&)>;
+
+    RegistrationId subscribe(uint32_t kind_mask, int32_t priority, bool consume, Handler handler);
+    RegistrationId register_hotkey(uint32_t virtual_key, uint32_t modifiers, int32_t priority,
+                                  bool consume, Handler handler);
+    bool has_hotkey_conflict(uint32_t virtual_key, uint32_t modifiers, int32_t priority) const;
+    bool unregister(RegistrationId id);
+    InputDispatchResult dispatch(RoutedInputEvent event);
+    size_t registration_count() const;
+
+private:
+    struct Registration {
+        RegistrationId id{};
+        uint32_t kind_mask{};
+        uint32_t virtual_key{};
+        uint32_t modifiers{};
+        int32_t priority{};
+        bool consume{};
+        bool hotkey{};
+        Handler handler;
+    };
+
+    uint32_t modifiers_locked() const;
+    mutable std::mutex mutex_;
+    RegistrationId next_id_{1};
+    std::unordered_set<uint32_t> pressed_keys_;
+    std::unordered_map<RegistrationId, Registration> registrations_;
+};
+
+constexpr uint32_t input_kind_mask(RoutedInputKind kind) {
+    return 1u << (static_cast<uint32_t>(kind) - 1u);
+}
+
+} // namespace overlay

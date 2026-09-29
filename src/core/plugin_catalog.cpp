@@ -1,0 +1,456 @@
+#include <overlay/plugin_catalog.h>
+#include <overlay/json_file.h>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <unordered_set>
+#include <vector>
+#include <system_error>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+namespace overlay {
+
+using nlohmann::json;
+
+namespace {
+
+bool valid_component(const std::string& value) {
+    const std::filesystem::path path(value);
+    return !value.empty() && value != "." && value != ".." && path.filename() == path;
+}
+
+bool extract_zip_archive(const std::filesystem::path& source, const std::filesystem::path& destination,
+                         std::string* error) {
+#if defined(_WIN32)
+    std::error_code ignored;
+    std::filesystem::create_directories(destination, ignored);
+    if (ignored) {
+        if (error) *error = "failed to create archive staging directory: " + ignored.message();
+        return false;
+    }
+    auto quote = [](std::wstring value) {
+        std::wstring result;
+        result.reserve(value.size() + 8);
+        for (const wchar_t character : value) {
+            if (character == L'\'') result += L"''";
+            else result += character;
+        }
+        return result;
+    };
+    const std::wstring command = L"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '" +
+        quote(std::filesystem::absolute(source).wstring()) + L"' -DestinationPath '" +
+        quote(std::filesystem::absolute(destination).wstring()) + L"' -Force\"";
+    if (_wsystem(command.c_str()) != 0) {
+        if (error) *error = "failed to extract ZIP archive";
+        std::filesystem::remove_all(destination, ignored);
+        return false;
+    }
+    return true;
+#else
+    (void)source; (void)destination;
+    if (error) *error = "ZIP package installation is currently implemented on Windows only";
+    return false;
+#endif
+}
+
+std::filesystem::path find_archive_package_root(const std::filesystem::path& staging, std::string* error) {
+    if (std::filesystem::exists(staging / "plugin.json")) return staging;
+    std::filesystem::path candidate;
+    for (const auto& entry : std::filesystem::directory_iterator(staging)) {
+        if (!entry.is_directory()) continue;
+        if (std::filesystem::exists(entry.path() / "plugin.json")) {
+            if (!candidate.empty()) {
+                if (error) *error = "ZIP package must contain one root plugin.json";
+                return {};
+            }
+            candidate = entry.path();
+        }
+    }
+    if (candidate.empty() && error) *error = "ZIP package does not contain plugin.json";
+    return candidate;
+}
+
+} // namespace
+
+PluginCatalog::PluginCatalog(PluginManager& native_plugins, ScriptPluginManager& script_plugins)
+    : native_plugins_(native_plugins), script_plugins_(script_plugins) {}
+
+void PluginCatalog::set_root(std::filesystem::path root) {
+    std::lock_guard lock(mutex_);
+    root_ = std::move(root);
+    std::error_code ignored;
+    std::filesystem::create_directories(root_ / "packages", ignored);
+    std::filesystem::create_directories(root_ / "data", ignored);
+    std::filesystem::create_directories(root_ / "cache", ignored);
+    native_plugins_.set_storage_root(root_);
+    std::string error;
+    load_registry(&error);
+    initialization_error_ = std::move(error);
+}
+
+std::string PluginCatalog::initialization_error() const {
+    std::lock_guard lock(mutex_);
+    return initialization_error_;
+}
+
+bool PluginCatalog::load_registry(std::string* error) {
+    registry_corrupt_ = false;
+    if (root_.empty()) return true;
+    const auto registry = root_ / "registry.json";
+    try {
+        json value;
+        if (!read_json_file(registry, value, error)) { registry_corrupt_ = true; return false; }
+        if (value.is_null()) { packages_.clear(); return true; }
+        if (value.at("version") != 1) throw std::runtime_error("unsupported plugin registry schema version");
+        std::vector<Package> loaded;
+        for (const auto& item : value.value("packages", json::array())) {
+            Package package;
+            package.id = item.at("id").get<std::string>();
+            package.version = item.at("version").get<std::string>();
+            package.kind = item.at("kind").get<std::string>();
+            if (!valid_component(package.id) || !valid_component(package.version)) {
+                throw std::runtime_error("plugin registry contains an invalid path component");
+            }
+            package.linked = item.value("linked", false);
+            package.path = package.linked ? std::filesystem::path(item.value("path", ""))
+                                          : root_ / "packages" / package.id / package.version;
+            if (package.path.empty()) throw std::runtime_error("linked plugin has no source path");
+            package.enabled = item.value("enabled", false);
+            if (package.kind != "native" && package.kind != "script") throw std::runtime_error("unsupported package kind");
+            loaded.push_back(std::move(package));
+        }
+        packages_ = std::move(loaded);
+        return true;
+    } catch (const std::exception& exception) {
+        registry_corrupt_ = true;
+        if (error) *error = "invalid plugin registry: " + std::string(exception.what());
+        return false;
+    }
+}
+
+bool PluginCatalog::save_registry(std::string* error) const {
+    if (root_.empty()) {
+        if (error) *error = "plugin catalog root is not configured";
+        return false;
+    }
+    if (registry_corrupt_) {
+        if (error) *error = "plugin registry is invalid; repair or replace it before writing";
+        return false;
+    }
+    try {
+        json packages = json::array();
+        for (const Package& package : packages_) packages.push_back({{"id", package.id}, {"version", package.version},
+            {"kind", package.kind}, {"enabled", package.enabled}, {"linked", package.linked},
+            {"path", package.path.string()}});
+        return write_json_file(root_ / "registry.json", json{{"version", 1}, {"packages", packages}}, error);
+    } catch (const std::exception& exception) {
+        if (error) *error = "failed to save plugin registry: " + std::string(exception.what());
+        return false;
+    }
+}
+
+bool PluginCatalog::activate(Package& package, std::string* error) {
+    if (package.kind == "native") return native_plugins_.load(package.path, package.id, package.version, error);
+    return script_plugins_.load(package.path, package.id, package.version, error);
+}
+
+bool PluginCatalog::deactivate(const std::string& id, std::string* error) {
+    const auto native_ids = native_plugins_.list();
+    if (std::find(native_ids.begin(), native_ids.end(), id) != native_ids.end()) {
+        return native_plugins_.stop(id, error);
+    }
+    const auto script_ids = script_plugins_.list();
+    if (std::find(script_ids.begin(), script_ids.end(), id) != script_ids.end()) {
+        return script_plugins_.stop(id, error);
+    }
+    return true;
+}
+
+bool PluginCatalog::install(const std::filesystem::path& source, std::string id, std::string version,
+                            std::string kind, bool enable, std::string* error) {
+    std::lock_guard lock(mutex_);
+    if (std::filesystem::is_regular_file(source) && source.extension() == ".zip") {
+        if (root_.empty() || !valid_component(id) || !valid_component(version) ||
+            (kind != "native" && kind != "script")) {
+            if (error) *error = "invalid ZIP plugin package";
+            return false;
+        }
+        const auto staging = root_ / ".staging" / id / version;
+        std::error_code ignored;
+        std::filesystem::remove_all(staging, ignored);
+        if (!extract_zip_archive(source, staging, error)) return false;
+        const auto package_root = find_archive_package_root(staging, error);
+        if (package_root.empty()) {
+            std::filesystem::remove_all(staging, ignored);
+            return false;
+        }
+        const bool installed = install_locked(package_root, std::move(id), std::move(version),
+                                               std::move(kind), enable, false, error);
+        std::filesystem::remove_all(staging, ignored);
+        return installed;
+    }
+    return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, false, error);
+}
+
+bool PluginCatalog::link(const std::filesystem::path& source, std::string id, std::string version,
+                         std::string kind, bool enable, std::string* error) {
+    std::lock_guard lock(mutex_);
+    return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, true, error);
+}
+
+bool PluginCatalog::install_locked(const std::filesystem::path& source, std::string id, std::string version,
+                                   std::string kind, bool enable, bool linked, std::string* error) {
+    if (root_.empty() || !valid_component(id) || !valid_component(version) || (kind != "native" && kind != "script") ||
+        !std::filesystem::is_directory(source) || !std::filesystem::exists(source / "plugin.json")) {
+        if (error) *error = linked ? "invalid development link package" : "invalid directory plugin package";
+        return false;
+    }
+    const auto destination = root_ / "packages" / id / version;
+    auto staging = destination;
+    staging += linked ? ".linking" : ".installing";
+    if ((!linked && (std::filesystem::exists(destination) || std::filesystem::exists(staging))) ||
+        (linked && std::any_of(packages_.begin(), packages_.end(), [&](const Package& package) {
+            return package.id == id && package.version == version;
+        }))) {
+        if (error) *error = "plugin version is already installed";
+        return false;
+    }
+    if (!linked) {
+        try {
+            std::filesystem::create_directories(destination.parent_path());
+            std::filesystem::copy(source, staging, std::filesystem::copy_options::recursive);
+            std::filesystem::rename(staging, destination);
+        } catch (const std::exception& exception) {
+            std::error_code ignored;
+            std::filesystem::remove_all(staging, ignored);
+            if (error) *error = "package copy failed: " + std::string(exception.what());
+            return false;
+        }
+    }
+    const auto packages_before = packages_;
+    Package package{std::move(id), std::move(version), std::move(kind), linked ? source : destination, false, linked};
+    packages_.push_back(package);
+    if (enable) {
+        const size_t new_index = packages_.size() - 1;
+        size_t previous_index = packages_.size();
+        for (size_t index = 0; index < new_index; ++index) {
+            if (packages_[index].id == packages_[new_index].id && packages_[index].enabled) {
+                previous_index = index;
+                break;
+            }
+        }
+        if (previous_index != packages_.size()) {
+            std::string stop_error;
+            if (!deactivate(packages_[new_index].id, &stop_error)) {
+                packages_.pop_back();
+                if (!linked) { std::error_code ignored; std::filesystem::remove_all(destination, ignored); }
+                if (error) *error = stop_error;
+                return false;
+            }
+            packages_[previous_index].enabled = false;
+        }
+        std::string activation_error;
+        if (!activate(packages_[new_index], &activation_error)) {
+            bool restored = false;
+            std::string recovery_error;
+            if (previous_index != packages_.size()) {
+                restored = activate(packages_[previous_index], &recovery_error);
+                packages_[previous_index].enabled = restored;
+            }
+            packages_[new_index].enabled = false;
+            std::string save_error;
+            save_registry(&save_error);
+            if (error) {
+                *error = activation_error;
+                if (previous_index != packages_.size()) {
+                    *error += restored ? "; previous version restored" : "; previous version stopped; recovery failed: " + recovery_error;
+                }
+                if (!save_error.empty()) *error += "; failed to persist state: " + save_error;
+            }
+            return false;
+        }
+        packages_[new_index].enabled = true;
+    }
+    if (save_registry(error)) return true;
+    if (enable) {
+        std::string recovery_error;
+        if (!deactivate(package.id, &recovery_error) && error)
+            *error += "; failed to stop new version: " + recovery_error;
+    }
+    packages_ = packages_before;
+    if (enable) {
+        auto previous = std::find_if(packages_.begin(), packages_.end(),
+            [&](const Package& item) { return item.id == package.id && item.enabled; });
+        if (previous != packages_.end()) {
+            std::string recovery_error;
+            if (!activate(*previous, &recovery_error) && error)
+                *error += "; failed to restore previous version: " + recovery_error;
+        }
+    }
+    if (!linked) {
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(destination, cleanup_error);
+        if (cleanup_error && error) *error += "; failed to clean new package: " + cleanup_error.message();
+    }
+    return false;
+}
+
+bool PluginCatalog::enable(const std::string& id, const std::string& version, std::string* error) {
+    std::lock_guard lock(mutex_);
+    const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return package.id == id && (version.empty() || package.version == version);
+    });
+    if (found == packages_.end()) {
+        if (error) *error = "installed plugin version not found";
+        return false;
+    }
+    const auto packages_before = packages_;
+    const size_t selected_index = static_cast<size_t>(std::distance(packages_.begin(), found));
+    std::string stop_error;
+    if (!deactivate(id, &stop_error)) {
+        if (error) *error = stop_error;
+        return false;
+    }
+    for (Package& package : packages_) if (package.id == id) package.enabled = false;
+    if (!activate(packages_[selected_index], error)) {
+        packages_ = packages_before;
+        auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+            return package.id == id && package.enabled;
+        });
+        if (previous != packages_.end()) {
+            std::string recovery_error;
+            if (!activate(*previous, &recovery_error) && error) *error += "; failed to restore previous version: " + recovery_error;
+        }
+        return false;
+    }
+    packages_[selected_index].enabled = true;
+    if (save_registry(error)) return true;
+    std::string recovery_error;
+    if (!deactivate(id, &recovery_error) && error) *error += "; failed to stop selected version: " + recovery_error;
+    packages_ = packages_before;
+    auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return package.id == id && package.enabled;
+    });
+    if (previous != packages_.end() && !activate(*previous, &recovery_error) && error)
+        *error += "; failed to restore previous version: " + recovery_error;
+    return false;
+}
+
+bool PluginCatalog::disable(const std::string& id, std::string* error) {
+    std::lock_guard lock(mutex_);
+    auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return package.id == id && package.enabled;
+    });
+    if (std::none_of(packages_.begin(), packages_.end(), [&](const Package& package) { return package.id == id; })) {
+        if (error) *error = "installed plugin not found";
+        return false;
+    }
+    const auto previous_index = static_cast<size_t>(std::distance(packages_.begin(), previous));
+    std::string stop_error;
+    if (!deactivate(id, &stop_error)) {
+        if (error) *error = stop_error;
+        return false;
+    }
+    for (Package& package : packages_) if (package.id == id) package.enabled = false;
+    if (save_registry(error)) return true;
+    if (previous_index != packages_.size()) {
+        packages_[previous_index].enabled = true;
+        std::string recovery_error;
+        if (!activate(packages_[previous_index], &recovery_error) && error)
+            *error += "; failed to restore previous version: " + recovery_error;
+    }
+    return false;
+}
+
+bool PluginCatalog::remove(const std::string& id, const std::string& version, std::string* error) {
+    std::lock_guard lock(mutex_);
+    const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return package.id == id && (version.empty() || package.version == version);
+    });
+    if (found == packages_.end()) {
+        if (error) *error = "installed plugin version not found";
+        return false;
+    }
+    const Package removed = *found;
+    const size_t removed_index = static_cast<size_t>(std::distance(packages_.begin(), found));
+    if (removed.enabled) {
+        std::string stop_error;
+        if (!deactivate(id, &stop_error)) { if (error) *error = stop_error; return false; }
+    }
+    auto staged = removed.path;
+    staged += ".removing";
+    const auto restore_active = [&] {
+        if (!removed.enabled) return;
+        std::string recovery_error;
+        if (!activate(packages_[removed_index], &recovery_error) && error)
+            *error += "; failed to restore plugin: " + recovery_error;
+    };
+    if (!removed.linked) {
+        std::error_code move_error;
+        if (std::filesystem::exists(staged, move_error)) {
+            if (error) *error = "package removal staging path already exists";
+            restore_active();
+            return false;
+        }
+        std::filesystem::rename(removed.path, staged, move_error);
+        if (move_error) {
+            if (error) *error = "failed to stage package removal: " + move_error.message();
+            restore_active();
+            return false;
+        }
+    }
+    packages_.erase(packages_.begin() + removed_index);
+    if (!save_registry(error)) {
+        packages_.insert(packages_.begin() + removed_index, removed);
+        if (!removed.linked) {
+            std::error_code move_error;
+            std::filesystem::rename(staged, removed.path, move_error);
+            if (move_error && error) *error += "; failed to restore package files: " + move_error.message();
+        }
+        restore_active();
+        return false;
+    }
+    if (!removed.linked) {
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(staged, cleanup_error);
+        if (cleanup_error && error) *error = "plugin removed; failed to clean staged package: " + cleanup_error.message();
+    }
+    return true;
+}
+
+bool PluginCatalog::restore(std::string* error) {
+    std::lock_guard lock(mutex_);
+    for (Package& package : packages_) if (package.enabled) {
+        if (!std::filesystem::is_directory(package.path) || !std::filesystem::exists(package.path / "plugin.json") ||
+            !activate(package, error)) return false;
+    }
+    return true;
+}
+
+std::string PluginCatalog::to_json() const {
+    const auto native_ids = native_plugins_.list();
+    const auto script_ids = script_plugins_.list();
+    const std::unordered_set<std::string> active_native(native_ids.begin(), native_ids.end());
+    const std::unordered_set<std::string> active_script(script_ids.begin(), script_ids.end());
+    std::lock_guard lock(mutex_);
+    json value = json::array();
+    for (const Package& package : packages_) {
+        const bool active = package.enabled && (package.kind == "native"
+            ? active_native.contains(package.id)
+            : active_script.contains(package.id));
+        value.push_back({{"id", package.id}, {"version", package.version},
+            {"kind", package.kind}, {"enabled", package.enabled}, {"active", active},
+            {"linked", package.linked}, {"path", package.path.string()}});
+    }
+    return value.dump();
+}
+
+} // namespace overlay
