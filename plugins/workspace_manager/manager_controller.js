@@ -8,14 +8,19 @@
     const [packages, setPackages] = useState([]);
     const [scripts, setScripts] = useState([]);
     const [nativePlugins, setNativePlugins] = useState([]);
-    const [settings, setSettings] = useState({maxFrameRate: 60, excludeFromCapture: false});
+    const [settings, setSettings] = useState({maxFrameRate: 60, excludeFromCapture: false,
+      searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30, pluginIdleMinutes: 30});
     const [profiles, setProfiles] = useState({profiles: []});
+    const [history, setHistory] = useState([]);
+    const [downloads, setDownloads] = useState([]);
+    const [archive, setArchive] = useState([]);
+    const [pluginPages, setPluginPages] = useState([]);
     const [profileForm, setProfileForm] = useState({id: '', name: ''});
     const [panel, setPanel] = useState('browser');
     const [selected, setSelected] = useState({workspace: 0, tab: 0});
     const [workspaceName, setWorkspaceName] = useState('');
     const [address, setAddress] = useState('');
-    const [packageForm, setPackageForm] = useState({source: '', id: '', version: '', kind: 'script'});
+    const [packageForm, setPackageForm] = useState({source: '', id: '', version: '', kind: 'script', scope: 'global'});
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
 
@@ -28,6 +33,10 @@
         setNativePlugins(next.nativePlugins);
         setSettings(next.settings);
         setProfiles(next.profiles);
+        setHistory(next.history || []);
+        setDownloads(next.downloads || []);
+        setArchive(next.archive || []);
+        setPluginPages(next.pluginPages || []);
         setSelected(current => {
           const workspace = next.workspaces.find(item => item.id === next.session.activeWorkspace) || next.workspaces[0];
           if (!workspace) return {workspace: 0, tab: 0};
@@ -40,6 +49,11 @@
     }, [api]);
 
     useEffect(() => { refresh(); }, [refresh]);
+    useEffect(() => {
+      if (panel !== 'downloads') return undefined;
+      const timer = setInterval(() => api.listDownloads().then(setDownloads).catch(e => setError(message(e))), 1000);
+      return () => clearInterval(timer);
+    }, [api, panel]);
 
     const active = useMemo(
       () => workspaces.find(item => item.id === selected.workspace) || workspaces[0],
@@ -113,7 +127,16 @@
 
     const removeWorkspace = useCallback(id => run(() => api.removeWorkspace(id).then(refresh)), [api, refresh, run]);
     const closeTab = useCallback(id => run(() => api.closeTab(id).then(refresh)), [api, refresh, run]);
+    const pinTab = useCallback((id, pinned) => run(() => api.pinTab(id, pinned).then(refresh)), [api, refresh, run]);
+    const updatePlacement = useCallback((id, transform) => run(() => api.updatePlacement(id, transform).then(refresh)), [api, refresh, run]);
+    const updateView = useCallback((id, values) => run(() => api.updateView(id, values).then(refresh)), [api, refresh, run]);
+    const clearHistory = useCallback(() => run(() => api.clearHistory().then(refresh)), [api, refresh, run]);
+    const restoreArchived = useCallback(id => run(() => api.restoreArchived(id).then(refresh)), [api, refresh, run]);
     const togglePackage = useCallback(item => run(() => api.togglePackage(item).then(refresh)), [api, refresh, run]);
+    const disablePackage = useCallback(item => run(() => api.disablePackage(item).then(refresh)), [api, refresh, run]);
+    const updatePluginPage = useCallback((id, values) => run(() => api.updatePluginPage(id, values).then(refresh)), [api, refresh, run]);
+    const cancelDownload = useCallback(id => run(() => api.cancelDownload(id).then(refresh)), [api, refresh, run]);
+    const openDownload = useCallback(id => run(() => api.openDownload(id)), [api, run]);
     const removePackage = useCallback(item => run(() => api.removePackage(item).then(refresh)), [api, refresh, run]);
 
     const installPackage = useCallback(link => run(async () => {
@@ -121,7 +144,7 @@
       setBusy(true);
       try {
         await api.installPackage(packageForm, link);
-        setPackageForm({source: '', id: '', version: '', kind: packageForm.kind});
+        setPackageForm({source: '', id: '', version: '', kind: packageForm.kind, scope: packageForm.scope});
         await refresh();
       } finally { setBusy(false); }
     }), [api, packageForm, refresh, run]);
@@ -140,17 +163,32 @@
       if (!Number.isInteger(maxFrameRate)) throw new Error('Maximum frame rate must be a whole number.');
       if (maxFrameRate < 1 || maxFrameRate > 240)
         throw new Error('Maximum frame rate must be between 1 and 240 FPS.');
+      if (!/^https?:\/\//i.test(settings.searchUrl || '') || !settings.searchUrl.includes('{query}'))
+        throw new Error('Search URL must use http or https and contain {query}.');
+      const tabIdleMinutes = Number(settings.tabIdleMinutes);
+      const tabArchiveDays = Number(settings.tabArchiveDays);
+      const pluginIdleMinutes = Number(settings.pluginIdleMinutes);
+      if (!Number.isInteger(tabIdleMinutes) || tabIdleMinutes < 1 || tabIdleMinutes > 10080)
+        throw new Error('Idle unload time must be between 1 and 10080 minutes.');
+      if (!Number.isInteger(tabArchiveDays) || tabArchiveDays < 1 || tabArchiveDays > 3650)
+        throw new Error('Archive time must be between 1 and 3650 days.');
+      if (!Number.isInteger(pluginIdleMinutes) || pluginIdleMinutes < 1 || pluginIdleMinutes > 10080)
+        throw new Error('Plugin idle time must be between 1 and 10080 minutes.');
       const next = await api.updateSettings({
         maxFrameRate,
-        excludeFromCapture: Boolean(settings.excludeFromCapture)
+        excludeFromCapture: Boolean(settings.excludeFromCapture),
+        searchUrl: settings.searchUrl, tabIdleMinutes, tabArchiveDays, pluginIdleMinutes,
+        downloadDirectory: settings.downloadDirectory || ''
       });
-      setSettings(next || {maxFrameRate, excludeFromCapture: Boolean(settings.excludeFromCapture)});
+      setSettings(next || {maxFrameRate, excludeFromCapture: Boolean(settings.excludeFromCapture), searchUrl: settings.searchUrl,
+        tabIdleMinutes, tabArchiveDays, pluginIdleMinutes, downloadDirectory: settings.downloadDirectory || ''});
     }), [api, run, settings]);
 
     return {
-      active, activeTab, address, busy, closeTab, createWorkspace, error, installPackage,
+      active, activeTab, address, archive, busy, closeTab, clearHistory, createWorkspace, downloads, error, history, installPackage,
       nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, scripts, selectTab,
       selectWorkspace, selected, setAddress, setPackageForm, setWorkspaceName, tabCommand, createTab,
+      cancelDownload, disablePackage, openDownload, pluginPages, pinTab, restoreArchived, updatePlacement, updateView, updatePluginPage,
       setPanel, setSettings, togglePackage, updatePackage, workspaceName, workspaces, settings,
       profiles, profileForm, setProfileForm, selectProfile, createProfile
     };

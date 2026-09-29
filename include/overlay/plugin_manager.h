@@ -33,7 +33,7 @@ public:
     bool stop(const std::string& id, std::string* error);
     std::vector<std::string> list() const;
 
-    using PageCreator = std::function<ovl_result(const ovl_page_create_request*, ovl_page_create_response*)>;
+    using PageCreator = std::function<ovl_result(const ovl_page_create_request*, ovl_page_create_response*, const std::string&)>;
     using PageDestroyer = std::function<ovl_result(const ovl_page_destroy_request*)>;
     using PageResizer = std::function<ovl_result(const ovl_page_resize_request*)>;
     using PageNavigator = std::function<ovl_result(const ovl_page_navigate_request*)>;

@@ -43,6 +43,7 @@ public:
     void collect_closed();
     void render(const SceneSnapshot& snapshot);
     bool set_capture_protection(bool enabled, std::string* error = nullptr);
+    bool output_visible(ovl_id output) const;
 
 private:
     struct NativeOutput {

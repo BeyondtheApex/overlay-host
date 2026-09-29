@@ -272,7 +272,7 @@ ControlPlane::ControlPlane()
             std::string error;
             if (!plugin_catalog_.install(value.at("source").get<std::string>(), value.at("id").get<std::string>(),
                                          value.at("version").get<std::string>(), value.at("kind").get<std::string>(),
-                                         true, &error)) return invalid(error);
+                                         true, &error, value.value("scope", "global"))) return invalid(error);
             return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
         }, 0);
 
@@ -283,7 +283,7 @@ ControlPlane::ControlPlane()
             std::string error;
             if (!plugin_catalog_.install(value.at("source").get<std::string>(), value.at("id").get<std::string>(),
                                          value.at("version").get<std::string>(), value.at("kind").get<std::string>(),
-                                         value.value("enable", false), &error)) return invalid(error);
+                                         value.value("enable", false), &error, value.value("scope", "global"))) return invalid(error);
             return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
         }, 0);
 
@@ -294,7 +294,7 @@ ControlPlane::ControlPlane()
             std::string error;
             if (!plugin_catalog_.link(value.at("source").get<std::string>(), value.at("id").get<std::string>(),
                                       value.at("version").get<std::string>(), value.at("kind").get<std::string>(),
-                                      value.value("enable", true), &error)) return invalid(error);
+                                      value.value("enable", true), &error, value.value("scope", "global"))) return invalid(error);
             return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
         }, 0);
 
@@ -303,7 +303,8 @@ ControlPlane::ControlPlane()
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::string error;
-            if (!plugin_catalog_.enable(value.at("id").get<std::string>(), value.value("version", ""), &error)) return invalid(error);
+            if (!plugin_catalog_.enable(value.at("id").get<std::string>(), value.value("version", ""), &error,
+                                        value.value("scope", "global"))) return invalid(error);
             return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
         }, 0);
 
@@ -312,7 +313,25 @@ ControlPlane::ControlPlane()
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::string error;
-            if (!plugin_catalog_.disable(value.at("id").get<std::string>(), &error)) return invalid(error);
+            if (!plugin_catalog_.disable(value.at("id").get<std::string>(), &error,
+                                         value.value("scope", "global"))) return invalid(error);
+            return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
+        }, 0);
+    commands_.register_command(
+        {"overlay.package.start", "Start an enabled plugin without changing its installed state", 0},
+        [this, invalid](const std::string& arguments) {
+            const auto value = json::parse(arguments); std::string error;
+            if (!plugin_catalog_.start_runtime(value.at("id").get<std::string>(), value.value("version", std::string{}),
+                                               &error, value.value("scope", "global"))) return invalid(error);
+            return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
+        }, 0);
+    commands_.register_command(
+        {"overlay.package.stop", "Stop an enabled plugin while keeping it installed and enabled", 0},
+        [this, invalid](const std::string& arguments) {
+            std::string error;
+            const auto value = json::parse(arguments);
+            if (!plugin_catalog_.stop_runtime(value.at("id").get<std::string>(), &error,
+                                              value.value("scope", "global"))) return invalid(error);
             return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
         }, 0);
 
@@ -321,7 +340,8 @@ ControlPlane::ControlPlane()
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::string error;
-            if (!plugin_catalog_.remove(value.at("id").get<std::string>(), value.value("version", ""), &error)) return invalid(error);
+            if (!plugin_catalog_.remove(value.at("id").get<std::string>(), value.value("version", ""), &error,
+                                        value.value("scope", "global"))) return invalid(error);
             return CommandResult{OVL_OK, plugin_catalog_.to_json(), {}};
         }, 0);
 
@@ -419,7 +439,7 @@ ControlPlane::ControlPlane()
         }, 0);
 
     commands_.register_command(
-        {"overlay.page.create", "Create a Page and attach it to the 3D scene", 0},
+        {"overlay.page.create", "Create an unplaced Page and its Surface", 0},
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
             PageCreator creator;
@@ -438,11 +458,12 @@ ControlPlane::ControlPlane()
                 value.value("scaleY", static_cast<float>(value.at("height").get<uint32_t>())),
                 value.value("opacity", 1.0f)};
             ovl_page_create_response response{sizeof(ovl_page_create_response), OVL_ABI_VERSION, 0, 0, 0, 0};
-            const ovl_result result = creator(&request, &response);
+            const ovl_result result = creator(&request, &response, current_caller());
             if (result.code != OVL_OK) return CommandResult{result.code, {}, std::string(result.message.data, result.message.size)};
             {
                 std::lock_guard lock(page_mutex_);
                 managed_pages_.emplace(response.page, response);
+                page_owners_[response.page] = current_caller();
             }
             return CommandResult{OVL_OK, json{{"page", response.page}, {"surface", response.surface},
                 {"node", response.node}, {"view", response.view}}.dump(), {}};
@@ -468,8 +489,25 @@ ControlPlane::ControlPlane()
             const ovl_result result = destroyer(&request);
             if (result.code != OVL_OK) return CommandResult{result.code, {}, std::string(result.message.data, result.message.size)};
             std::lock_guard lock(page_mutex_);
+            if (const auto consumers = page_consumers_.find(page.page); consumers != page_consumers_.end()) {
+                for (const ovl_id node : consumers->second) scene_.destroy(node);
+                page_consumers_.erase(consumers);
+            }
+            page_owners_.erase(page.page);
             managed_pages_.erase(page.page);
             return CommandResult{OVL_OK, "{}", {}};
+        }, 0);
+
+    commands_.register_command(
+        {"overlay.page.scene", "Get the scene entities owned by a managed Page", 0},
+        [this, invalid](const std::string& arguments) {
+            const ovl_id id = json::parse(arguments).at("page").get<ovl_id>();
+            std::lock_guard lock(page_mutex_);
+            const auto found = managed_pages_.find(id);
+            if (found == managed_pages_.end()) return invalid("page is not managed by the control plane");
+            const auto& page = found->second;
+            return CommandResult{OVL_OK, json{{"page", page.page}, {"surface", page.surface},
+                {"node", page.node}, {"view", page.view}}.dump(), {}};
         }, 0);
 
     commands_.register_command(
@@ -540,6 +578,41 @@ ControlPlane::ControlPlane()
                 !scene_.update_view(page.view, value.value("opacity", 1.0f), value.value("interactive", true), true))
                 return invalid("page attachment failed");
             return CommandResult{OVL_OK, json{{"page", page.page}, {"surface", page.surface}, {"view", page.view}, {"output", output_id}}.dump(), {}};
+        }, 0);
+
+    commands_.register_command(
+        {"overlay.page.consumer.create", "Create an independent scene View for a Page Surface", 0},
+        [this, invalid](const std::string& arguments) {
+            const auto value = json::parse(arguments);
+            ovl_page_create_response page{};
+            { std::lock_guard lock(page_mutex_); const auto found = managed_pages_.find(value.at("page").get<ovl_id>());
+              if (found == managed_pages_.end()) return invalid("page is not managed by the control plane"); page = found->second; }
+            const ovl_id output_id = value.at("output").get<ovl_id>();
+            const auto snapshot = scene_.snapshot();
+            const auto output = std::find_if(snapshot.outputs.begin(), snapshot.outputs.end(), [output_id](const Output& item) { return item.id == output_id; });
+            const auto camera = output == snapshot.outputs.end() ? snapshot.cameras.end() :
+                std::find_if(snapshot.cameras.begin(), snapshot.cameras.end(), [&](const Camera& item) { return item.id == output->camera; });
+            if (output == snapshot.outputs.end() || camera == snapshot.cameras.end()) return invalid("output does not exist or has no camera");
+            const float width = value.value("width", 800.0f), height = value.value("height", 600.0f);
+            const float x = value.value("x", 0.0f), y = value.value("y", 0.0f);
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0)
+                return invalid("consumer rectangle is invalid");
+            const ovl_id node = scene_.create_node(camera->node, "page-consumer");
+            const ovl_id view = scene_.create_view(node, page.surface);
+            Transform transform = Transform::identity();
+            transform.matrix[0] = width; transform.matrix[5] = height;
+            transform.matrix[12] = x + width * 0.5f - static_cast<float>(output->width) * 0.5f;
+            transform.matrix[13] = static_cast<float>(output->height) * 0.5f - y - height * 0.5f;
+            transform.matrix[14] = value.value("z", 100.0f);
+            if (!node || !view || !scene_.update_node(node, transform, value.value("order", 0), true) ||
+                !scene_.bind_view_output(view, output_id) ||
+                !scene_.update_view(view, value.value("opacity", 1.0f), value.value("interactive", false), true)) {
+                if (node) scene_.destroy(node);
+                else if (view) scene_.destroy(view);
+                return invalid("page consumer creation failed");
+            }
+            { std::lock_guard lock(page_mutex_); page_consumers_[page.page].push_back(node); }
+            return CommandResult{OVL_OK, json{{"node", node}, {"view", view}, {"surface", page.surface}}.dump(), {}};
         }, 0);
 
     commands_.register_command(
@@ -746,7 +819,14 @@ ControlPlane::ControlPlane()
         {"overlay.scene.destroy", "Destroy a scene entity", 0},
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
-            if (!scene_.destroy(value.at("id").get<ovl_id>())) return invalid("entity not found");
+            const ovl_id id = value.at("id").get<ovl_id>();
+            if (!scene_.destroy(id)) return invalid("entity not found");
+            std::lock_guard lock(page_mutex_);
+            for (auto it = page_consumers_.begin(); it != page_consumers_.end();) {
+                std::erase(it->second, id);
+                if (it->second.empty()) it = page_consumers_.erase(it);
+                else ++it;
+            }
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
 

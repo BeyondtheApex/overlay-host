@@ -3,22 +3,67 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cctype>
 #include <iostream>
 
 namespace overlay {
 using nlohmann::json;
 
+namespace {
+CommandResult attach_pinned_page(ControlPlane& control, ovl_id page, uint32_t width, uint32_t height,
+                                 const std::array<float, 16>& transform) {
+    const auto scene = control.scene().snapshot();
+    const auto output = std::find_if(scene.outputs.begin(), scene.outputs.end(),
+        [](const auto& item) { return item.kind == "desktop.overlay"; });
+    if (output == scene.outputs.end()) return {OVL_NOT_FOUND, {}, "desktop output was not found"};
+    const auto attached = control.execute("overlay.page.attach", json{{"page", page}, {"output", output->id},
+        {"x", 0}, {"y", 0}, {"width", width}, {"height", height}, {"z", 100}}.dump());
+    if (attached.code != OVL_OK) return attached;
+    return control.execute("overlay.page.update", json{{"page", page}, {"matrix", transform}}.dump());
+}
+}
+
 BrowserWorkspaceController::BrowserWorkspaceController(ControlPlane& control_plane, CefRuntime& cef,
-                                                       std::unordered_map<uint64_t, ovl_id>& tab_pages)
-    : control_plane_(control_plane), cef_(cef), tab_pages_(tab_pages) {
+                                                       BrowserHistory& history, RuntimeSettings& settings,
+                                                       std::unordered_map<uint64_t, ovl_id>& tab_pages,
+                                                       std::unordered_map<ovl_id, std::string>& page_owners)
+    : control_plane_(control_plane), cef_(cef), history_(history), settings_(settings), tab_pages_(tab_pages), page_owners_(page_owners) {
     cef_.set_navigation_callback([this](int64_t page, const std::string& url, const std::string& title,
-                                        bool, const std::string&) {
+                                        bool loading, const std::string& failure) {
         std::lock_guard lock(tab_pages_mutex_);
         const auto found = std::find_if(tab_pages_.begin(), tab_pages_.end(),
             [page](const auto& item) { return item.second == static_cast<ovl_id>(page); });
-        if (found != tab_pages_.end() && !url.empty())
+        if (found != tab_pages_.end() && !url.empty()) {
             control_plane_.workspaces().update_tab(found->first, url, title, true);
+            if (!loading && failure.empty()) {
+                const auto now = std::chrono::system_clock::now().time_since_epoch();
+                history_.record(url, title, std::chrono::duration_cast<std::chrono::seconds>(now).count());
+            }
+        }
     });
+}
+
+std::string BrowserWorkspaceController::resolve_address(const std::string& input) const {
+    const auto first = input.find_first_not_of(" \t\r\n");
+    const auto last = input.find_last_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const std::string value = input.substr(first, last - first + 1);
+    const bool explicit_scheme = value.find(':') != std::string::npos &&
+        value.find(':') < value.find_first_of("/?#");
+    const bool host_like = value.find('.') != std::string::npos || value.starts_with("localhost") || value.starts_with("[");
+    if (explicit_scheme) return value;
+    if (host_like && value.find(' ') == std::string::npos) return "https://" + value;
+    std::string query;
+    for (unsigned char ch : value) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') query.push_back(static_cast<char>(ch));
+        else if (ch == ' ') query.push_back('+');
+        else { constexpr char hex[] = "0123456789ABCDEF"; query.push_back('%'); query.push_back(hex[ch >> 4]); query.push_back(hex[ch & 15]); }
+    }
+    std::string target = settings_.snapshot().search_url;
+    const auto marker = target.find("{query}");
+    target.replace(marker, 7, query);
+    return target;
 }
 
 ovl_id BrowserWorkspaceController::ensure_page(uint64_t tab_id, uint32_t width, uint32_t height, std::string* error) {
@@ -33,7 +78,14 @@ ovl_id BrowserWorkspaceController::ensure_page(uint64_t tab_id, uint32_t width, 
         {"z", 100.0f}, {"scaleX", static_cast<float>(width)}, {"scaleY", static_cast<float>(height)}}.dump());
     if (created.code != OVL_OK) { if (error) *error = created.error; return 0; }
     const ovl_id page = json::parse(created.json).at("page").get<ovl_id>();
-    control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
+    const auto placed = tab->pinned
+        ? attach_pinned_page(control_plane_, page, width, height, tab->transform)
+        : control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
+    if (placed.code != OVL_OK) {
+        control_plane_.execute("overlay.page.destroy", json{{"page", page}}.dump());
+        if (error) *error = placed.error;
+        return 0;
+    }
     {
         std::lock_guard lock(tab_pages_mutex_);
         tab_pages_.emplace(tab_id, page);
@@ -48,7 +100,27 @@ std::string BrowserWorkspaceController::workspace_json() const {
         for (const auto& tab : control_plane_.workspaces().tabs(workspace.id)) {
             ovl_id page = 0;
             { std::lock_guard lock(tab_pages_mutex_); if (const auto found = tab_pages_.find(tab.id); found != tab_pages_.end()) page = found->second; }
-            tabs.push_back({{"id", tab.id}, {"url", tab.url}, {"title", tab.title}, {"order", tab.order}, {"page", page}});
+            ovl_id node = 0, view = 0;
+            float opacity = 1.0f;
+            bool interactive = true, visible = false;
+            if (page) {
+                const auto info = control_plane_.execute("overlay.page.scene", json{{"page", page}}.dump());
+                if (info.code == OVL_OK) {
+                    const auto ids = json::parse(info.json);
+                    node = ids.value("node", ovl_id{});
+                    view = ids.value("view", ovl_id{});
+                    const auto scene = control_plane_.scene().snapshot();
+                    if (const auto found = std::find_if(scene.views.begin(), scene.views.end(),
+                        [view](const auto& item) { return item.id == view; }); found != scene.views.end()) {
+                        opacity = found->opacity;
+                        interactive = found->interactive;
+                        visible = found->visible && found->output != 0;
+                    }
+                }
+            }
+            tabs.push_back({{"id", tab.id}, {"url", tab.url}, {"title", tab.title}, {"order", tab.order},
+                {"page", page}, {"node", node}, {"view", view}, {"pinned", tab.pinned},
+                {"transform", tab.transform}, {"opacity", opacity}, {"interactive", interactive}, {"visible", visible}});
         }
         result.push_back({{"id", workspace.id}, {"name", workspace.name}, {"order", workspace.order},
                           {"activeTab", workspace.active_tab}, {"tabs", std::move(tabs)}});
@@ -58,10 +130,92 @@ std::string BrowserWorkspaceController::workspace_json() const {
 
 void BrowserWorkspaceController::restore_pages() {
     for (const auto& workspace : control_plane_.workspaces().workspaces()) {
+        for (const auto& tab : control_plane_.workspaces().tabs(workspace.id)) {
+            if (!tab.pinned) continue;
+            std::string error;
+            if (!ensure_page(tab.id, 948u, 672u, &error))
+                std::cerr << "pinned tab restore failed: " << error << '\n';
+        }
+    }
+    for (const auto& workspace : control_plane_.workspaces().workspaces()) {
         if (workspace.id != control_plane_.workspaces().active_workspace() || !workspace.active_tab) continue;
         std::string error;
         if (!ensure_page(workspace.active_tab, 948u, 672u, &error))
             std::cerr << "active tab restore failed: " << error << '\n';
+    }
+}
+
+void BrowserWorkspaceController::tick(const std::unordered_set<uint64_t>& observed_pages,
+                                      std::chrono::system_clock::time_point now) {
+    if (next_lifecycle_check_.time_since_epoch().count() && now < next_lifecycle_check_) return;
+    next_lifecycle_check_ = now + std::chrono::seconds(1);
+    const auto settings = settings_.snapshot();
+    const auto now_seconds = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    const auto unload_after = std::chrono::minutes(settings.tab_idle_minutes);
+    const auto archive_after = unload_after + std::chrono::hours(24 * settings.tab_archive_days);
+    const auto downloading_pages_list = cef_.active_download_pages();
+    const std::unordered_set<int64_t> downloading_pages(downloading_pages_list.begin(), downloading_pages_list.end());
+    std::vector<std::pair<uint64_t, ovl_id>> running;
+    { std::lock_guard lock(tab_pages_mutex_); running.assign(tab_pages_.begin(), tab_pages_.end()); }
+    std::unordered_map<uint64_t, ovl_id> page_by_tab;
+    for (const auto& [tab, page] : running) page_by_tab.emplace(tab, page);
+    for (const auto& workspace : control_plane_.workspaces().workspaces()) {
+        for (const auto& tab : control_plane_.workspaces().tabs(workspace.id)) {
+            if (tab.pinned) continue;
+            const auto page = page_by_tab.find(tab.id);
+            const bool observed = page != page_by_tab.end() && observed_pages.contains(page->second);
+            int64_t last_used = tab.last_used;
+            if (!last_used || (observed && now_seconds - last_used >= 60)) {
+                last_used = now_seconds;
+                control_plane_.workspaces().update_tab_last_used(tab.id, last_used);
+            }
+            if (observed) continue;
+            const auto idle = now - std::chrono::system_clock::time_point(std::chrono::seconds(last_used));
+            bool page_running = page != page_by_tab.end();
+            if (page_running && !downloading_pages.contains(static_cast<int64_t>(page->second)) && idle >= unload_after) {
+                const auto destroyed = control_plane_.execute("overlay.page.destroy", json{{"page", page->second}}.dump());
+                if (destroyed.code == OVL_OK) {
+                    std::lock_guard lock(tab_pages_mutex_);
+                    tab_pages_.erase(tab.id);
+                    page_running = false;
+                }
+            }
+            if (!page_running && idle >= archive_after) {
+                std::string error;
+                control_plane_.workspaces().archive_tab(tab.id, true, &error);
+            }
+        }
+    }
+    const auto packages = json::parse(control_plane_.plugin_catalog().to_json());
+    std::unordered_set<std::string> tracked;
+    for (const auto& package : packages) {
+        if (!package.value("enabled", false) || !package.value("active", false) ||
+            package.value("backgroundService", false)) continue;
+        const std::string id = package.value("id", std::string{});
+        if (id.empty()) continue;
+        tracked.insert(id);
+        const bool observed = std::any_of(page_owners_.begin(), page_owners_.end(), [&](const auto& item) {
+            return item.second == id && observed_pages.contains(item.first);
+        });
+        if (observed) { plugin_idle_since_.erase(id); continue; }
+        const auto [idle, inserted] = plugin_idle_since_.try_emplace(id, now);
+        if (!inserted && now - idle->second >= std::chrono::minutes(settings.plugin_idle_minutes)) {
+            std::string error;
+            const std::string scope = package.value("scope", std::string("global"));
+            if (!control_plane_.plugin_catalog().stop_runtime(id, &error, scope)) {
+                std::cerr << "idle plugin stop failed for " << id << ": " << error << '\n';
+                continue;
+            }
+            std::vector<ovl_id> owned_pages;
+            for (const auto& [page, owner] : page_owners_) if (owner == id) owned_pages.push_back(page);
+            for (const ovl_id page : owned_pages)
+                control_plane_.execute("overlay.page.destroy", json{{"page", page}}.dump());
+            plugin_idle_since_.erase(id);
+        }
+    }
+    for (auto it = plugin_idle_since_.begin(); it != plugin_idle_since_.end();) {
+        if (!tracked.contains(it->first)) it = plugin_idle_since_.erase(it);
+        else ++it;
     }
 }
 
@@ -78,9 +232,12 @@ void BrowserWorkspaceController::register_commands() {
             std::string error;
             if (!control_plane_.workspaces().select_workspace(json::parse(arguments).at("workspace").get<uint64_t>(), &error))
                 return CommandResult{OVL_INVALID_ARGUMENT, {}, error};
-            std::vector<ovl_id> pages;
-            { std::lock_guard lock(tab_pages_mutex_); for (const auto& [tab, page] : tab_pages_) pages.push_back(page); }
-            for (const auto page : pages) control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
+            std::vector<std::pair<uint64_t, ovl_id>> pages;
+            { std::lock_guard lock(tab_pages_mutex_); pages.assign(tab_pages_.begin(), tab_pages_.end()); }
+            for (const auto& [tab_id, page] : pages) {
+                const auto tab = control_plane_.workspaces().tab(tab_id);
+                if (!tab || !tab->pinned) control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
+            }
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
@@ -94,6 +251,61 @@ void BrowserWorkspaceController::register_commands() {
             const auto item = control_plane_.workspaces().create_workspace(value.value("name", std::string("Workspace")), &error);
             if (!item) return CommandResult{OVL_INTERNAL_ERROR, {}, error.empty() ? "workspace could not be saved" : error};
             return CommandResult{OVL_OK, json{{"workspace", item->id}, {"workspaces", json::parse(list())}}.dump(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.history.list", "List recent browser history", 0},
+        [this](const std::string&) {
+            json result = json::array();
+            for (const auto& item : history_.recent())
+                result.push_back({{"id", item.id}, {"url", item.url}, {"title", item.title}, {"visitedAt", item.visited_at}});
+            return CommandResult{OVL_OK, result.dump(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.history.clear", "Clear browser history", 0},
+        [this](const std::string&) {
+            std::string error;
+            if (!history_.clear(&error)) return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            return CommandResult{OVL_OK, "[]", {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.archive.list", "List archived browser tabs", 0},
+        [this](const std::string&) {
+            json result = json::array();
+            for (const auto& tab : control_plane_.workspaces().archived_tabs())
+                result.push_back({{"id", tab.id}, {"workspace", tab.workspace}, {"url", tab.url},
+                                  {"title", tab.title}, {"lastUsed", tab.last_used}});
+            return CommandResult{OVL_OK, result.dump(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.archive.restore", "Restore an archived tab to its workspace", 0},
+        [this, list](const std::string& arguments) {
+            const uint64_t tab_id = json::parse(arguments).at("tab").get<uint64_t>();
+            const auto tab = control_plane_.workspaces().tab(tab_id);
+            if (!tab) return CommandResult{OVL_NOT_FOUND, {}, "archived tab was not found"};
+            std::string error;
+            if (!control_plane_.workspaces().archive_tab(tab_id, false, &error))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            if (!control_plane_.workspaces().select_tab(tab->workspace, tab_id))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, "restored tab could not be selected"};
+            return CommandResult{OVL_OK, list(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.download.list", "List recent browser downloads", 0},
+        [this](const std::string&) { return CommandResult{OVL_OK, cef_.downloads_json(), {}}; }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.download.cancel", "Cancel an active browser download", 0},
+        [this](const std::string& arguments) {
+            const int64_t id = json::parse(arguments).at("id").get<int64_t>();
+            return cef_.cancel_download(id) ? CommandResult{OVL_OK, "{}", {}} :
+                CommandResult{OVL_NOT_FOUND, {}, "download is no longer active"};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.download.open", "Open a completed download", 0},
+        [this](const std::string& arguments) {
+            std::string error;
+            if (!cef_.open_download(json::parse(arguments).at("id").get<int64_t>(), &error))
+                return CommandResult{OVL_NOT_FOUND, {}, error};
+            return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane_.commands().register_command(
         {"overlay.workspace.rename", "Rename a browser workspace", 0},
@@ -125,7 +337,8 @@ void BrowserWorkspaceController::register_commands() {
             const auto value = json::parse(arguments);
             const uint64_t workspace = value.at("workspace").get<uint64_t>();
             if (!control_plane_.workspaces().workspace(workspace)) return CommandResult{OVL_NOT_FOUND, {}, "workspace was not found"};
-            const std::string url = value.at("url").get<std::string>();
+            const std::string url = resolve_address(value.at("url").get<std::string>());
+            if (url.empty()) return CommandResult{OVL_INVALID_ARGUMENT, {}, "address is empty"};
             const uint32_t width = value.value("width", 1000u), height = value.value("height", 700u);
             // CefBrowserHost::CreateBrowser is asynchronous. Do not create a
             // browser until the tab record has committed: a storage failure
@@ -137,6 +350,16 @@ void BrowserWorkspaceController::register_commands() {
                 return CommandResult{OVL_INTERNAL_ERROR, {},
                                      error.empty() ? "tab could not be saved" : error};
             }
+            auto placement = TabRecord{}.transform;
+            placement[0] = static_cast<float>(width);
+            placement[5] = static_cast<float>(height);
+            placement[14] = 100.0f;
+            if (!control_plane_.workspaces().update_tab_placement(tab->id, false, placement, &error)) {
+                control_plane_.workspaces().remove_tab(tab->id);
+                return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            }
+            control_plane_.workspaces().update_tab_last_used(tab->id,
+                std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
             const auto created = control_plane_.execute("overlay.page.create", json{
                 {"url", url}, {"width", width}, {"height", height}, {"x", 0}, {"y", 0},
                 {"z", 100}, {"scaleX", width}, {"scaleY", height}}.dump());
@@ -163,10 +386,59 @@ void BrowserWorkspaceController::register_commands() {
             std::vector<std::pair<uint64_t, ovl_id>> pages;
             { std::lock_guard lock(tab_pages_mutex_); pages.assign(tab_pages_.begin(), tab_pages_.end()); }
             for (const auto& [tab_id, page] : pages) {
-                if (tab_id != tab) control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
+                const auto record = control_plane_.workspaces().tab(tab_id);
+                if (tab_id != tab && (!record || !record->pinned))
+                    control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
             }
             return CommandResult{OVL_OK, json{{"tab", tab}, {"page", selected_page},
                                               {"workspaces", json::parse(list())}}.dump(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.tab.pin", "Pin or unpin a Tab's primary View in the desktop scene", 0},
+        [this, list](const std::string& arguments) {
+            const auto value = json::parse(arguments);
+            const uint64_t tab_id = value.at("tab").get<uint64_t>();
+            const bool pinned = value.at("pinned").get<bool>();
+            const auto record = control_plane_.workspaces().tab(tab_id);
+            if (!record) return CommandResult{OVL_NOT_FOUND, {}, "tab was not found"};
+            std::string error;
+            const ovl_id page = ensure_page(tab_id, value.value("width", 948u), value.value("height", 672u), &error);
+            if (!page) return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            if (pinned) {
+                const auto attached = attach_pinned_page(control_plane_, page,
+                    value.value("width", 948u), value.value("height", 672u), record->transform);
+                if (attached.code != OVL_OK) return attached;
+            } else {
+                const auto detached = control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
+                if (detached.code != OVL_OK) return detached;
+            }
+            if (!control_plane_.workspaces().update_tab_placement(tab_id, pinned, record->transform, &error))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            return CommandResult{OVL_OK, json{{"tab", tab_id}, {"pinned", pinned}, {"workspaces", json::parse(list())}}.dump(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.tab.placement.update", "Update a Tab's 3D placement and persist it", 0},
+        [this, list](const std::string& arguments) {
+            const auto value = json::parse(arguments);
+            const uint64_t tab_id = value.at("tab").get<uint64_t>();
+            const auto record = control_plane_.workspaces().tab(tab_id);
+            if (!record) return CommandResult{OVL_NOT_FOUND, {}, "tab was not found"};
+            std::string error;
+            const ovl_id page = ensure_page(tab_id, value.value("width", 948u), value.value("height", 672u), &error);
+            if (!page) return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            json update = value;
+            update["page"] = page;
+            const auto changed = control_plane_.execute("overlay.page.update", update.dump());
+            if (changed.code != OVL_OK) return changed;
+            const auto info = control_plane_.execute("overlay.page.scene", json{{"page", page}}.dump());
+            if (info.code != OVL_OK) return info;
+            const ovl_id node = json::parse(info.json).at("node").get<ovl_id>();
+            const auto scene = control_plane_.scene().snapshot();
+            const auto found = std::find_if(scene.nodes.begin(), scene.nodes.end(), [node](const auto& item) { return item.id == node; });
+            if (found == scene.nodes.end()) return CommandResult{OVL_NOT_FOUND, {}, "page node was not found"};
+            if (!control_plane_.workspaces().update_tab_placement(tab_id, record->pinned, found->local_transform.matrix, &error))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            return CommandResult{OVL_OK, json{{"tab", tab_id}, {"pinned", record->pinned}, {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
         {"overlay.tab.navigate", "Navigate a browser tab", 0},
@@ -176,7 +448,8 @@ void BrowserWorkspaceController::register_commands() {
             ovl_id page = 0;
             { std::lock_guard lock(tab_pages_mutex_); const auto it = tab_pages_.find(tab); if (it != tab_pages_.end()) page = it->second; }
             if (!page) return CommandResult{OVL_NOT_FOUND, {}, "tab page is not running"};
-            const std::string url = value.at("url").get<std::string>();
+            const std::string url = resolve_address(value.at("url").get<std::string>());
+            if (url.empty()) return CommandResult{OVL_INVALID_ARGUMENT, {}, "address is empty"};
             const auto result = control_plane_.execute("overlay.page.navigate", json{{"page", page}, {"url", url}}.dump());
             // URL/title notifications commit the actual navigation, not the
             // requested address before CEF has accepted it.

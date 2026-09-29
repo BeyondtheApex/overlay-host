@@ -93,11 +93,11 @@ bool BrowserProfiles::select(const std::string& id, std::string* error) {
 
 BrowserStoragePaths BrowserProfiles::storage_paths() const {
     const auto chromium = root_ / "chromium";
-    return {chromium, chromium / (active_ == "default" ? "Default" : "Profile-" + active_), chromium / "manager"};
+    return {chromium, chromium / (active_ == "default" ? "Default" : "Profile-" + active_), chromium / "manager", database_path()};
 }
 
-std::filesystem::path BrowserProfiles::workspace_path() const {
-    return root_ / "profiles" / ("profile-" + active_) / "workspaces.json";
+std::filesystem::path BrowserProfiles::database_path() const {
+    return root_ / "profiles" / ("profile-" + active_) / "browser.db";
 }
 
 void BrowserProfiles::register_commands(CommandRegistry& commands) {
@@ -107,7 +107,7 @@ void BrowserProfiles::register_commands(CommandRegistry& commands) {
         const auto paths = storage_paths();
         return json{{"active", active_}, {"selected", selected_}, {"restartRequired", active_ != selected_},
             {"profiles", std::move(items)}, {"dataRoot", root_.string()}, {"browserPath", paths.browsing.string()},
-            {"managerPath", paths.manager.string()}, {"workspacePath", workspace_path().string()}}.dump();
+            {"managerPath", paths.manager.string()}, {"databasePath", database_path().string()}}.dump();
     };
     commands.register_command({"overlay.profile.list", "List browser profiles and resolved storage paths", 0},
         [describe](const std::string&) { return CommandResult{OVL_OK, describe(), {}}; }, 0);

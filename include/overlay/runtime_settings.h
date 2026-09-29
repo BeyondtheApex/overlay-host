@@ -14,6 +14,11 @@ public:
     struct Snapshot {
         uint32_t max_frame_rate{60};
         bool exclude_from_capture{false};
+        std::string search_url{"https://www.google.com/search?q={query}"};
+        uint32_t tab_idle_minutes{30};
+        uint32_t tab_archive_days{30};
+        uint32_t plugin_idle_minutes{30};
+        std::string download_directory;
     };
 
     void set_path(std::filesystem::path path);
@@ -22,6 +27,7 @@ public:
     bool update_max_frame_rate(uint32_t max_frame_rate, std::string* error);
     bool update_exclude_from_capture(bool enabled, std::string* error);
     bool update(Snapshot settings, std::string* error);
+    static bool valid_search_url(const std::string& value);
 
 private:
     bool save_locked(std::string* error) const;

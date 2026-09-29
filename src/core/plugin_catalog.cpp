@@ -92,8 +92,37 @@ void PluginCatalog::set_root(std::filesystem::path root) {
     std::filesystem::create_directories(root_ / "cache", ignored);
     native_plugins_.set_storage_root(root_);
     std::string error;
-    load_registry(&error);
+    load_registry("global", &error);
     initialization_error_ = std::move(error);
+}
+
+void PluginCatalog::set_profile_root(std::filesystem::path root) {
+    std::lock_guard lock(mutex_);
+    profile_root_ = std::move(root);
+    std::error_code ignored;
+    std::filesystem::create_directories(profile_root_ / "packages", ignored);
+    std::filesystem::create_directories(profile_root_ / "data", ignored);
+    std::filesystem::create_directories(profile_root_ / "cache", ignored);
+    std::string error;
+    load_registry("profile", &error);
+    if (!error.empty()) initialization_error_ = std::move(error);
+}
+
+void PluginCatalog::reserve_global_id(std::string id) {
+    std::lock_guard lock(mutex_);
+    if (std::find(reserved_global_ids_.begin(), reserved_global_ids_.end(), id) == reserved_global_ids_.end())
+        reserved_global_ids_.push_back(std::move(id));
+}
+
+const std::filesystem::path& PluginCatalog::root_for(const std::string& scope) const {
+    return scope == "profile" ? profile_root_ : root_;
+}
+
+bool PluginCatalog::shadowed(const Package& package) const {
+    if (std::find(reserved_global_ids_.begin(), reserved_global_ids_.end(), package.id) != reserved_global_ids_.end())
+        return true;
+    return package.scope == "profile" && std::any_of(packages_.begin(), packages_.end(),
+        [&](const Package& other) { return other.scope == "global" && other.id == package.id && other.enabled; });
 }
 
 std::string PluginCatalog::initialization_error() const {
@@ -101,14 +130,19 @@ std::string PluginCatalog::initialization_error() const {
     return initialization_error_;
 }
 
-bool PluginCatalog::load_registry(std::string* error) {
-    registry_corrupt_ = false;
-    if (root_.empty()) return true;
-    const auto registry = root_ / "registry.json";
+bool PluginCatalog::load_registry(const std::string& scope, std::string* error) {
+    bool& corrupt = scope == "profile" ? profile_registry_corrupt_ : registry_corrupt_;
+    corrupt = false;
+    const auto& root = root_for(scope);
+    if (root.empty()) return true;
+    const auto registry = root / "registry.json";
     try {
         json value;
-        if (!read_json_file(registry, value, error)) { registry_corrupt_ = true; return false; }
-        if (value.is_null()) { packages_.clear(); return true; }
+        if (!read_json_file(registry, value, error)) { corrupt = true; return false; }
+        if (value.is_null()) {
+            std::erase_if(packages_, [&](const Package& package) { return package.scope == scope; });
+            return true;
+        }
         if (value.at("version") != 1) throw std::runtime_error("unsupported plugin registry schema version");
         std::vector<Package> loaded;
         for (const auto& item : value.value("packages", json::array())) {
@@ -121,36 +155,41 @@ bool PluginCatalog::load_registry(std::string* error) {
             }
             package.linked = item.value("linked", false);
             package.path = package.linked ? std::filesystem::path(item.value("path", ""))
-                                          : root_ / "packages" / package.id / package.version;
+                                          : root / "packages" / package.id / package.version;
             if (package.path.empty()) throw std::runtime_error("linked plugin has no source path");
             package.enabled = item.value("enabled", false);
+            package.background_service = item.value("backgroundService", false);
+            package.scope = scope;
             if (package.kind != "native" && package.kind != "script") throw std::runtime_error("unsupported package kind");
             loaded.push_back(std::move(package));
         }
-        packages_ = std::move(loaded);
+        std::erase_if(packages_, [&](const Package& package) { return package.scope == scope; });
+        packages_.insert(packages_.end(), loaded.begin(), loaded.end());
         return true;
     } catch (const std::exception& exception) {
-        registry_corrupt_ = true;
+        corrupt = true;
         if (error) *error = "invalid plugin registry: " + std::string(exception.what());
         return false;
     }
 }
 
-bool PluginCatalog::save_registry(std::string* error) const {
-    if (root_.empty()) {
+bool PluginCatalog::save_registry(const std::string& scope, std::string* error) const {
+    const auto& root = root_for(scope);
+    if (root.empty()) {
         if (error) *error = "plugin catalog root is not configured";
         return false;
     }
-    if (registry_corrupt_) {
+    if (scope == "profile" ? profile_registry_corrupt_ : registry_corrupt_) {
         if (error) *error = "plugin registry is invalid; repair or replace it before writing";
         return false;
     }
     try {
         json packages = json::array();
-        for (const Package& package : packages_) packages.push_back({{"id", package.id}, {"version", package.version},
+        for (const Package& package : packages_) if (package.scope == scope) packages.push_back({{"id", package.id}, {"version", package.version},
             {"kind", package.kind}, {"enabled", package.enabled}, {"linked", package.linked},
+            {"backgroundService", package.background_service},
             {"path", package.path.string()}});
-        return write_json_file(root_ / "registry.json", json{{"version", 1}, {"packages", packages}}, error);
+        return write_json_file(root / "registry.json", json{{"version", 1}, {"packages", packages}}, error);
     } catch (const std::exception& exception) {
         if (error) *error = "failed to save plugin registry: " + std::string(exception.what());
         return false;
@@ -158,7 +197,10 @@ bool PluginCatalog::save_registry(std::string* error) const {
 }
 
 bool PluginCatalog::activate(Package& package, std::string* error) {
-    if (package.kind == "native") return native_plugins_.load(package.path, package.id, package.version, error);
+    if (package.kind == "native") {
+        native_plugins_.set_storage_root(root_for(package.scope));
+        return native_plugins_.load(package.path, package.id, package.version, error);
+    }
     return script_plugins_.load(package.path, package.id, package.version, error);
 }
 
@@ -175,15 +217,17 @@ bool PluginCatalog::deactivate(const std::string& id, std::string* error) {
 }
 
 bool PluginCatalog::install(const std::filesystem::path& source, std::string id, std::string version,
-                            std::string kind, bool enable, std::string* error) {
+                            std::string kind, bool enable, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
+    const auto& root = root_for(scope);
     if (std::filesystem::is_regular_file(source) && source.extension() == ".zip") {
-        if (root_.empty() || !valid_component(id) || !valid_component(version) ||
+        if (root.empty() || !valid_component(id) || !valid_component(version) ||
             (kind != "native" && kind != "script")) {
             if (error) *error = "invalid ZIP plugin package";
             return false;
         }
-        const auto staging = root_ / ".staging" / id / version;
+        const auto staging = root / ".staging" / id / version;
         std::error_code ignored;
         std::filesystem::remove_all(staging, ignored);
         if (!extract_zip_archive(source, staging, error)) return false;
@@ -193,34 +237,49 @@ bool PluginCatalog::install(const std::filesystem::path& source, std::string id,
             return false;
         }
         const bool installed = install_locked(package_root, std::move(id), std::move(version),
-                                               std::move(kind), enable, false, error);
+                                               std::move(kind), enable, false, error, scope);
         std::filesystem::remove_all(staging, ignored);
         return installed;
     }
-    return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, false, error);
+    return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, false, error, scope);
 }
 
 bool PluginCatalog::link(const std::filesystem::path& source, std::string id, std::string version,
-                         std::string kind, bool enable, std::string* error) {
+                         std::string kind, bool enable, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
-    return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, true, error);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
+    return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, true, error, scope);
 }
 
 bool PluginCatalog::install_locked(const std::filesystem::path& source, std::string id, std::string version,
-                                   std::string kind, bool enable, bool linked, std::string* error) {
-    if (root_.empty() || !valid_component(id) || !valid_component(version) || (kind != "native" && kind != "script") ||
+                                   std::string kind, bool enable, bool linked, std::string* error, const std::string& scope) {
+    const auto& root = root_for(scope);
+    if (root.empty() || !valid_component(id) || !valid_component(version) || (kind != "native" && kind != "script") ||
         !std::filesystem::is_directory(source) || !std::filesystem::exists(source / "plugin.json")) {
         if (error) *error = linked ? "invalid development link package" : "invalid directory plugin package";
         return false;
     }
-    const auto destination = root_ / "packages" / id / version;
+    if (std::find(reserved_global_ids_.begin(), reserved_global_ids_.end(), id) != reserved_global_ids_.end()) {
+        if (error) *error = "plugin id is reserved by a global built-in";
+        return false;
+    }
+    const auto destination = root / "packages" / id / version;
     auto staging = destination;
     staging += linked ? ".linking" : ".installing";
     if ((!linked && (std::filesystem::exists(destination) || std::filesystem::exists(staging))) ||
         (linked && std::any_of(packages_.begin(), packages_.end(), [&](const Package& package) {
-            return package.id == id && package.version == version;
+            return package.scope == scope && package.id == id && package.version == version;
         }))) {
         if (error) *error = "plugin version is already installed";
+        return false;
+    }
+    json manifest;
+    if (!read_json_file(source / "plugin.json", manifest, error) || !manifest.is_object()) {
+        if (error && error->empty()) *error = "plugin manifest must be a JSON object";
+        return false;
+    }
+    if (manifest.contains("backgroundService") && !manifest.at("backgroundService").is_boolean()) {
+        if (error) *error = "plugin backgroundService must be a boolean";
         return false;
     }
     if (!linked) {
@@ -236,18 +295,24 @@ bool PluginCatalog::install_locked(const std::filesystem::path& source, std::str
         }
     }
     const auto packages_before = packages_;
-    Package package{std::move(id), std::move(version), std::move(kind), linked ? source : destination, false, linked};
+    Package package{std::move(id), std::move(version), std::move(kind), linked ? source : destination, false, linked,
+                    manifest.value("backgroundService", false), scope};
     packages_.push_back(package);
     if (enable) {
         const size_t new_index = packages_.size() - 1;
         size_t previous_index = packages_.size();
         for (size_t index = 0; index < new_index; ++index) {
-            if (packages_[index].id == packages_[new_index].id && packages_[index].enabled) {
+            if (packages_[index].scope == scope && packages_[index].id == packages_[new_index].id && packages_[index].enabled) {
                 previous_index = index;
                 break;
             }
         }
-        if (previous_index != packages_.size()) {
+        const auto running_profile = std::find_if(packages_.begin(), packages_.end() - 1, [&](const Package& item) {
+            return scope == "global" && item.scope == "profile" && item.id == package.id && item.enabled;
+        });
+        const size_t profile_index = static_cast<size_t>(std::distance(packages_.begin(), running_profile));
+        if ((previous_index != packages_.size() && !shadowed(packages_[new_index])) ||
+            profile_index != packages_.size() - 1) {
             std::string stop_error;
             if (!deactivate(packages_[new_index].id, &stop_error)) {
                 packages_.pop_back();
@@ -255,19 +320,21 @@ bool PluginCatalog::install_locked(const std::filesystem::path& source, std::str
                 if (error) *error = stop_error;
                 return false;
             }
-            packages_[previous_index].enabled = false;
         }
+        if (previous_index != packages_.size()) packages_[previous_index].enabled = false;
         std::string activation_error;
-        if (!activate(packages_[new_index], &activation_error)) {
+        if (!shadowed(packages_[new_index]) && !activate(packages_[new_index], &activation_error)) {
             bool restored = false;
             std::string recovery_error;
             if (previous_index != packages_.size()) {
                 restored = activate(packages_[previous_index], &recovery_error);
                 packages_[previous_index].enabled = restored;
+            } else if (profile_index != packages_.size() - 1) {
+                activate(packages_[profile_index], &recovery_error);
             }
             packages_[new_index].enabled = false;
             std::string save_error;
-            save_registry(&save_error);
+            save_registry(scope, &save_error);
             if (error) {
                 *error = activation_error;
                 if (previous_index != packages_.size()) {
@@ -279,8 +346,8 @@ bool PluginCatalog::install_locked(const std::filesystem::path& source, std::str
         }
         packages_[new_index].enabled = true;
     }
-    if (save_registry(error)) return true;
-    if (enable) {
+    if (save_registry(scope, error)) return true;
+    if (enable && !shadowed(package)) {
         std::string recovery_error;
         if (!deactivate(package.id, &recovery_error) && error)
             *error += "; failed to stop new version: " + recovery_error;
@@ -288,8 +355,10 @@ bool PluginCatalog::install_locked(const std::filesystem::path& source, std::str
     packages_ = packages_before;
     if (enable) {
         auto previous = std::find_if(packages_.begin(), packages_.end(),
-            [&](const Package& item) { return item.id == package.id && item.enabled; });
-        if (previous != packages_.end()) {
+            [&](const Package& item) { return item.scope == scope && item.id == package.id && item.enabled; });
+        if (previous == packages_.end() && scope == "global") previous = std::find_if(packages_.begin(), packages_.end(),
+            [&](const Package& item) { return item.scope == "profile" && item.id == package.id && item.enabled; });
+        if (previous != packages_.end() && !shadowed(*previous)) {
             std::string recovery_error;
             if (!activate(*previous, &recovery_error) && error)
                 *error += "; failed to restore previous version: " + recovery_error;
@@ -303,10 +372,11 @@ bool PluginCatalog::install_locked(const std::filesystem::path& source, std::str
     return false;
 }
 
-bool PluginCatalog::enable(const std::string& id, const std::string& version, std::string* error) {
+bool PluginCatalog::enable(const std::string& id, const std::string& version, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-        return package.id == id && (version.empty() || package.version == version);
+        return package.scope == scope && package.id == id && (version.empty() || package.version == version);
     });
     if (found == packages_.end()) {
         if (error) *error = "installed plugin version not found";
@@ -314,17 +384,23 @@ bool PluginCatalog::enable(const std::string& id, const std::string& version, st
     }
     const auto packages_before = packages_;
     const size_t selected_index = static_cast<size_t>(std::distance(packages_.begin(), found));
+    auto running_profile = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return scope == "global" && package.scope == "profile" && package.id == id && package.enabled;
+    });
+    const bool profile_was_running = running_profile != packages_.end() && !shadowed(*running_profile);
     std::string stop_error;
-    if (!deactivate(id, &stop_error)) {
+    if (!shadowed(packages_[selected_index]) && !deactivate(id, &stop_error)) {
         if (error) *error = stop_error;
         return false;
     }
-    for (Package& package : packages_) if (package.id == id) package.enabled = false;
-    if (!activate(packages_[selected_index], error)) {
+    for (Package& package : packages_) if (package.scope == scope && package.id == id) package.enabled = false;
+    if (!shadowed(packages_[selected_index]) && !activate(packages_[selected_index], error)) {
         packages_ = packages_before;
         auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-            return package.id == id && package.enabled;
+            return package.scope == scope && package.id == id && package.enabled;
         });
+        if (previous == packages_.end() && profile_was_running) previous = std::find_if(packages_.begin(), packages_.end(),
+            [&](const Package& package) { return package.scope == "profile" && package.id == id && package.enabled; });
         if (previous != packages_.end()) {
             std::string recovery_error;
             if (!activate(*previous, &recovery_error) && error) *error += "; failed to restore previous version: " + recovery_error;
@@ -332,48 +408,101 @@ bool PluginCatalog::enable(const std::string& id, const std::string& version, st
         return false;
     }
     packages_[selected_index].enabled = true;
-    if (save_registry(error)) return true;
+    if (save_registry(scope, error)) return true;
     std::string recovery_error;
-    if (!deactivate(id, &recovery_error) && error) *error += "; failed to stop selected version: " + recovery_error;
+    if (!shadowed(packages_[selected_index]) && !deactivate(id, &recovery_error) && error)
+        *error += "; failed to stop selected version: " + recovery_error;
     packages_ = packages_before;
     auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-        return package.id == id && package.enabled;
+        return package.scope == scope && package.id == id && package.enabled;
     });
-    if (previous != packages_.end() && !activate(*previous, &recovery_error) && error)
+    if (previous == packages_.end() && profile_was_running) previous = std::find_if(packages_.begin(), packages_.end(),
+        [&](const Package& package) { return package.scope == "profile" && package.id == id && package.enabled; });
+    if (previous != packages_.end() && !shadowed(*previous) && !activate(*previous, &recovery_error) && error)
         *error += "; failed to restore previous version: " + recovery_error;
     return false;
 }
 
-bool PluginCatalog::disable(const std::string& id, std::string* error) {
+bool PluginCatalog::disable(const std::string& id, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-        return package.id == id && package.enabled;
+        return package.scope == scope && package.id == id && package.enabled;
     });
-    if (std::none_of(packages_.begin(), packages_.end(), [&](const Package& package) { return package.id == id; })) {
+    if (std::none_of(packages_.begin(), packages_.end(), [&](const Package& package) { return package.scope == scope && package.id == id; })) {
         if (error) *error = "installed plugin not found";
         return false;
     }
     const auto previous_index = static_cast<size_t>(std::distance(packages_.begin(), previous));
     std::string stop_error;
-    if (!deactivate(id, &stop_error)) {
+    if (previous != packages_.end() && !shadowed(*previous) && !deactivate(id, &stop_error)) {
         if (error) *error = stop_error;
         return false;
     }
-    for (Package& package : packages_) if (package.id == id) package.enabled = false;
-    if (save_registry(error)) return true;
+    for (Package& package : packages_) if (package.scope == scope && package.id == id) package.enabled = false;
+    auto profile = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return scope == "global" && previous_index != packages_.size() &&
+            package.scope == "profile" && package.id == id && package.enabled;
+    });
+    bool profile_started = false;
+    if (profile != packages_.end() && !shadowed(*profile)) {
+        if (!activate(*profile, error)) {
+            packages_[previous_index].enabled = true;
+            std::string recovery_error;
+            if (!activate(packages_[previous_index], &recovery_error) && error)
+                *error += "; failed to restore global plugin: " + recovery_error;
+            return false;
+        }
+        profile_started = true;
+    }
+    if (save_registry(scope, error)) return true;
+    if (profile_started) {
+        std::string stop_profile_error;
+        if (!deactivate(id, &stop_profile_error) && error)
+            *error += "; failed to stop profile plugin: " + stop_profile_error;
+    }
     if (previous_index != packages_.size()) {
         packages_[previous_index].enabled = true;
         std::string recovery_error;
-        if (!activate(packages_[previous_index], &recovery_error) && error)
+        if (!shadowed(packages_[previous_index]) && !activate(packages_[previous_index], &recovery_error) && error)
             *error += "; failed to restore previous version: " + recovery_error;
     }
     return false;
 }
 
-bool PluginCatalog::remove(const std::string& id, const std::string& version, std::string* error) {
+bool PluginCatalog::start_runtime(const std::string& id, const std::string& version, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
+    auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return package.scope == scope && package.id == id && (version.empty() || package.version == version);
+    });
+    if (found == packages_.end()) { if (error) *error = "installed plugin version not found"; return false; }
+    if (!found->enabled) { if (error) *error = "plugin is disabled"; return false; }
+    if (shadowed(*found)) { if (error) *error = "profile plugin is shadowed by a global plugin"; return false; }
+    const auto native = native_plugins_.list();
+    const auto script = script_plugins_.list();
+    if ((found->kind == "native" && std::find(native.begin(), native.end(), id) != native.end()) ||
+        (found->kind == "script" && std::find(script.begin(), script.end(), id) != script.end())) return true;
+    return activate(*found, error);
+}
+
+bool PluginCatalog::stop_runtime(const std::string& id, std::string* error, const std::string& scope) {
+    std::lock_guard lock(mutex_);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-        return package.id == id && (version.empty() || package.version == version);
+        return package.scope == scope && package.id == id;
+    });
+    if (found == packages_.end()) { if (error) *error = "installed plugin not found"; return false; }
+    if (!found->enabled) { if (error) *error = "plugin is disabled"; return false; }
+    if (shadowed(*found)) return true;
+    return deactivate(id, error);
+}
+
+bool PluginCatalog::remove(const std::string& id, const std::string& version, std::string* error, const std::string& scope) {
+    std::lock_guard lock(mutex_);
+    if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
+    const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return package.scope == scope && package.id == id && (version.empty() || package.version == version);
     });
     if (found == packages_.end()) {
         if (error) *error = "installed plugin version not found";
@@ -381,14 +510,33 @@ bool PluginCatalog::remove(const std::string& id, const std::string& version, st
     }
     const Package removed = *found;
     const size_t removed_index = static_cast<size_t>(std::distance(packages_.begin(), found));
-    if (removed.enabled) {
+    if (removed.enabled && !shadowed(removed)) {
         std::string stop_error;
         if (!deactivate(id, &stop_error)) { if (error) *error = stop_error; return false; }
+    }
+    auto profile = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+        return scope == "global" && removed.enabled && package.scope == "profile" &&
+            package.id == id && package.enabled;
+    });
+    bool profile_started = false;
+    if (profile != packages_.end()) {
+        if (!activate(*profile, error)) {
+            std::string recovery_error;
+            if (!activate(packages_[removed_index], &recovery_error) && error)
+                *error += "; failed to restore global plugin: " + recovery_error;
+            return false;
+        }
+        profile_started = true;
     }
     auto staged = removed.path;
     staged += ".removing";
     const auto restore_active = [&] {
-        if (!removed.enabled) return;
+        if (profile_started) {
+            std::string stop_error;
+            if (!deactivate(id, &stop_error) && error)
+                *error += "; failed to stop profile plugin: " + stop_error;
+        }
+        if (!removed.enabled || shadowed(removed)) return;
         std::string recovery_error;
         if (!activate(packages_[removed_index], &recovery_error) && error)
             *error += "; failed to restore plugin: " + recovery_error;
@@ -408,7 +556,7 @@ bool PluginCatalog::remove(const std::string& id, const std::string& version, st
         }
     }
     packages_.erase(packages_.begin() + removed_index);
-    if (!save_registry(error)) {
+    if (!save_registry(scope, error)) {
         packages_.insert(packages_.begin() + removed_index, removed);
         if (!removed.linked) {
             std::error_code move_error;
@@ -428,7 +576,7 @@ bool PluginCatalog::remove(const std::string& id, const std::string& version, st
 
 bool PluginCatalog::restore(std::string* error) {
     std::lock_guard lock(mutex_);
-    for (Package& package : packages_) if (package.enabled) {
+    for (Package& package : packages_) if (package.enabled && !shadowed(package)) {
         if (!std::filesystem::is_directory(package.path) || !std::filesystem::exists(package.path / "plugin.json") ||
             !activate(package, error)) return false;
     }
@@ -443,12 +591,13 @@ std::string PluginCatalog::to_json() const {
     std::lock_guard lock(mutex_);
     json value = json::array();
     for (const Package& package : packages_) {
-        const bool active = package.enabled && (package.kind == "native"
+        const bool active = package.enabled && !shadowed(package) && (package.kind == "native"
             ? active_native.contains(package.id)
             : active_script.contains(package.id));
         value.push_back({{"id", package.id}, {"version", package.version},
             {"kind", package.kind}, {"enabled", package.enabled}, {"active", active},
-            {"linked", package.linked}, {"path", package.path.string()}});
+            {"linked", package.linked}, {"backgroundService", package.background_service},
+            {"path", package.path.string()}, {"scope", package.scope}, {"shadowed", shadowed(package)}});
     }
     return value.dump();
 }

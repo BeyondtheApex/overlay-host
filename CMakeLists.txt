@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(overlay_host VERSION 0.1.0 LANGUAGES CXX)
+project(overlay_host VERSION 0.1.0 LANGUAGES C CXX)
 
 include(FetchContent)
 
@@ -59,8 +59,22 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
+FetchContent_Declare(
+    sqlite3
+    URL https://www.sqlite.org/2024/sqlite-amalgamation-3450300.zip
+)
+FetchContent_MakeAvailable(sqlite3)
+add_library(overlay_sqlite STATIC "${sqlite3_SOURCE_DIR}/sqlite3.c")
+target_include_directories(overlay_sqlite PUBLIC "${sqlite3_SOURCE_DIR}")
+target_compile_definitions(overlay_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_DEFAULT_MEMSTATUS=0)
+if(MSVC)
+    target_compile_options(overlay_sqlite PRIVATE /W0)
+endif()
+
 add_library(overlay_core STATIC
+    src/core/sqlite_store.cpp
     src/core/browser_profiles.cpp
+    src/core/browser_history.cpp
     src/platform/json_file.cpp
     src/core/command_registry.cpp
     src/core/event_bus.cpp
@@ -78,7 +92,7 @@ add_library(overlay_core STATIC
 )
 
 target_include_directories(overlay_core PUBLIC include)
-target_link_libraries(overlay_core PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(overlay_core PUBLIC nlohmann_json::nlohmann_json overlay_sqlite)
 target_compile_definitions(overlay_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
     target_compile_options(overlay_core PRIVATE /EHsc)
@@ -203,4 +217,9 @@ if(OVERLAY_BUILD_TESTS)
     endif()
     add_test(NAME overlay_storage_tests COMMAND overlay_storage_tests)
     set_tests_properties(overlay_storage_tests PROPERTIES TIMEOUT 30)
+    find_program(OVERLAY_NODE_EXECUTABLE NAMES node)
+    if(OVERLAY_NODE_EXECUTABLE)
+        add_test(NAME overlay_manager_ui_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/manager_ui_tests.cjs")
+        set_tests_properties(overlay_manager_ui_tests PROPERTIES TIMEOUT 30)
+    endif()
 endif()

@@ -17,6 +17,7 @@ struct BrowserStoragePaths {
     std::filesystem::path root;
     std::filesystem::path browsing;
     std::filesystem::path manager;
+    std::filesystem::path database;
 };
 
 // One active profile per host lifetime. Selection changes are durable but only
@@ -31,7 +32,7 @@ public:
     const std::string& selected() const { return selected_; }
     const std::filesystem::path& data_root() const { return root_; }
     BrowserStoragePaths storage_paths() const;
-    std::filesystem::path workspace_path() const;
+    std::filesystem::path database_path() const;
     void register_commands(CommandRegistry& commands);
 
 private:

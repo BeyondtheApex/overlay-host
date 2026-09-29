@@ -1,11 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
+#include <chrono>
 #include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+#include <overlay/sqlite_store.h>
 
 namespace overlay {
 
@@ -22,6 +25,10 @@ struct TabRecord {
     std::string url;
     std::string title;
     uint32_t order{};
+    bool pinned{};
+    bool archived{};
+    int64_t last_used{};
+    std::array<float, 16> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 };
 
 // Browser organization is a host-owned model, separate from PluginCatalog and
@@ -45,24 +52,22 @@ public:
     std::optional<TabRecord> create_tab(uint64_t workspace, std::string url, std::string title,
                                         std::string* error);
     bool update_tab(uint64_t id, std::string url, std::string title = {}, bool defer_save = false);
+    bool update_tab_placement(uint64_t id, bool pinned, const std::array<float, 16>& transform,
+                              std::string* error = nullptr);
+    bool archive_tab(uint64_t id, bool archived, std::string* error = nullptr);
+    bool update_tab_last_used(uint64_t id, int64_t last_used, std::string* error = nullptr);
     bool remove_tab(uint64_t id, TabRecord* removed = nullptr);
     bool move_tab(uint64_t id, uint64_t workspace, uint32_t order);
     bool select_tab(uint64_t workspace, uint64_t tab);
     std::optional<TabRecord> tab(uint64_t id) const;
     std::vector<TabRecord> tabs(uint64_t workspace) const;
+    std::vector<TabRecord> archived_tabs(size_t limit = 200, size_t offset = 0) const;
 
 private:
-    bool save_locked(std::string* error) const;
-    void normalize_workspace_tabs_locked(uint64_t workspace);
     mutable std::mutex mutex_;
     std::filesystem::path path_;
-    uint64_t next_workspace_{1};
-    uint64_t next_tab_{1};
-    uint64_t active_workspace_{};
-    std::vector<WorkspaceRecord> workspaces_;
-    std::vector<TabRecord> tabs_;
+    mutable SqliteStore db_;
     bool load_failed_{};
-    mutable bool dirty_{};
 };
 
 } // namespace overlay

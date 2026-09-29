@@ -4,11 +4,14 @@
 #if defined(OVERLAY_WITH_CEF)
 
 #include <include/cef_browser.h>
+#include <include/cef_download_handler.h>
+#include <include/cef_download_item.h>
 #include <include/cef_render_handler.h>
 #include <include/cef_process_message.h>
 #include <include/cef_frame_handler.h>
 #include <include/cef_v8.h>
 #include <include/cef_version_info.h>
+#include <overlay/json_file.h>
 
 #include <algorithm>
 #include <atomic>
@@ -21,11 +24,14 @@
 #include <memory>
 #include <iostream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace overlay {
@@ -351,7 +357,8 @@ class CefRuntime::Client final : public CefClient,
                                  public CefRenderHandler,
                                  public CefRequestHandler,
                                  public CefDisplayHandler,
-                                 public CefLoadHandler {
+                                 public CefLoadHandler,
+                                 public CefDownloadHandler {
 public:
     Client(int64_t page_id, uint32_t width, uint32_t height, CefFrameCallback callback,
            CefDomRegionsCallback dom_callback, CefKeyboardFocusCallback focus_callback,
@@ -370,6 +377,41 @@ public:
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+    CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+
+    bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+                          const CefString& suggested_name, CefRefPtr<CefBeforeDownloadCallback> callback) override {
+        if (!runtime_ || !item || !item->IsValid() || !callback) return false;
+        // CEF names and Windows paths are Unicode. Keep UTF-16 for filesystem
+        // operations and encode UTF-8 only at the JSON/SQLite boundary.
+        std::wstring leaf = std::filesystem::path(suggested_name.ToWString()).filename().wstring();
+        for (wchar_t& ch : leaf)
+            if (ch < 32 || std::wstring_view(L"<>:\"/\\|?*").find(ch) != std::wstring_view::npos) ch = L'_';
+        if (leaf.empty() || leaf == L"." || leaf == L"..") leaf = L"download";
+        std::error_code ec;
+        std::filesystem::create_directories(runtime_->downloads_root_, ec);
+        if (ec) return false;
+        auto target = runtime_->downloads_root_ / leaf;
+        const auto extension = target.extension();
+        const auto stem = target.stem().wstring();
+        for (uint32_t suffix = 1; std::filesystem::exists(target, ec) && suffix < 10000; ++suffix)
+            target = runtime_->downloads_root_ / (stem + L" (" + std::to_wstring(suffix) + L")" + extension.wstring());
+        if (!runtime_->start_download({item->GetId(), page_id_, item->GetURL().ToString(), CefString(target.wstring()).ToString(), "in-progress", -1})) return false;
+        callback->Continue(target.wstring(), false);
+        return true;
+    }
+
+    void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+                           CefRefPtr<CefDownloadItemCallback> callback) override {
+        if (!runtime_ || !item || !item->IsValid()) return;
+        std::string state = item->IsComplete() ? "complete" : item->IsCanceled() ? "canceled" :
+            item->IsInterrupted() ? "failed" : item->IsInProgress() ? "in-progress" : "pending";
+        const int percent = item->GetPercentComplete();
+        if (item->IsInProgress() && callback) download_callbacks_[item->GetId()] = callback;
+        else download_callbacks_.erase(item->GetId());
+        runtime_->update_download({item->GetId(), page_id_, item->GetURL().ToString(), item->GetFullPath().ToString(),
+                                   std::move(state), percent});
+    }
 
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus,
                                    int, const CefString&) override {
@@ -385,22 +427,27 @@ public:
         if (frame && frame->IsMain()) {
             current_url_ = url.ToString();
             if (host_api_policy_) expose_host_api_ = host_api_policy_(current_url_);
-            notify_navigation(false, {});
+            notify_navigation(loading_, {});
         }
     }
 
     void OnTitleChange(CefRefPtr<CefBrowser>, const CefString& title) override {
         current_title_ = title.ToString();
-        notify_navigation(false, {});
+        notify_navigation(loading_, {});
     }
 
     void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool is_loading, bool, bool) override {
+        loading_ = is_loading;
         notify_navigation(is_loading, {});
     }
 
-    void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode, const CefString&, const CefString& failed_url) override {
+    void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode code, const CefString&, const CefString& failed_url) override {
+        // Downloads and superseded navigations abort without replacing the
+        // committed document. Do not persist an attachment URL as the tab.
+        if (code == ERR_ABORTED) return;
         if (frame && frame->IsMain()) {
             current_url_ = failed_url.ToString();
+            loading_ = false;
             notify_navigation(false, "page load failed");
         }
     }
@@ -582,6 +629,13 @@ public:
     std::shared_ptr<std::atomic<bool>> devtools_state() const { return devtools_requested_; }
     void set_devtools_client(CefRefPtr<CefClient> client) { devtools_client_ = client; }
     bool renderer_crashed() const { return renderer_crashed_; }
+    bool cancel_download(uint32_t id) {
+        const auto found = download_callbacks_.find(id);
+        if (found == download_callbacks_.end()) return false;
+        found->second->Cancel();
+        download_callbacks_.erase(found);
+        return true;
+    }
 
 private:
     int64_t page_id_{};
@@ -607,8 +661,10 @@ private:
     CefRect popup_rect_;
     bool popup_visible_{};
     bool renderer_crashed_{};
+    bool loading_{};
     std::shared_ptr<std::atomic<bool>> devtools_requested_{std::make_shared<std::atomic<bool>>(false)};
     CefRefPtr<CefClient> devtools_client_;
+    std::unordered_map<uint32_t, CefRefPtr<CefDownloadItemCallback>> download_callbacks_;
     IMPLEMENT_REFCOUNTING(Client);
 
     void notify_navigation(bool loading, const std::string& error) {
@@ -646,6 +702,105 @@ void CefRuntime::set_navigation_callback(CefNavigationCallback callback) {
     navigation_callback_ = std::move(callback);
 }
 
+void CefRuntime::set_download_directory(std::filesystem::path path) {
+    download_directory_override_ = !path.empty();
+    downloads_root_ = download_directory_override_ ? std::move(path) : default_downloads_root_;
+}
+
+std::string CefRuntime::downloads_json() const {
+    nlohmann::json result = nlohmann::json::array();
+    SqliteStatement stmt(records_db_.get(), "SELECT record_id,cef_id,page,url,path,state,percent FROM downloads ORDER BY record_id DESC LIMIT 200");
+    if (!stmt.valid()) return result.dump();
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        const auto text = [&](int column) { const auto* value = sqlite3_column_text(stmt.get(), column); return value ? std::string(reinterpret_cast<const char*>(value)) : std::string{}; };
+        result.push_back({{"id", sqlite3_column_int64(stmt.get(), 0)}, {"cefId", sqlite3_column_int(stmt.get(), 1)},
+            {"page", sqlite3_column_int64(stmt.get(), 2)}, {"url", text(3)}, {"path", text(4)},
+            {"state", text(5)}, {"percent", sqlite3_column_int(stmt.get(), 6)}});
+    }
+    return result.dump();
+}
+
+std::vector<int64_t> CefRuntime::active_download_pages() const {
+    std::vector<int64_t> result;
+    SqliteStatement stmt(records_db_.get(), "SELECT DISTINCT page FROM downloads WHERE state='in-progress'");
+    if (!stmt.valid()) return result;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) result.push_back(sqlite3_column_int64(stmt.get(), 0));
+    return result;
+}
+
+bool CefRuntime::start_download(DownloadRecord record) {
+    SqliteStatement stmt(records_db_.get(), "INSERT INTO downloads(cef_id,page,url,path,state,percent) VALUES(?,?,?,?,?,?)");
+    if (!stmt.valid()) return false;
+    sqlite3_bind_int(stmt.get(), 1, static_cast<int>(record.id)); sqlite3_bind_int64(stmt.get(), 2, record.page);
+    sqlite3_bind_text(stmt.get(), 3, record.url.c_str(), static_cast<int>(record.url.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 4, record.path.c_str(), static_cast<int>(record.path.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 5, record.state.c_str(), static_cast<int>(record.state.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt.get(), 6, record.percent);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) { std::cerr << "download record insert failed: " << records_db_.error() << '\n'; return false; }
+    download_rows_[record.id] = sqlite3_last_insert_rowid(records_db_.get());
+    return true;
+}
+
+void CefRuntime::update_download(DownloadRecord record) {
+    const auto found = download_rows_.find(record.id);
+    if (found == download_rows_.end()) return;
+    bool persist = true;
+    SqliteStatement previous(records_db_.get(), "SELECT state,percent FROM downloads WHERE record_id=?");
+    sqlite3_bind_int64(previous.get(), 1, found->second);
+    if (previous.valid() && sqlite3_step(previous.get()) == SQLITE_ROW) {
+        const auto* previous_state = sqlite3_column_text(previous.get(), 0);
+        const std::string state = previous_state ? reinterpret_cast<const char*>(previous_state) : "";
+        const int percent = sqlite3_column_int(previous.get(), 1);
+        persist = state != record.state || (record.percent >= 0 && (percent < 0 || record.percent / 10 != percent / 10));
+    }
+    if (persist) {
+        SqliteStatement stmt(records_db_.get(), "UPDATE downloads SET url=?,path=CASE WHEN ?='' THEN path ELSE ? END,state=?,percent=? WHERE record_id=?");
+        if (!stmt.valid()) { std::cerr << "download record update failed: " << records_db_.error() << '\n'; return; }
+        sqlite3_bind_text(stmt.get(), 1, record.url.c_str(), static_cast<int>(record.url.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 2, record.path.c_str(), static_cast<int>(record.path.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 3, record.path.c_str(), static_cast<int>(record.path.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 4, record.state.c_str(), static_cast<int>(record.state.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt.get(), 5, record.percent); sqlite3_bind_int64(stmt.get(), 6, found->second);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) std::cerr << "download record update failed: " << records_db_.error() << '\n';
+    }
+    if (record.state == "complete" || record.state == "canceled" || record.state == "failed")
+        download_rows_.erase(found);
+}
+
+bool CefRuntime::cancel_download(int64_t record_id) {
+    SqliteStatement stmt(records_db_.get(), "SELECT cef_id FROM downloads WHERE record_id=? AND state='in-progress'");
+    if (!stmt.valid()) return false; sqlite3_bind_int64(stmt.get(), 1, record_id);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return false;
+    const auto cef_id = static_cast<uint32_t>(sqlite3_column_int(stmt.get(), 0));
+    for (const auto& client : clients_) if (client && client->cancel_download(cef_id)) return true;
+    return false;
+}
+
+bool CefRuntime::open_download(int64_t record_id, std::string* error) const {
+    SqliteStatement stmt(records_db_.get(), "SELECT path FROM downloads WHERE record_id=? AND state='complete'");
+    if (!stmt.valid()) { if (error) *error = records_db_.error(); return false; }
+    sqlite3_bind_int64(stmt.get(), 1, record_id);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) { if (error) *error = "completed download file was not found"; return false; }
+    const auto* stored_path = sqlite3_column_text(stmt.get(), 0);
+    const std::string utf8_path = stored_path ? reinterpret_cast<const char*>(stored_path) : "";
+    const std::filesystem::path path(CefString(utf8_path).ToWString());
+    if (path.empty() || !std::filesystem::exists(path)) {
+        if (error) *error = "completed download file was not found";
+        return false;
+    }
+#if defined(_WIN32)
+    if (reinterpret_cast<intptr_t>(ShellExecuteW(nullptr, L"open", path.c_str(),
+                                                  nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        if (error) *error = "Windows could not open the downloaded file";
+        return false;
+    }
+    return true;
+#else
+    if (error) *error = "opening downloaded files is unsupported on this platform";
+    return false;
+#endif
+}
+
 bool CefRuntime::set_capture_protection(bool enabled, std::string* error) {
     if (capture_protected_ == enabled && devtools_windows_.empty()) {
         capture_protected_ = enabled;
@@ -679,6 +834,13 @@ bool CefRuntime::initialize(const BrowserStoragePaths& storage, std::string* err
     std::error_code directory_error;
     std::filesystem::create_directories(storage.root, directory_error);
     if (directory_error) { if (error) *error = directory_error.message(); return false; }
+    default_downloads_root_ = storage.browsing / "Downloads";
+    if (!download_directory_override_) downloads_root_ = default_downloads_root_;
+    if (!records_db_.open(storage.database, error)) return false;
+    // CEF download handles and Page IDs belong to this process. Old active
+    // rows cannot be resumed or canceled and must not protect reused Page IDs.
+    if (!records_db_.exec("UPDATE downloads SET state='interrupted' WHERE state IN ('in-progress','pending')", error)) return false;
+    download_rows_.clear();
 #if defined(_WIN32)
     CefMainArgs args(GetModuleHandle(nullptr));
 #else

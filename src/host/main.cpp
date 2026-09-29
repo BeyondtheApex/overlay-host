@@ -21,6 +21,7 @@
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -96,14 +97,24 @@ int overlay_main() {
     profiles.register_commands(control_plane.commands());
     control_plane.script_plugins().set_runner_path(paths.executable / "plugin_runner.mjs");
     control_plane.plugin_catalog().set_root(paths.data / "plugins");
+    control_plane.plugin_catalog().set_profile_root(
+        paths.data / "profiles" / ("profile-" + profiles.active()) / "plugins");
+    control_plane.plugin_catalog().reserve_global_id("overlay_sample_plugin");
+    control_plane.plugin_catalog().reserve_global_id("workspace-manager");
     if (const auto catalog_error = control_plane.plugin_catalog().initialization_error(); !catalog_error.empty()) {
         std::cerr << "plugin registry load failed: " << catalog_error << "\n";
         return 6;
     }
-    control_plane.workspaces().set_path(profiles.workspace_path());
+    control_plane.workspaces().set_path(profiles.database_path());
     std::string workspace_error;
     if (!control_plane.workspaces().load(&workspace_error)) {
         std::cerr << "workspace state load failed: " << workspace_error << "\n";
+        return 6;
+    }
+    overlay::BrowserHistory browser_history;
+    browser_history.set_path(profiles.database_path());
+    if (!browser_history.load(&workspace_error)) {
+        std::cerr << "browser history load failed: " << workspace_error << "\n";
         return 6;
     }
     overlay::RenderCore renderer;
@@ -153,6 +164,8 @@ int overlay_main() {
 #if defined(OVERLAY_WITH_CEF)
     overlay::CefRuntime cef;
     cef.set_windowless_frame_rate(runtime_settings.snapshot().max_frame_rate);
+    if (!runtime_settings.snapshot().download_directory.empty())
+        cef.set_download_directory(std::filesystem::u8path(runtime_settings.snapshot().download_directory));
     if (!cef.set_capture_protection(capture_protected, &error)) {
         std::cerr << "CEF capture protection initialization failed: " << error << "\n";
         return 5;
@@ -165,6 +178,7 @@ int overlay_main() {
     std::unordered_map<ovl_id, std::pair<uint32_t, uint32_t>> page_sizes;
     std::unordered_map<ovl_id, ovl_id> view_pages;
     std::unordered_map<ovl_id, ovl_id> surface_pages;
+    std::unordered_map<ovl_id, std::string> page_owners;
     std::unordered_map<ovl_id, PopupSurface> popup_surfaces;
     std::mutex ime_ranges_mutex;
     std::unordered_map<ovl_id, RECT> ime_ranges;
@@ -203,7 +217,10 @@ int overlay_main() {
     const auto settings_json = [&runtime_settings] {
         const auto settings = runtime_settings.snapshot();
         return nlohmann::json{{"maxFrameRate", settings.max_frame_rate},
-                              {"excludeFromCapture", settings.exclude_from_capture}}.dump();
+                              {"excludeFromCapture", settings.exclude_from_capture},
+                              {"searchUrl", settings.search_url}, {"tabIdleMinutes", settings.tab_idle_minutes},
+                              {"tabArchiveDays", settings.tab_archive_days}, {"pluginIdleMinutes", settings.plugin_idle_minutes},
+                              {"downloadDirectory", settings.download_directory}}.dump();
     };
     control_plane.commands().register_command(
         {"overlay.settings.get", "Get host runtime settings", 0},
@@ -223,12 +240,47 @@ int overlay_main() {
                     return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "maxFrameRate must be between 1 and 240"};
                 desired.max_frame_rate = static_cast<uint32_t>(frame_rate);
             }
+            if (value.contains("searchUrl")) {
+                if (!value.at("searchUrl").is_string())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "searchUrl must be a string"};
+                desired.search_url = value.at("searchUrl").get<std::string>();
+                if (!overlay::RuntimeSettings::valid_search_url(desired.search_url))
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "searchUrl must use http or https and contain {query}"};
+            }
+            if (value.contains("tabIdleMinutes")) {
+                if (!value.at("tabIdleMinutes").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabIdleMinutes must be an integer"};
+                const auto minutes = value.at("tabIdleMinutes").get<uint64_t>();
+                if (minutes > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabIdleMinutes is too large"};
+                desired.tab_idle_minutes = static_cast<uint32_t>(minutes);
+            }
+            if (value.contains("tabArchiveDays")) {
+                if (!value.at("tabArchiveDays").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabArchiveDays must be an integer"};
+                const auto days = value.at("tabArchiveDays").get<uint64_t>();
+                if (days > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabArchiveDays is too large"};
+                desired.tab_archive_days = static_cast<uint32_t>(days);
+            }
+            if (value.contains("pluginIdleMinutes")) {
+                if (!value.at("pluginIdleMinutes").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "pluginIdleMinutes must be an integer"};
+                const auto minutes = value.at("pluginIdleMinutes").get<uint64_t>();
+                if (minutes > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "pluginIdleMinutes is too large"};
+                desired.plugin_idle_minutes = static_cast<uint32_t>(minutes);
+            }
+            if (value.contains("downloadDirectory")) {
+                if (!value.at("downloadDirectory").is_string())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "downloadDirectory must be a string"};
+                desired.download_directory = value.at("downloadDirectory").get<std::string>();
+            }
             if (value.contains("excludeFromCapture")) {
                 if (!value.at("excludeFromCapture").is_boolean())
                     return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "excludeFromCapture must be a boolean"};
                 desired.exclude_from_capture = value.at("excludeFromCapture").get<bool>();
             }
-            if (!value.contains("maxFrameRate") && !value.contains("excludeFromCapture"))
+            if (!value.contains("maxFrameRate") && !value.contains("excludeFromCapture") && !value.contains("searchUrl") &&
+                !value.contains("tabIdleMinutes") && !value.contains("tabArchiveDays") && !value.contains("pluginIdleMinutes") &&
+                !value.contains("downloadDirectory"))
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "no supported settings were provided"};
             std::string settings_error;
             auto restore_capture = [&] {
@@ -251,8 +303,10 @@ int overlay_main() {
                 }
             }
             cef.set_windowless_frame_rate(desired.max_frame_rate);
+            cef.set_download_directory(std::filesystem::u8path(desired.download_directory));
             if (!runtime_settings.update(desired, &settings_error)) {
                 cef.set_windowless_frame_rate(previous.max_frame_rate);
+                cef.set_download_directory(std::filesystem::u8path(previous.download_directory));
                 restore_capture();
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, std::move(settings_error)};
             }
@@ -308,8 +362,8 @@ int overlay_main() {
                 {"height", found->second.height}, {"regions", std::move(regions)}}.dump(), {}};
         }, 0);
     auto page_creator =
-        [&control_plane, &cef, &renderer, &input_coordinator, camera_node, desktop_output_id, trusted_manager_prefix, &dom_regions, &dom_regions_mutex, &ime_ranges_mutex, &ime_ranges, &page_views, &page_nodes, &page_surfaces, &page_sizes, &view_pages, &surface_pages, &popup_surfaces](const ovl_page_create_request* request,
-                                                        ovl_page_create_response* response) {
+        [&control_plane, &cef, &renderer, &input_coordinator, camera_node, desktop_output_id, trusted_manager_prefix, &dom_regions, &dom_regions_mutex, &ime_ranges_mutex, &ime_ranges, &page_views, &page_nodes, &page_surfaces, &page_sizes, &view_pages, &surface_pages, &page_owners, &popup_surfaces](const ovl_page_create_request* request,
+                                                        ovl_page_create_response* response, const std::string& owner) {
             if (!request || !response || !request->url.data || request->url.size == 0 || request->width == 0 ||
                 request->height == 0 || !std::isfinite(request->x) || !std::isfinite(request->y) ||
                 !std::isfinite(request->z) || !std::isfinite(request->scale_x) ||
@@ -321,7 +375,11 @@ int overlay_main() {
             const ovl_id node = control_plane.scene().create_node(parent, "page");
             const ovl_id surface = control_plane.scene().create_surface(
                 "cef", request->width, request->height);
-            if (!node || !surface) return ovl_result{OVL_INTERNAL_ERROR, {"scene allocation failed", 23}};
+            if (!node || !surface) {
+                if (node) control_plane.scene().destroy(node);
+                if (surface) control_plane.scene().destroy(surface);
+                return ovl_result{OVL_INTERNAL_ERROR, {"scene allocation failed", 23}};
+            }
             overlay::Transform transform = overlay::Transform::identity();
             transform.matrix[0] = request->scale_x > 0.0f ? request->scale_x : static_cast<float>(request->width);
             transform.matrix[5] = request->scale_y > 0.0f ? request->scale_y : static_cast<float>(request->height);
@@ -329,12 +387,16 @@ int overlay_main() {
             transform.matrix[13] = request->y;
             transform.matrix[14] = request->z;
             if (!control_plane.scene().update_node(node, transform, 0, true)) {
+                control_plane.scene().destroy(node);
+                control_plane.scene().destroy(surface);
                 return ovl_result{OVL_INTERNAL_ERROR, {"node initialization failed", 25}};
             }
             const ovl_id view = control_plane.scene().create_view(node, surface);
-            if (!view) return ovl_result{OVL_INTERNAL_ERROR, {"view allocation failed", 22}};
-            control_plane.scene().update_view(view, request->opacity, true);
-            control_plane.scene().bind_view_output(view, desktop_output_id);
+            if (!view || !control_plane.scene().update_view(view, request->opacity, true)) {
+                control_plane.scene().destroy(node);
+                control_plane.scene().destroy(surface);
+                return ovl_result{OVL_INTERNAL_ERROR, {"view allocation failed", 22}};
+            }
             std::string url(request->url.data, request->url.size);
             const auto host_api_policy = [trusted_manager_prefix](const std::string& candidate) {
                 return candidate.rfind(trusted_manager_prefix, 0) == 0 &&
@@ -480,19 +542,20 @@ int overlay_main() {
                 page_nodes[response->page] = node;
                 page_surfaces[response->page] = surface;
                 surface_pages[surface] = response->page;
+                page_owners[response->page] = owner;
                 page_sizes[response->page] = {request->width, request->height};
                 view_pages[view] = response->page;
             }
             return ovl_result{OVL_OK, {nullptr, 0}};
         };
     auto page_destroyer =
-        [&control_plane, &cef, &renderer, &input_coordinator, &dom_regions, &dom_regions_mutex, &ime_ranges_mutex, &ime_ranges, &page_views, &page_nodes, &page_surfaces, &page_sizes, &view_pages, &surface_pages, &popup_surfaces](const ovl_page_destroy_request* request) {
+        [&control_plane, &cef, &renderer, &input_coordinator, &dom_regions, &dom_regions_mutex, &ime_ranges_mutex, &ime_ranges, &page_views, &page_nodes, &page_surfaces, &page_sizes, &view_pages, &surface_pages, &page_owners, &popup_surfaces](const ovl_page_destroy_request* request) {
             if (!request) return ovl_result{OVL_INVALID_ARGUMENT, {"invalid page destroy request", 28}};
             std::string error;
-            input_coordinator.remove_page(request->page);
             if (!cef.close_page(static_cast<int64_t>(request->page), &error)) {
                 return ovl_result{OVL_NOT_FOUND, {"CEF page close failed", 21}};
             }
+            input_coordinator.remove_page(request->page);
             control_plane.scene().destroy(request->view);
             control_plane.scene().destroy(request->node);
             control_plane.scene().destroy(request->surface);
@@ -509,6 +572,7 @@ int overlay_main() {
                     popup_surfaces.erase(popup);
                 }
                 page_views.erase(request->page);
+                page_owners.erase(request->page);
                 page_nodes.erase(request->page);
                 page_surfaces.erase(request->page);
                 surface_pages.erase(request->surface);
@@ -564,7 +628,92 @@ int overlay_main() {
     control_plane.plugins().set_page_destroyer(page_destroyer);
     control_plane.plugins().set_page_resizer(page_resizer);
     control_plane.plugins().set_page_navigator(page_navigator);
-    overlay::BrowserWorkspaceController browser_workspaces(control_plane, cef, tab_pages);
+    control_plane.commands().register_command(
+        {"overlay.plugin.pages.list", "List pages owned by installed plugins", 0},
+        [&control_plane, &cef, &dom_regions_mutex, &page_owners, &page_views, &page_nodes, &tab_pages](const std::string&) {
+            nlohmann::json result = nlohmann::json::array();
+            std::vector<std::tuple<ovl_id, std::string, ovl_id, ovl_id>> pages;
+            {
+                std::lock_guard lock(dom_regions_mutex);
+                for (const auto& [page, owner] : page_owners) {
+                    if (owner.empty() || std::any_of(tab_pages.begin(), tab_pages.end(),
+                        [page](const auto& tab) { return tab.second == page; })) continue;
+                    const auto view = page_views.find(page), node = page_nodes.find(page);
+                    if (view != page_views.end() && node != page_nodes.end()) pages.emplace_back(page, owner, view->second, node->second);
+                }
+            }
+            const auto scene = control_plane.scene().snapshot();
+            for (const auto& [page, owner, view_id, node_id] : pages) {
+                overlay::CefRuntime::PageStatus status;
+                if (!cef.query_page(page, &status)) continue;
+                const auto view = std::find_if(scene.views.begin(), scene.views.end(), [view_id](const auto& item) { return item.id == view_id; });
+                const auto node = std::find_if(scene.nodes.begin(), scene.nodes.end(), [node_id](const auto& item) { return item.id == node_id; });
+                if (view == scene.views.end() || node == scene.nodes.end()) continue;
+                result.push_back({{"page", page}, {"owner", owner}, {"url", status.url}, {"view", view_id},
+                    {"node", node_id}, {"visible", view->visible && view->output != 0},
+                    {"opacity", view->opacity}, {"interactive", view->interactive},
+                    {"transform", node->local_transform.matrix}});
+            }
+            return overlay::CommandResult{OVL_OK, result.dump(), {}};
+        }, 0);
+    control_plane.commands().register_command(
+        {"overlay.plugin.page.view.update", "Show or close a plugin Page View on the desktop scene", 0},
+        [&control_plane, desktop_output_id, camera_node, &dom_regions_mutex, &page_views, &page_nodes, &page_owners, &tab_pages](const std::string& arguments) {
+            const auto value = nlohmann::json::parse(arguments);
+            const ovl_id page = value.at("page").get<ovl_id>();
+            ovl_id view = 0, node = 0;
+            {
+                std::lock_guard lock(dom_regions_mutex);
+                const auto owner = page_owners.find(page);
+                if (!page_views.contains(page) || !page_nodes.contains(page) ||
+                    owner == page_owners.end() || owner->second.empty() ||
+                    std::any_of(tab_pages.begin(), tab_pages.end(), [page](const auto& tab) { return tab.second == page; }))
+                    return overlay::CommandResult{OVL_NOT_FOUND, {}, "plugin page was not found"};
+                view = page_views.at(page); node = page_nodes.at(page);
+            }
+            const auto snapshot = control_plane.scene().snapshot();
+            const auto current_view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+                [view](const auto& item) { return item.id == view; });
+            const auto current_node = std::find_if(snapshot.nodes.begin(), snapshot.nodes.end(),
+                [node](const auto& item) { return item.id == node; });
+            if (current_view == snapshot.views.end() || current_node == snapshot.nodes.end())
+                return overlay::CommandResult{OVL_NOT_FOUND, {}, "plugin page scene View was not found"};
+            const bool visible = value.value("visible", current_view->visible && current_view->output != 0);
+            const float opacity = value.value("opacity", current_view->opacity);
+            const bool interactive = value.value("interactive", current_view->interactive);
+            if (!std::isfinite(opacity) || opacity < 0.0f || opacity > 1.0f)
+                return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "opacity must be between 0 and 1"};
+            overlay::Transform transform = current_node->local_transform;
+            if (value.contains("matrix")) {
+                const auto& matrix = value.at("matrix");
+                if (!matrix.is_array() || matrix.size() != 16)
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "matrix must contain 16 numbers"};
+                for (size_t index = 0; index < transform.matrix.size(); ++index) {
+                    if (!matrix.at(index).is_number())
+                        return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "matrix values must be numbers"};
+                    transform.matrix[index] = matrix.at(index).get<float>();
+                    if (!std::isfinite(transform.matrix[index]))
+                        return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "matrix values must be finite"};
+                }
+            }
+            if (!visible) {
+                if (!control_plane.scene().update_node(node, transform, current_node->order, true) ||
+                    !control_plane.scene().bind_view_output(view, 0) ||
+                    !control_plane.scene().update_view(view, opacity, interactive, false))
+                    return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be closed"};
+                return overlay::CommandResult{OVL_OK, "{}", {}};
+            }
+            const auto output = std::find_if(snapshot.outputs.begin(), snapshot.outputs.end(),
+                [desktop_output_id](const auto& item) { return item.id == desktop_output_id; });
+            if (output == snapshot.outputs.end()) return overlay::CommandResult{OVL_NOT_FOUND, {}, "desktop output was not found"};
+            if (!control_plane.scene().reparent_node(node, camera_node) ||
+                !control_plane.scene().update_node(node, transform, current_node->order, true) ||
+                !control_plane.scene().bind_view_output(view, desktop_output_id) ||
+                !control_plane.scene().update_view(view, opacity, interactive, true))
+                return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be shown"};
+            return overlay::CommandResult{OVL_OK, "{}", {}};
+        }, 0);
+    overlay::BrowserWorkspaceController browser_workspaces(control_plane, cef, browser_history, runtime_settings, tab_pages, page_owners);
     browser_workspaces.restore_pages();
     browser_workspaces.register_commands();
     std::string restore_error;
@@ -586,6 +735,7 @@ int overlay_main() {
 
     std::string plugin_error;
     const auto plugin_root = executable_directory;
+    control_plane.plugins().set_storage_root(paths.data / "plugins");
     if (!control_plane.plugins().load(plugin_root, "overlay_sample_plugin", "0.1.0", &plugin_error)) {
         std::cerr << "sample page plugin not loaded: " << plugin_error << "\n";
     }
@@ -626,7 +776,23 @@ int overlay_main() {
             std::unordered_set<ovl_id> consuming_pages;
             for (const auto& view : frame_snapshot.views) {
                 if (view.output == 0 || !view.visible) continue;
-                if (const auto found = view_pages.find(view.id); found != view_pages.end()) consuming_pages.insert(found->second);
+                const auto consuming_output = std::find_if(frame_snapshot.outputs.begin(), frame_snapshot.outputs.end(),
+                    [&](const auto& item) { return item.id == view.output; });
+                if (consuming_output == frame_snapshot.outputs.end() ||
+                    (consuming_output->id != desktop_output_id && native_output_manager_ptr &&
+                     !native_output_manager_ptr->output_visible(consuming_output->id))) continue;
+                auto node = std::find_if(frame_snapshot.nodes.begin(), frame_snapshot.nodes.end(),
+                    [&](const auto& item) { return item.id == view.node; });
+                bool visible = true;
+                while (node != frame_snapshot.nodes.end()) {
+                    if (!node->visible) { visible = false; break; }
+                    const ovl_id parent = node->parent;
+                    if (!parent) break;
+                    node = std::find_if(frame_snapshot.nodes.begin(), frame_snapshot.nodes.end(),
+                        [parent](const auto& item) { return item.id == parent; });
+                }
+                if (!visible || node == frame_snapshot.nodes.end()) continue;
+                if (const auto found = surface_pages.find(view.surface); found != surface_pages.end()) consuming_pages.insert(found->second);
             }
             for (const auto& [page, surface] : page_surfaces) {
                 (void)surface;
@@ -634,6 +800,7 @@ int overlay_main() {
                 cef.set_page_visible(page, visible);
                 if (visible) cef.request_frame(page);
             }
+            browser_workspaces.tick(consuming_pages, std::chrono::system_clock::now());
             next_external_frame = now + frame_interval;
         }
         const auto input_events = window.drain_input_events();

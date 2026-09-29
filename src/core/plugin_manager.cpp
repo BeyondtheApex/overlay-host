@@ -530,7 +530,7 @@ ovl_result OVL_ABI_CALL PluginManager::create_page(
         creator = instance->manager->page_creator_;
     }
     if (!creator) return result(OVL_UNSUPPORTED, "CEF page backend is not available");
-    const ovl_result created = creator(request, response);
+    const ovl_result created = creator(request, response, instance->id);
     if (created.code == OVL_OK) {
         instance->pages.push_back(*response);
     }

@@ -47,8 +47,24 @@ bool NativeOutputManager::set_capture_protection(bool enabled, std::string* erro
     return true;
 }
 
+bool NativeOutputManager::output_visible(ovl_id output) const {
+    for (const auto& [id, item] : outputs_) {
+        (void)id;
+        if (item->output != output) continue;
+        const HWND hwnd = static_cast<HWND>(item->window.native_handle());
+        return !item->closed && hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+    }
+    return true;
+}
+
 std::optional<ovl_id> NativeOutputManager::page_for_view_locked(ovl_id view_id) const {
     if (const auto direct = view_pages_.find(view_id); direct != view_pages_.end()) return direct->second;
+    const auto snapshot = control_plane_.scene().snapshot();
+    const auto view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+        [view_id](const View& item) { return item.id == view_id; });
+    if (view != snapshot.views.end()) {
+        if (const auto page = surface_pages_.find(view->surface); page != surface_pages_.end()) return page->second;
+    }
     return std::nullopt;
 }
 
@@ -136,18 +152,20 @@ void NativeOutputManager::resize_output_pages(const NativeOutput& output, uint32
     std::vector<AttachedPage> pages;
     {
         std::lock_guard lock(dom_regions_mutex_);
-        for (const auto& [page, view_id] : page_views_) {
-            const auto view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
-                                           [view_id](const View& item) { return item.id == view_id; });
-            if (view == snapshot.views.end() || view->output != output.output) continue;
+        // Consumer Views share a Page Surface but are not its primary View.
+        // Resize the View on this Output without moving its desktop sibling.
+        for (const auto& view : snapshot.views) {
+            if (view.output != output.output) continue;
+            const auto owner = surface_pages_.find(view.surface);
+            if (owner == surface_pages_.end()) continue;
             const auto node = std::find_if(snapshot.nodes.begin(), snapshot.nodes.end(),
-                                           [&](const Node& item) { return item.id == view->node; });
-            if (node == snapshot.nodes.end()) continue;
+                                           [&](const Node& item) { return item.id == view.node; });
+            if (node == snapshot.nodes.end() || node->parent != output.camera_node) continue;
             const auto& matrix = node->local_transform.matrix;
             const float page_width = matrix[0], page_height = matrix[5];
             const float x = matrix[12] - page_width * 0.5f + static_cast<float>(old_width) * 0.5f;
             const float y = static_cast<float>(old_height) * 0.5f - matrix[13] - page_height * 0.5f;
-            pages.push_back({page, view->node, node->order, node->visible, matrix[14], x, y,
+            pages.push_back({owner->second, view.node, node->order, node->visible, matrix[14], x, y,
                 static_cast<float>(old_width) - x - page_width,
                 static_cast<float>(old_height) - y - page_height});
         }

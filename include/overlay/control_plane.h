@@ -90,6 +90,8 @@ private:
     PageResizer page_resizer_;
     PageNavigator page_navigator_;
     std::unordered_map<ovl_id, ovl_page_create_response> managed_pages_;
+    std::unordered_map<ovl_id, std::vector<ovl_id>> page_consumers_;
+    std::unordered_map<ovl_id, std::string> page_owners_;
     mutable std::mutex main_thread_mutex_;
     mutable std::deque<std::pair<std::function<CommandResult()>, std::promise<CommandResult>>> main_thread_tasks_;
     std::thread::id main_thread_id_{};

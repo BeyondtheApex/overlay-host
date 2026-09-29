@@ -18,14 +18,18 @@ public:
     PluginCatalog(PluginManager& native_plugins, ScriptPluginManager& script_plugins);
 
     void set_root(std::filesystem::path root);
+    void set_profile_root(std::filesystem::path root);
+    void reserve_global_id(std::string id);
     std::string initialization_error() const;
     bool install(const std::filesystem::path& source, std::string id, std::string version,
-                 std::string kind, bool enable, std::string* error);
+                 std::string kind, bool enable, std::string* error, const std::string& scope = "global");
     bool link(const std::filesystem::path& source, std::string id, std::string version,
-              std::string kind, bool enable, std::string* error);
-    bool enable(const std::string& id, const std::string& version, std::string* error);
-    bool disable(const std::string& id, std::string* error);
-    bool remove(const std::string& id, const std::string& version, std::string* error);
+              std::string kind, bool enable, std::string* error, const std::string& scope = "global");
+    bool enable(const std::string& id, const std::string& version, std::string* error, const std::string& scope = "global");
+    bool disable(const std::string& id, std::string* error, const std::string& scope = "global");
+    bool start_runtime(const std::string& id, const std::string& version, std::string* error, const std::string& scope = "global");
+    bool stop_runtime(const std::string& id, std::string* error, const std::string& scope = "global");
+    bool remove(const std::string& id, const std::string& version, std::string* error, const std::string& scope = "global");
     bool restore(std::string* error);
     std::string to_json() const;
 
@@ -37,20 +41,27 @@ private:
         std::filesystem::path path;
         bool enabled{};
         bool linked{};
+        bool background_service{};
+        std::string scope{"global"};
     };
-    bool load_registry(std::string* error);
-    bool save_registry(std::string* error) const;
+    bool load_registry(const std::string& scope, std::string* error);
+    bool save_registry(const std::string& scope, std::string* error) const;
     bool install_locked(const std::filesystem::path& source, std::string id, std::string version,
-                        std::string kind, bool enable, bool linked, std::string* error);
+                        std::string kind, bool enable, bool linked, std::string* error, const std::string& scope);
     bool activate(Package& package, std::string* error);
     bool deactivate(const std::string& id, std::string* error);
+    bool shadowed(const Package& package) const;
+    const std::filesystem::path& root_for(const std::string& scope) const;
 
     PluginManager& native_plugins_;
     ScriptPluginManager& script_plugins_;
     std::filesystem::path root_;
+    std::filesystem::path profile_root_;
     mutable std::mutex mutex_;
     std::vector<Package> packages_;
+    std::vector<std::string> reserved_global_ids_;
     bool registry_corrupt_{};
+    bool profile_registry_corrupt_{};
     std::string initialization_error_;
 };
 

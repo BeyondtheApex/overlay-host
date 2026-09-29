@@ -221,29 +221,32 @@ int main() {
         const auto root = std::filesystem::temp_directory_path() /
             ("overlay-workspace-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(root);
-        const auto path = root / "workspaces.json";
-        overlay::WorkspaceStore store;
-        store.set_path(path);
-        std::string store_error;
-        const auto workspace = store.create_workspace("One", &store_error);
-        if (!workspace) throw std::runtime_error("initial workspace save failed: " + store_error);
-        const auto tab = store.create_tab(workspace->id, "https://example.test", "Example", &store_error);
-        if (!tab) throw std::runtime_error("existing workspace file could not be replaced: " + store_error);
-        if (!store.update_tab(tab->id, "https://example.test/second", "Second"))
-            throw std::runtime_error("subsequent workspace file replacement failed");
-        overlay::WorkspaceStore restored;
-        restored.set_path(path);
-        if (!restored.load(&store_error) || restored.workspaces().size() != 1 ||
-            restored.tabs(workspace->id).size() != 1 ||
-            restored.tabs(workspace->id).front().url != "https://example.test/second")
-            throw std::runtime_error("workspace data did not survive replacement: " + store_error);
+        {
+            const auto path = root / "browser.db";
+            overlay::WorkspaceStore store;
+            store.set_path(path);
+            std::string store_error;
+            if (!store.load(&store_error)) throw std::runtime_error("browser database could not be opened: " + store_error);
+            const auto workspace = store.create_workspace("One", &store_error);
+            if (!workspace) throw std::runtime_error("initial workspace insert failed: " + store_error);
+            const auto tab = store.create_tab(workspace->id, "https://example.test", "Example", &store_error);
+            if (!tab) throw std::runtime_error("tab insert failed: " + store_error);
+            if (!store.update_tab(tab->id, "https://example.test/second", "Second"))
+                throw std::runtime_error("tab update failed");
+            overlay::WorkspaceStore restored;
+            restored.set_path(path);
+            if (!restored.load(&store_error) || restored.workspaces().size() != 1 ||
+                restored.tabs(workspace->id).size() != 1 ||
+                restored.tabs(workspace->id).front().url != "https://example.test/second")
+                throw std::runtime_error("workspace data did not survive database reopen: " + store_error);
 
-        const auto directory_target = root / "not-a-file";
-        std::filesystem::create_directories(directory_target);
-        overlay::WorkspaceStore failing;
-        failing.set_path(directory_target);
-        assert(!failing.create_workspace("Must roll back", &store_error));
-        assert(failing.workspaces().empty());
+            const auto directory_target = root / "not-a-file";
+            std::filesystem::create_directories(directory_target);
+            overlay::WorkspaceStore failing;
+            failing.set_path(directory_target);
+            assert(!failing.load(&store_error));
+            assert(failing.workspaces().empty());
+        }
         std::filesystem::remove_all(root);
     }
     {
@@ -348,7 +351,7 @@ int main() {
         std::filesystem::create_directories(root);
         {
             std::ofstream manifest(root / "plugin.json");
-            manifest << R"({"entry":"plugin.mts"})";
+            manifest << R"({"entry":"plugin.mts","backgroundService":true})";
             std::ofstream script(root / "plugin.mts");
             script << R"JS(export function activate(overlay: any) {
                 let hits = 0;
@@ -383,6 +386,9 @@ int main() {
         { std::ofstream manifest(broken / "plugin.json"); manifest << R"({"entry":"missing.mts"})"; }
         assert(!scripted.plugin_catalog().install(broken, "catalog-test", "3.0.0", "script", true, &script_error));
         const auto catalog = nlohmann::json::parse(scripted.plugin_catalog().to_json());
+        assert(std::any_of(catalog.begin(), catalog.end(), [](const nlohmann::json& package) {
+            return package.value("id", "") == "catalog-test" && package.value("backgroundService", false);
+        }));
         assert(std::count_if(catalog.begin(), catalog.end(), [](const nlohmann::json& package) {
             return package.value("enabled", false);
         }) == 1);
@@ -473,6 +479,89 @@ int main() {
         }
         std::filesystem::remove_all(root, cleanup_error);
         std::filesystem::remove_all(catalog_root, cleanup_error);
+    }
+    {
+        const auto root = std::filesystem::temp_directory_path() / "overlay_plugin_scopes_test";
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(root, cleanup_error);
+        std::filesystem::create_directories(root / "source");
+        { std::ofstream manifest(root / "source/plugin.json"); manifest << R"({"entry":"plugin.mts"})"; }
+        { std::ofstream script(root / "source/plugin.mts");
+          script << R"JS(export function activate(overlay: any) {
+              overlay.commands.register('scopes.test.status', 'scope status', () => ({active: true}));
+          })JS"; }
+        std::string error;
+        const auto runner = std::filesystem::path(OVERLAY_SOURCE_DIR) / "src/script/plugin_runner.mjs";
+        {
+            overlay::ControlPlane first;
+            first.script_plugins().set_runner_path(runner);
+            first.plugin_catalog().set_root(root / "global");
+            first.plugin_catalog().set_profile_root(root / "profile-a");
+            assert(first.execute("overlay.package.install", nlohmann::json{{"source", (root / "source").string()},
+                {"id", "scoped-test"}, {"version", "1"}, {"kind", "script"}, {"enable", true},
+                {"scope", "profile"}}.dump()).code == OVL_OK);
+            assert(first.execute("scopes.test.status", "{}").code == OVL_OK);
+            assert(first.plugin_catalog().install(root / "source", "scoped-test", "1", "script", true, &error));
+            const auto installed = nlohmann::json::parse(first.plugin_catalog().to_json());
+            assert(installed.size() == 2);
+            assert(std::any_of(installed.begin(), installed.end(), [](const auto& item) {
+                return item.at("scope") == "global" && item.at("active") == true;
+            }));
+            assert(std::any_of(installed.begin(), installed.end(), [](const auto& item) {
+                return item.at("scope") == "profile" && item.at("shadowed") == true;
+            }));
+            assert(first.plugin_catalog().disable("scoped-test", &error));
+            assert(first.execute("scopes.test.status", "{}").code == OVL_OK);
+            assert(first.plugin_catalog().enable("scoped-test", "1", &error));
+            const auto profile_entry = root / "profile-a/packages/scoped-test/1/plugin.mts";
+            std::filesystem::remove(profile_entry);
+            assert(!first.plugin_catalog().disable("scoped-test", &error));
+            assert(first.execute("scopes.test.status", "{}").code == OVL_OK);
+            assert(!first.plugin_catalog().remove("scoped-test", "1", &error));
+            assert(first.execute("scopes.test.status", "{}").code == OVL_OK);
+            assert(std::filesystem::exists(root / "global/packages/scoped-test/1/plugin.json"));
+            std::filesystem::copy_file(root / "source/plugin.mts", profile_entry);
+            assert(first.plugin_catalog().install(root / "source", "scoped-test", "2", "script", false, &error));
+            assert(first.plugin_catalog().remove("scoped-test", "1", &error));
+            assert(first.execute("scopes.test.status", "{}").code == OVL_OK);
+            assert(first.plugin_catalog().remove("scoped-test", "2", &error));
+            assert(first.plugin_catalog().install(root / "source", "shared-test", "1", "script", false, &error));
+            assert(first.script_plugins().stop("scoped-test", &error));
+        }
+        {
+            overlay::ControlPlane other;
+            other.script_plugins().set_runner_path(runner);
+            other.plugin_catalog().set_root(root / "global");
+            other.plugin_catalog().set_profile_root(root / "profile-b");
+            assert(other.plugin_catalog().restore(&error));
+            const auto installed = nlohmann::json::parse(other.plugin_catalog().to_json());
+            assert(installed.size() == 1 && installed[0].at("id") == "shared-test");
+            assert(other.execute("scopes.test.status", "{}").code == OVL_NOT_FOUND);
+        }
+        {
+            overlay::ControlPlane first;
+            first.script_plugins().set_runner_path(runner);
+            first.plugin_catalog().set_root(root / "global");
+            first.plugin_catalog().set_profile_root(root / "profile-a");
+            first.plugin_catalog().reserve_global_id("scoped-test");
+            assert(!first.plugin_catalog().install(root / "source", "scoped-test", "2", "script", true, &error));
+            assert(first.plugin_catalog().restore(&error));
+            assert(first.execute("scopes.test.status", "{}").code == OVL_NOT_FOUND);
+            const auto reserved = nlohmann::json::parse(first.plugin_catalog().to_json());
+            assert(std::any_of(reserved.begin(), reserved.end(), [](const auto& item) {
+                    return item.at("id") == "scoped-test" && item.at("shadowed") == true;
+                }));
+        }
+        {
+            overlay::ControlPlane first;
+            first.script_plugins().set_runner_path(runner);
+            first.plugin_catalog().set_root(root / "global");
+            first.plugin_catalog().set_profile_root(root / "profile-a");
+            assert(first.plugin_catalog().restore(&error));
+            assert(first.execute("scopes.test.status", "{}").code == OVL_OK);
+            assert(nlohmann::json::parse(first.plugin_catalog().to_json()).size() == 2);
+        }
+        std::filesystem::remove_all(root, cleanup_error);
     }
 #endif
     return 0;

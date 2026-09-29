@@ -1,6 +1,7 @@
 #pragma once
 
 #include <overlay/browser_profiles.h>
+#include <overlay/sqlite_store.h>
 
 #include <cstdint>
 #include <condition_variable>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(OVERLAY_WITH_CEF)
@@ -38,6 +40,15 @@ using CefHostCallCallback = std::function<std::string(int64_t, const std::string
 using CefHostApiPolicy = std::function<bool(const std::string&)>;
 using CefNavigationCallback = std::function<void(int64_t, const std::string&, const std::string&, bool, const std::string&)>;
 
+struct DownloadRecord {
+    uint32_t id{};
+    int64_t page{};
+    std::string url;
+    std::string path;
+    std::string state;
+    int percent{-1};
+};
+
 class CefRuntime final {
 public:
     struct PageStatus {
@@ -60,6 +71,13 @@ public:
     // every live windowless browser.
     void set_windowless_frame_rate(uint32_t frame_rate);
     void set_navigation_callback(CefNavigationCallback callback);
+    void set_download_directory(std::filesystem::path path);
+    std::string downloads_json() const;
+    std::vector<int64_t> active_download_pages() const;
+    bool start_download(DownloadRecord record);
+    void update_download(DownloadRecord record);
+    bool cancel_download(int64_t record_id);
+    bool open_download(int64_t record_id, std::string* error = nullptr) const;
     uint32_t windowless_frame_rate() const { return windowless_frame_rate_; }
     bool set_capture_protection(bool enabled, std::string* error = nullptr);
     bool initialize(const BrowserStoragePaths& storage, std::string* error);
@@ -118,6 +136,11 @@ private:
     CefNavigationCallback navigation_callback_;
     uint64_t frame_sequence_{1};
     int64_t next_page_id_{1};
+    std::filesystem::path downloads_root_;
+    std::filesystem::path default_downloads_root_;
+    bool download_directory_override_{};
+    SqliteStore records_db_;
+    std::unordered_map<uint32_t, int64_t> download_rows_;
 };
 
 }
