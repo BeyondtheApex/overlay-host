@@ -22,6 +22,7 @@ class ScriptPluginManager final {
 public:
     struct Instance;
     using HostCall = std::function<CommandResult(const std::string&, const std::string&, const std::string&)>;
+    using ResourceCleanup = std::function<bool(const std::string&, std::string*)>;
 
     ScriptPluginManager(CommandRegistry& commands, EventBus& events, InputRouter& input, HostCall host_call);
     ~ScriptPluginManager();
@@ -30,6 +31,7 @@ public:
     ScriptPluginManager& operator=(const ScriptPluginManager&) = delete;
 
     void set_runner_path(std::filesystem::path path);
+    void set_resource_cleanup(ResourceCleanup cleanup) { resource_cleanup_ = std::move(cleanup); }
     void request_shutdown();
     bool load(const std::filesystem::path& package_root, std::string id, std::string version, std::string* error);
     bool stop(const std::string& id, std::string* error);
@@ -41,6 +43,7 @@ private:
     EventBus& events_;
     InputRouter& input_;
     HostCall host_call_;
+    ResourceCleanup resource_cleanup_;
     std::filesystem::path runner_path_;
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::unique_ptr<Instance>> instances_;

@@ -29,6 +29,12 @@ extern "C" OVL_ABI_EXPORT ovl_result OVL_ABI_CALL overlay_plugin_entry(
     const ovl_result registered = context->host->register_command(context->host, &description,
         &blocking_command, nullptr, &registration);
     if (registered.code != OVL_OK) return registered;
+    static constexpr char node_name[] = "lifecycle-orphan";
+    ovl_node_create_request node_request{sizeof(node_request), OVL_ABI_VERSION, 0,
+        {node_name, static_cast<uint32_t>(std::strlen(node_name))}};
+    ovl_node_create_response node_response{sizeof(node_response), OVL_ABI_VERSION, 0};
+    const ovl_result created = context->host->create_node(context->host, &node_request, &node_response);
+    if (created.code != OVL_OK) return created;
     *state = nullptr;
     *stop_callback = [](void*) {};
     return ok();

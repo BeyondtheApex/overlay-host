@@ -14,8 +14,13 @@ struct ServiceManager::Entry {
     uint64_t id{};
     std::string name;
     mutable std::mutex mutex;
+    mutable std::mutex cleanup_mutex;
     std::string log;
+    std::string command_line;
+    std::string working_directory;
     std::string ready_marker;
+    uint32_t ready_timeout_ms{};
+    bool restart_claimed{};
     bool ready{};
     uint32_t exit_code{STILL_ACTIVE};
     std::atomic<bool> finished{false};
@@ -44,8 +49,14 @@ uint64_t ServiceManager::start(std::string name, std::string command_line, std::
     auto entry = std::make_shared<Entry>();
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
     HANDLE child_output{};
-    if (!CreatePipe(&entry->output, &child_output, &attributes, 0) || !SetHandleInformation(entry->output, HANDLE_FLAG_INHERIT, 0)) {
+    if (!CreatePipe(&entry->output, &child_output, &attributes, 0)) {
         if (error) *error = "failed to create service output pipe";
+        return 0;
+    }
+    if (!SetHandleInformation(entry->output, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(child_output);
+        CloseHandle(entry->output);
+        if (error) *error = "failed to configure service output pipe";
         return 0;
     }
     STARTUPINFOW startup{sizeof(startup)};
@@ -76,6 +87,9 @@ uint64_t ServiceManager::start(std::string name, std::string command_line, std::
         if (error) *error = "failed to assign service process job";
         return 0;
     }
+    entry->command_line = std::move(command_line);
+    entry->working_directory = std::move(working_directory);
+    entry->ready_timeout_ms = ready_timeout_ms;
     {
         std::vector<std::shared_ptr<Entry>> retired;
         std::lock_guard lock(mutex_);
@@ -116,9 +130,50 @@ uint64_t ServiceManager::start(std::string name, std::string command_line, std::
 #endif
 }
 
+uint64_t ServiceManager::restart(uint64_t id, std::string* error) {
+    std::shared_ptr<Entry> entry;
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(id);
+        if (found == entries_.end()) { if (error) *error = "service not found"; return 0; }
+        entry = found->second;
+    }
+    std::string name, command_line, working_directory, ready_marker;
+    uint32_t ready_timeout_ms;
+    {
+        std::lock_guard lock(entry->cleanup_mutex);
+#if defined(_WIN32)
+        if (entry->process && WaitForSingleObject(entry->process, 0) == WAIT_TIMEOUT) {
+            if (error) *error = "service is still running";
+            return 0;
+        }
+#endif
+        if (entry->restart_claimed) { if (error) *error = "service was already restarted"; return 0; }
+        entry->restart_claimed = true;
+        name = entry->name;
+        command_line = entry->command_line;
+        working_directory = entry->working_directory;
+        ready_marker = entry->ready_marker;
+        ready_timeout_ms = entry->ready_timeout_ms;
+    }
+    std::string stop_error;
+    if (!stop(id, &stop_error)) {
+        std::lock_guard lock(entry->cleanup_mutex);
+        entry->restart_claimed = false;
+        if (error) *error = stop_error;
+        return 0;
+    }
+    const auto restarted = start(std::move(name), std::move(command_line), std::move(working_directory),
+        std::move(ready_marker), ready_timeout_ms, error);
+    if (!restarted) { std::lock_guard lock(entry->cleanup_mutex); entry->restart_claimed = false; }
+    return restarted;
+}
+
 bool ServiceManager::stop(uint64_t id, std::string* error) {
     std::shared_ptr<Entry> entry;
     { std::lock_guard lock(mutex_); const auto found = entries_.find(id); if (found == entries_.end()) { if (error) *error = "service not found"; return false; } entry = found->second; }
+    std::lock_guard cleanup_lock(entry->cleanup_mutex);
+    if (entry->finished.load(std::memory_order_acquire)) return true;
 #if defined(_WIN32)
     if (entry->job) { CloseHandle(entry->job); entry->job = nullptr; }
     if (entry->process && WaitForSingleObject(entry->process, 1000) == WAIT_TIMEOUT) TerminateProcess(entry->process, 0);
@@ -135,18 +190,29 @@ std::optional<ServiceManager::Status> ServiceManager::query(uint64_t id) const {
     { std::lock_guard lock(mutex_); const auto found = entries_.find(id); if (found == entries_.end()) return std::nullopt; entry = found->second; }
     Status status{entry->id, entry->name};
 #if defined(_WIN32)
-    DWORD code = entry->exit_code;
-    if (entry->process) GetExitCodeProcess(entry->process, &code);
-    status.running = entry->process && code == STILL_ACTIVE;
-    status.exit_code = code;
+    {
+        std::lock_guard cleanup_lock(entry->cleanup_mutex);
+        DWORD code = entry->exit_code;
+        if (entry->process) GetExitCodeProcess(entry->process, &code);
+        // 259 is a valid process exit code too; the process handle determines
+        // whether it is still alive, not GetExitCodeProcess's sentinel value.
+        status.running = entry->process && WaitForSingleObject(entry->process, 0) == WAIT_TIMEOUT;
+        status.exit_code = code;
+        status.restartable = !status.running && !entry->restart_claimed;
+    }
 #endif
     std::lock_guard lock(entry->mutex); status.ready = entry->ready; status.log = entry->log;
     return status;
 }
 
-std::vector<ServiceManager::Status> ServiceManager::list() const {
+std::vector<ServiceManager::Status> ServiceManager::list() {
     std::vector<uint64_t> ids; { std::lock_guard lock(mutex_); for (const auto& [id, entry] : entries_) { (void)entry; ids.push_back(id); } }
-    std::vector<Status> result; for (const auto id : ids) if (auto status = query(id)) result.push_back(std::move(*status)); return result;
+    std::vector<Status> result;
+    for (const auto id : ids) if (auto status = query(id)) {
+        if (!status->running) stop(id, nullptr);
+        result.push_back(std::move(*status));
+    }
+    return result;
 }
 
 } // namespace overlay

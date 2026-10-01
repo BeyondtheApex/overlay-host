@@ -1,9 +1,11 @@
 #include <overlay/cef_runtime.h>
+#include <overlay/plugin_resources.h>
 #include <overlay/window_capture_protection.h>
 
 #if defined(OVERLAY_WITH_CEF)
 
 #include <include/cef_browser.h>
+#include <include/cef_scheme.h>
 #include <include/cef_download_handler.h>
 #include <include/cef_download_item.h>
 #include <include/cef_render_handler.h>
@@ -42,6 +44,7 @@ constexpr char kDomRegionsMessage[] = "overlay.dom.regions";
 constexpr char kKeyboardFocusMessage[] = "overlay.keyboard.focus";
 constexpr char kHostCallMessage[] = "overlay.host.call";
 constexpr char kHostResponseMessage[] = "overlay.host.response";
+constexpr char kHostEventMessage[] = "overlay.host.event";
 constexpr char kInputTraceMessage[] = "overlay.input.trace";
 
 class HostResponseTask final : public CefTask {
@@ -121,7 +124,20 @@ class OverlayRenderProcessHandler final : public CefRenderProcessHandler {
 public:
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
                                   CefProcessId source_process, CefRefPtr<CefProcessMessage> message) override {
-        if (source_process != PID_BROWSER || !frame || !message || message->GetName() != kHostResponseMessage) return false;
+        if (source_process != PID_BROWSER || !frame || !message) return false;
+        if (message->GetName() == kHostEventMessage) {
+            auto args = message->GetArgumentList();
+            if (!args || args->GetSize() == 0) return true;
+            auto context = frame->GetV8Context();
+            if (!context || !context->Enter()) return true;
+            const std::string source = "window.overlayHostBridge&&window.overlayHostBridge.__emit(" +
+                nlohmann::json(args->GetString(0).ToString()).dump() + ");";
+            CefRefPtr<CefV8Value> ignored; CefRefPtr<CefV8Exception> ignored_exception;
+            context->Eval(source, CefString("overlay://host-event.js"), 1, ignored, ignored_exception);
+            context->Exit();
+            return true;
+        }
+        if (message->GetName() != kHostResponseMessage) return false;
         auto args = message->GetArgumentList();
         if (!args || args->GetSize() == 0) return true;
         auto context = frame->GetV8Context();
@@ -260,6 +276,33 @@ public:
                 catch (error) { delete hostPending[id]; reject(error); }
             });
         };
+        // Native plugins use this small, browser-independent bridge.  It is
+        // intentionally layered over the existing request/response channel so
+        // the page never receives a privileged CEF object directly.
+        var bridgeListeners = [];
+        window.overlayHostBridge = {
+            request: function(method, payload) { return host.call(String(method), payload || {}); },
+            send: function(method, payload) {
+                host.call(String(method), payload || {}).catch(function() {});
+            },
+            subscribe: function(listener) {
+                if (typeof listener !== 'function') return function() {};
+                bridgeListeners.push(listener);
+                return function() {
+                    var index = bridgeListeners.indexOf(listener);
+                    if (index >= 0) bridgeListeners.splice(index, 1);
+                };
+            },
+            __emit: function(serialized) {
+                var message;
+                try { message = typeof serialized === 'string' ? JSON.parse(serialized) : serialized; }
+                catch (_) { return; }
+                if (!message || typeof message.method !== 'string') return;
+                bridgeListeners.slice().forEach(function(listener) {
+                    try { listener(message); } catch (_) {}
+                });
+            }
+        };
         new MutationObserver(schedule).observe(document.documentElement || document, {subtree:true, childList:true, attributes:true, attributeFilter:['data-ovl-input','data-window-action','style','class']});
         if (window.ResizeObserver) {
             var resizeObserver = new ResizeObserver(schedule);
@@ -335,6 +378,10 @@ private:
 
 class CefRuntime::App final : public CefApp {
 public:
+    void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
+        registrar->AddCustomScheme("ovl-plugin", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+            CEF_SCHEME_OPTION_CORS_ENABLED | CEF_SCHEME_OPTION_FETCH_ENABLED);
+    }
     CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return new OverlayRenderProcessHandler(); }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type,
@@ -378,6 +425,21 @@ public:
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+
+    bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+                       int, const CefString& target_url, const CefString&,
+                       CefLifeSpanHandler::WindowOpenDisposition, bool,
+                       const CefPopupFeatures&, CefWindowInfo&,
+                       CefRefPtr<CefClient>&, CefBrowserSettings&,
+                       CefRefPtr<CefDictionaryValue>&, bool*) override {
+        // Windowless Pages are owned by the scene and have no independent
+        // popup HWND. Letting CEF create a second browser here reuses this
+        // Client; when that popup closes it removes the original Page too.
+        // Treat links/window.open as same-page navigation instead.
+        if (browser && browser->GetMainFrame() && !target_url.empty())
+            browser->GetMainFrame()->LoadURL(target_url);
+        return true;
+    }
 
     bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
                           const CefString& suggested_name, CefRefPtr<CefBeforeDownloadCallback> callback) override {
@@ -572,10 +634,11 @@ public:
                                              static_cast<uint32_t>(std::max(0, popup_rect_.height)));
     }
 
-    void OnPopupSize(CefRefPtr<CefBrowser>, const CefRect& rect) override {
+    void OnPopupSize(CefRefPtr<CefBrowser> browser, const CefRect& rect) override {
         popup_rect_ = rect;
         if (popup_visible_ && popup_callback_) popup_callback_(page_id_, true, rect.x, rect.y,
             static_cast<uint32_t>(std::max(0, rect.width)), static_cast<uint32_t>(std::max(0, rect.height)));
+        browser->GetHost()->Invalidate(PET_POPUP);
     }
 
     void OnAcceleratedPaint(CefRefPtr<CefBrowser> browser,
@@ -586,8 +649,13 @@ public:
         if (!callback_) return;
         CefAcceleratedFrame frame;
         frame.browser_id = page_id_;
-        frame.width = type == PET_POPUP ? static_cast<uint32_t>(std::max(0, popup_rect_.width)) : width_;
-        frame.height = type == PET_POPUP ? static_cast<uint32_t>(std::max(0, popup_rect_.height)) : height_;
+        // The popup rectangle is in view coordinates. The shared texture can
+        // be padded (and may be device-scaled), so import using CEF's coded
+        // texture dimensions rather than the logical popup rectangle.
+        const auto coded_width = static_cast<uint32_t>(std::max(0, info.extra.coded_size.width));
+        const auto coded_height = static_cast<uint32_t>(std::max(0, info.extra.coded_size.height));
+        frame.width = coded_width;
+        frame.height = coded_height;
         frame.element_type = static_cast<uint32_t>(type);
         frame.shared_texture_handle = reinterpret_cast<void*>(info.shared_texture_handle);
         frame.format = static_cast<uint32_t>(info.format);
@@ -595,7 +663,8 @@ public:
         callback_(frame);
     }
 
-    void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&, const void*, int, int) override {}
+    void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void*, int, int) override {
+    }
 
     void resize(uint32_t width, uint32_t height) {
         width_ = width;
@@ -606,7 +675,6 @@ public:
             browser_->GetMainFrame()->ExecuteJavaScript(
                 "window.overlay&&window.overlay.input&&window.overlay.input.__refresh&&window.overlay.input.__refresh();",
                 CefString("overlay://resize-refresh.js"), 1);
-            host->SendExternalBeginFrame();
         }
     }
     void set_visible(bool visible) {
@@ -618,12 +686,12 @@ public:
         close_requested_ = true;
         if (browser_) browser_->GetHost()->CloseBrowser(true);
     }
-    void request_frame() { if (browser_) browser_->GetHost()->SendExternalBeginFrame(); }
 
     CefRefPtr<CefBrowser> browser() const { return browser_; }
     int64_t browser_id() const { return browser_id_; }
     int64_t page_id() const { return page_id_; }
     bool closed() const { return !browser_; }
+    bool close_requested() const { return close_requested_; }
     void set_devtools_requested(bool value) { devtools_requested_->store(value, std::memory_order_release); }
     bool devtools_requested() const { return devtools_requested_->load(std::memory_order_acquire); }
     std::shared_ptr<std::atomic<bool>> devtools_state() const { return devtools_requested_; }
@@ -951,6 +1019,23 @@ void CefRuntime::send_host_response(int64_t page_id, const std::string& payload)
     }
 }
 
+bool CefRuntime::send_host_event(int64_t page_id, const std::string& payload) {
+    for (const auto& client : clients_) {
+        if (!client || client->page_id() != page_id || !client->browser()) continue;
+        auto frame = client->browser()->GetMainFrame();
+        if (!frame) return false;
+        auto event = CefProcessMessage::Create(kHostEventMessage);
+        event->GetArgumentList()->SetString(0, payload);
+        frame->SendProcessMessage(PID_RENDERER, event);
+        return true;
+    }
+    return false;
+}
+
+bool CefRuntime::register_plugin_resources(const std::string& id, const std::filesystem::path& root) {
+    return register_plugin_origin(host_context_, id, root);
+}
+
 bool CefRuntime::create_page(const std::string& url, uint32_t width, uint32_t height,
                              CefFrameCallback callback, CefDomRegionsCallback dom_callback,
                              CefKeyboardFocusCallback focus_callback, CefImeRangeCallback ime_range_callback,
@@ -964,7 +1049,10 @@ bool CefRuntime::create_page(const std::string& url, uint32_t width, uint32_t he
     CefWindowInfo window_info;
     window_info.SetAsWindowless(nullptr);
     window_info.shared_texture_enabled = true;
-    window_info.external_begin_frame_enabled = true;
+    // Let CEF schedule both the page and its popup compositor. With external
+    // begin frames, a newly created popup can remain without its first frame
+    // even while SendExternalBeginFrame is called for the browser.
+    window_info.external_begin_frame_enabled = false;
     CefBrowserSettings browser_settings;
     browser_settings.windowless_frame_rate = static_cast<int>(windowless_frame_rate_);
     const auto request_context = expose_host_api ? host_context_ : browser_context_;
@@ -987,9 +1075,14 @@ bool CefRuntime::create_page(const std::string& url, uint32_t width, uint32_t he
     return true;
 }
 
-bool CefRuntime::send_mouse_move(int64_t page_id, int x, int y, bool leave) {
+bool CefRuntime::send_mouse_move(int64_t page_id, int x, int y, bool leave, int button) {
     for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
         CefMouseEvent event{}; event.x = x; event.y = y;
+        if (!leave) {
+            event.modifiers = button == 0 ? EVENTFLAG_LEFT_MOUSE_BUTTON :
+                (button == 1 ? EVENTFLAG_RIGHT_MOUSE_BUTTON :
+                 (button == 2 ? EVENTFLAG_MIDDLE_MOUSE_BUTTON : EVENTFLAG_NONE));
+        }
         client->browser()->GetHost()->SendMouseMoveEvent(event, leave); return true;
     }
     return false;
@@ -998,6 +1091,11 @@ bool CefRuntime::send_mouse_move(int64_t page_id, int x, int y, bool leave) {
 bool CefRuntime::send_mouse_click(int64_t page_id, int x, int y, int button, bool mouse_up, int click_count) {
     for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
         CefMouseEvent event{}; event.x = x; event.y = y;
+        if (!mouse_up) {
+            event.modifiers = button == 0 ? EVENTFLAG_LEFT_MOUSE_BUTTON :
+                (button == 1 ? EVENTFLAG_RIGHT_MOUSE_BUTTON :
+                 (button == 2 ? EVENTFLAG_MIDDLE_MOUSE_BUTTON : EVENTFLAG_NONE));
+        }
         const auto type = button == 1 ? MBT_RIGHT : (button == 2 ? MBT_MIDDLE : MBT_LEFT);
         client->browser()->GetHost()->SendMouseClickEvent(event, type, mouse_up, click_count); return true;
     }
@@ -1071,10 +1169,6 @@ bool CefRuntime::set_page_visible(int64_t page_id, bool visible) {
     for (const auto& client : clients_) if (client && client->page_id() == page_id) { client->set_visible(visible); return true; }
     return false;
 }
-bool CefRuntime::request_frame(int64_t page_id) {
-    for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) { client->request_frame(); return true; }
-    return false;
-}
 
 bool CefRuntime::navigate_page(int64_t page_id, const std::string& url) {
     if (url.empty()) return false;
@@ -1145,6 +1239,7 @@ bool CefRuntime::query_page(int64_t page_id, PageStatus* status, std::string* er
         status->page_id = page_id;
         status->browser_id = client->browser_id();
         status->browser_created = static_cast<bool>(client->browser());
+        status->closing = client->close_requested();
         if (client->browser()) {
             auto browser = client->browser();
             status->loading = browser->IsLoading();
@@ -1157,6 +1252,27 @@ bool CefRuntime::query_page(int64_t page_id, PageStatus* status, std::string* er
     }
     if (error) *error = "CEF page not found";
     return false;
+}
+
+std::vector<CefRuntime::PageStatus> CefRuntime::list_pages() const {
+    std::vector<PageStatus> pages;
+    pages.reserve(clients_.size());
+    for (const auto& client : clients_) {
+        if (!client) continue;
+        PageStatus status;
+        status.page_id = client->page_id();
+        status.browser_id = client->browser_id();
+        status.browser_created = static_cast<bool>(client->browser());
+        status.closing = client->close_requested();
+        status.renderer_crashed = client->renderer_crashed();
+        if (const auto browser = client->browser()) {
+            status.loading = browser->IsLoading();
+            status.devtools = client->devtools_requested() || browser->GetHost()->HasDevTools();
+            if (const auto frame = browser->GetMainFrame()) status.url = frame->GetURL().ToString();
+        }
+        pages.push_back(std::move(status));
+    }
+    return pages;
 }
 
 bool CefRuntime::close_page(int64_t page_id, std::string* error) {
@@ -1230,6 +1346,7 @@ bool CefRuntime::initialize(const BrowserStoragePaths&, std::string* error) {
     if (error) *error = "CEF support is not compiled";
     return false;
 }
+bool CefRuntime::register_plugin_resources(const std::string&, const std::filesystem::path&) { return false; }
 bool CefRuntime::create_page(const std::string&, uint32_t, uint32_t, CefFrameCallback, CefDomRegionsCallback,
                               CefKeyboardFocusCallback, CefImeRangeCallback, CefPopupCallback, int64_t*, std::string* error, bool, CefHostCallCallback, CefHostApiPolicy) {
     if (error) *error = "CEF support is not compiled";
@@ -1241,7 +1358,7 @@ bool CefRuntime::close_page(int64_t, std::string* error) {
 }
 void CefRuntime::close_all_pages() {}
 void CefRuntime::pump() {}
-bool CefRuntime::send_mouse_move(int64_t, int, int, bool) { return false; }
+bool CefRuntime::send_mouse_move(int64_t, int, int, bool, int) { return false; }
 bool CefRuntime::send_mouse_click(int64_t, int, int, int, bool, int) { return false; }
 bool CefRuntime::send_mouse_wheel(int64_t, int, int, int, int) { return false; }
 bool CefRuntime::set_focus(int64_t, bool) { return false; }
@@ -1250,7 +1367,6 @@ bool CefRuntime::send_ime_composition(int64_t, const std::string&, int, int, boo
 bool CefRuntime::cancel_ime_composition(int64_t) { return false; }
 bool CefRuntime::resize_page(int64_t, uint32_t, uint32_t) { return false; }
 bool CefRuntime::set_page_visible(int64_t, bool) { return false; }
-bool CefRuntime::request_frame(int64_t) { return false; }
 bool CefRuntime::navigate_page(int64_t, const std::string&) { return false; }
 bool CefRuntime::go_back(int64_t) { return false; }
 bool CefRuntime::go_forward(int64_t) { return false; }
@@ -1258,6 +1374,9 @@ bool CefRuntime::reload_page(int64_t, bool) { return false; }
 bool CefRuntime::show_devtools(int64_t, std::string* error) { if (error) *error = "CEF support is not compiled"; return false; }
 bool CefRuntime::close_devtools(int64_t, std::string* error) { if (error) *error = "CEF support is not compiled"; return false; }
 bool CefRuntime::query_page(int64_t, PageStatus*, std::string* error) { if (error) *error = "CEF support is not compiled"; return false; }
+std::vector<CefRuntime::PageStatus> CefRuntime::list_pages() const { return {}; }
+void CefRuntime::send_host_response(int64_t, const std::string&) {}
+bool CefRuntime::send_host_event(int64_t, const std::string&) { return false; }
 void CefRuntime::shutdown() {}
 }
 

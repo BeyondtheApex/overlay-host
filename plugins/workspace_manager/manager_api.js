@@ -36,18 +36,19 @@
     return {
       output,
       showPage,
+      runtimeInventory() { return call('overlay.runtime.inventory'); },
       async load() {
-        const [workspaces, installed, scripts, settings, status, session, profiles, history, downloads, archive, pluginPages] = await Promise.all([
+        const [workspaces, installed, scripts, settings, status, session, profiles, history, downloads, archive, inventory] = await Promise.all([
           call('overlay.workspace.list'), call('overlay.package.list'), call('overlay.script.list'),
           call('overlay.settings.get'), call('overlay.status'), call('overlay.browser.session'), call('overlay.profile.list'),
-          call('overlay.history.list'), call('overlay.download.list'), call('overlay.archive.list'), call('overlay.plugin.pages.list')
+          call('overlay.history.list'), call('overlay.download.list'), call('overlay.archive.list'), call('overlay.runtime.inventory')
         ]);
         return {
           workspaces: workspaces || [],
           session, profiles,
           history: history || [], downloads: downloads || [],
           archive: archive || [],
-          pluginPages: pluginPages || [],
+          inventory: inventory || {pages: [], views: [], runtimes: []},
           packages: Array.isArray(installed) ? installed : (installed && installed.packages) || [],
           scripts: scripts || [],
           nativePlugins: (status && status.plugins) || [],
@@ -79,7 +80,13 @@
         return call(command, {id: item.id, version: item.version, scope: item.scope || 'global'});
       },
       disablePackage(item) { return call('overlay.package.disable', {id: item.id, scope: item.scope || 'global'}); },
+      openPluginSettings(id) { return call('overlay.plugin.settings.open', {id}); },
       updatePluginPage(page, values) { return call('overlay.plugin.page.view.update', {page, ...values}); },
+      stopRuntime(item) { return call(item.stopCommand, {id: item.id}); },
+      restartRuntime(item) { return call(item.startCommand, {id: item.id}); },
+      closeIndependentPage(page) { return call('overlay.page.destroy', {page}); },
+      closePluginSettings(id) { return call('overlay.plugin.settings.close', {id}); },
+      updateResourceTransform(view, matrix) { return call('overlay.runtime.view.transform', {view, matrix}); },
       removePackage(item) { return call('overlay.package.remove', {id: item.id, version: item.version, scope: item.scope || 'global'}); },
       updatePackage(form) { return call('overlay.package.update', {...form}); },
       installPackage(form, link) {

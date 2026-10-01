@@ -21,10 +21,63 @@ DesktopInputBridge::DesktopInputBridge(ControlPlane& control_plane, CefRuntime& 
 
 std::optional<ovl_id> DesktopInputBridge::page_for_view_locked(ovl_id view_id) const {
     if (const auto direct = view_pages_.find(view_id); direct != view_pages_.end()) return direct->second;
+    // A browser tab shown inside the manager is rendered through a consumer
+    // View.  Consumer Views share the tab's Surface but are not page-owned
+    // Views, so resolve them through the canonical Surface -> Page mapping.
+    const auto snapshot = control_plane_.scene().snapshot();
+    const auto view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+        [view_id](const View& item) { return item.id == view_id; });
+    if (view != snapshot.views.end()) {
+        if (const auto page = surface_pages_.find(view->surface); page != surface_pages_.end())
+            return page->second;
+    }
     return std::nullopt;
 }
 
-bool DesktopInputBridge::hit_test(int screen_x, int screen_y) const {
+bool DesktopInputBridge::view_has_frame(ovl_id view_id) const {
+    const auto snapshot = control_plane_.scene().snapshot();
+    const auto view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+        [view_id](const View& item) { return item.id == view_id; });
+    if (view == snapshot.views.end()) return false;
+    const auto surface = std::find_if(snapshot.surfaces.begin(), snapshot.surfaces.end(),
+        [surface_id = view->surface](const Surface& item) { return item.id == surface_id; });
+    // A visible Scene View with no imported CEF frame is visually transparent
+    // and must not turn the full-screen overlay into a mouse shield.
+    return surface != snapshot.surfaces.end() && surface->generation != 0;
+}
+
+bool DesktopInputBridge::capture_is_live() const {
+    if (!capture_.page || !capture_.view) return false;
+    if (!page_has_browser(capture_.page)) return false;
+    const auto snapshot = control_plane_.scene().snapshot();
+    const auto view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+        [view = capture_.view](const View& item) { return item.id == view; });
+    if (view == snapshot.views.end() || view->output != output_ || !view->visible ||
+        !view->interactive || view->opacity <= 0.0f) return false;
+    const auto node = std::find_if(snapshot.nodes.begin(), snapshot.nodes.end(),
+        [node = view->node](const Node& item) { return item.id == node; });
+    if (node == snapshot.nodes.end() || !node->visible) return false;
+    for (ovl_id parent = node->parent; parent;) {
+        const auto ancestor = std::find_if(snapshot.nodes.begin(), snapshot.nodes.end(),
+            [parent](const Node& item) { return item.id == parent; });
+        if (ancestor == snapshot.nodes.end() || !ancestor->visible) return false;
+        parent = ancestor->parent;
+    }
+    std::lock_guard lock(dom_regions_mutex_);
+    const auto page = page_for_view_locked(capture_.view);
+    return page && *page == capture_.page;
+}
+
+bool DesktopInputBridge::page_has_browser(ovl_id page) const {
+    CefRuntime::PageStatus status;
+    return page != 0 && cef_.query_page(static_cast<int64_t>(page), &status) && status.browser_created;
+}
+
+bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
+    if (capture_.page && !capture_is_live()) {
+        capture_ = {};
+        if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
+    }
     if (capture_.page) return true;
     const int x = screen_x - origin_x_, y = screen_y - origin_y_;
     if (x < 0 || y < 0 || x >= static_cast<int>(width_) || y >= static_cast<int>(height_)) return false;
@@ -33,6 +86,8 @@ bool DesktopInputBridge::hit_test(int screen_x, int screen_y) const {
     std::lock_guard lock(dom_regions_mutex_);
     const auto page = page_for_view_locked(hit->view);
     if (!page) return false;
+    if (!page_has_browser(*page)) return false;
+    if (!view_has_frame(hit->view)) return false;
     if (const auto popup = popup_surfaces_.find(*page); popup != popup_surfaces_.end() && popup->second.view == hit->view) return true;
     const auto found = dom_regions_.find(*page);
     if (found == dom_regions_.end() || found->second.width <= 0.0f || found->second.height <= 0.0f) return true;
@@ -66,6 +121,8 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
     if (selected_hit) {
         const auto view_page = page_for_view_locked(selected_hit->view);
         if (!view_page) return;
+        if (!page_has_browser(*view_page)) return;
+        if (!capture_.page && !view_has_frame(selected_hit->view)) return;
         page = *view_page;
     }
     const auto found = dom_regions_.find(page);
@@ -87,7 +144,8 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
         page_x += x - capture_.screen_x;
         page_y += y - capture_.screen_y;
     }
-    if (message == WM_MOUSEMOVE) cef_.send_mouse_move(page, page_x, page_y);
+    if (message == WM_MOUSEMOVE)
+        cef_.send_mouse_move(page, page_x, page_y, false, capture_.page ? capture_.button : -1);
     else if (message == WM_MOUSEWHEEL) cef_.send_mouse_wheel(page, page_x, page_y, 0, GET_WHEEL_DELTA_WPARAM(wparam));
     else {
         const int button = (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) ? 1 :
@@ -95,15 +153,17 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
         const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
         const bool double_click = message == WM_LBUTTONDBLCLK;
         const int click_count = up ? (capture_.page ? capture_.click_count : 1) : (double_click ? 2 : 1);
+        const int held_button = capture_.page ? capture_.button : (up ? -1 : button);
         if (!up) {
-            input_.activate_overlay({output_, selected_hit ? selected_hit->view : 0, page, InputDomain::DesktopOverlay});
-            capture_ = {page, page_x, page_y, x, y, button, click_count};
+            if (!control_plane_.plugins().is_input_method_page(page))
+                input_.activate_overlay({output_, selected_hit ? selected_hit->view : 0, page, InputDomain::DesktopOverlay});
+            capture_ = {page, selected_hit ? selected_hit->view : 0, page_x, page_y, x, y, button, click_count};
             SetCapture(static_cast<HWND>(window_.native_handle()));
         } else if (capture_.page && capture_.button == button) {
             capture_ = {};
             ReleaseCapture();
         }
-        cef_.send_mouse_move(page, page_x, page_y);
+        cef_.send_mouse_move(page, page_x, page_y, false, held_button);
         cef_.send_mouse_click(page, page_x, page_y, button, up, click_count);
     }
     if (capture_.page) {

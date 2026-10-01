@@ -295,7 +295,9 @@ bool ScriptPluginManager::load(const std::filesystem::path& package_root,
             std::lock_guard lock(mutex_);
             instances_.erase(loaded_id);
         }
-        if (error) *error = message;
+        std::string cleanup_error;
+        if (resource_cleanup_) resource_cleanup_(loaded_id, &cleanup_error);
+        if (error) *error = cleanup_error.empty() ? message : message + "; " + cleanup_error;
         return false;
     };
     if (!spawn_node(*raw, runner_path_, entry, error)) {
@@ -387,8 +389,9 @@ bool ScriptPluginManager::stop(const std::string& id, std::string* error) {
     if (instance->stdout_read) CloseHandle(instance->stdout_read);
     if (instance->process) CloseHandle(instance->process);
 #endif
+    const bool cleaned = !resource_cleanup_ || resource_cleanup_(id, error);
     events_.publish("plugin.script.stopped", json{{"id", id}}.dump());
-    return true;
+    return cleaned;
 }
 
 std::vector<std::string> ScriptPluginManager::list() const {

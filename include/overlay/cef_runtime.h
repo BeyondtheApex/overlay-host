@@ -55,6 +55,7 @@ public:
         int64_t page_id{};
         int64_t browser_id{};
         bool browser_created{};
+        bool closing{};
         bool loading{};
         bool devtools{};
         bool renderer_crashed{};
@@ -81,13 +82,16 @@ public:
     uint32_t windowless_frame_rate() const { return windowless_frame_rate_; }
     bool set_capture_protection(bool enabled, std::string* error = nullptr);
     bool initialize(const BrowserStoragePaths& storage, std::string* error);
+    bool register_plugin_resources(const std::string& id, const std::filesystem::path& root);
     bool create_page(const std::string& url, uint32_t width, uint32_t height,
                      CefFrameCallback callback, CefDomRegionsCallback dom_callback,
                      CefKeyboardFocusCallback focus_callback, CefImeRangeCallback ime_range_callback,
                      CefPopupCallback popup_callback,
                      int64_t* page_id, std::string* error, bool expose_host_api = false,
                      CefHostCallCallback host_call = {}, CefHostApiPolicy host_api_policy = {});
-    bool send_mouse_move(int64_t page_id, int x, int y, bool leave = false);
+    // |button| identifies the button held during a drag: 0=left, 1=right,
+    // 2=middle. A negative value means no mouse button is held.
+    bool send_mouse_move(int64_t page_id, int x, int y, bool leave = false, int button = -1);
     bool send_mouse_click(int64_t page_id, int x, int y, int button, bool mouse_up, int click_count = 1);
     bool send_mouse_wheel(int64_t page_id, int x, int y, int delta_x, int delta_y);
     bool set_focus(int64_t page_id, bool focused);
@@ -98,7 +102,6 @@ public:
     bool cancel_ime_composition(int64_t page_id);
     bool resize_page(int64_t page_id, uint32_t width, uint32_t height);
     bool set_page_visible(int64_t page_id, bool visible);
-    bool request_frame(int64_t page_id);
     bool navigate_page(int64_t page_id, const std::string& url);
     bool go_back(int64_t page_id);
     bool go_forward(int64_t page_id);
@@ -106,11 +109,13 @@ public:
     bool show_devtools(int64_t page_id, std::string* error = nullptr);
     bool close_devtools(int64_t page_id, std::string* error = nullptr);
     bool query_page(int64_t page_id, PageStatus* status, std::string* error = nullptr) const;
+    std::vector<PageStatus> list_pages() const;
     bool close_page(int64_t page_id, std::string* error = nullptr);
     void close_all_pages();
     void pump();
     void shutdown();
     void send_host_response(int64_t page_id, const std::string& payload);
+    bool send_host_event(int64_t page_id, const std::string& payload);
     bool initialized() const { return initialized_; }
 
 private:

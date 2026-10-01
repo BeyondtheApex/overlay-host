@@ -15,6 +15,7 @@ endif()
 option(OVERLAY_BUILD_TESTS "Build core tests" ON)
 option(OVERLAY_BUILD_SAMPLE_PLUGIN "Build the native sample plugin" ON)
 option(OVERLAY_BUILD_HOST "Build the native host executable" ON)
+option(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE "Build the separately supplied FydeRhythm native adapter" OFF)
 if(OVERLAY_BUILD_HOST AND NOT WIN32)
     message(FATAL_ERROR "The host currently implements Windows + CEF + D3D12 only; no second platform is implemented")
 endif()
@@ -117,6 +118,8 @@ endif()
 if(OVERLAY_BUILD_HOST)
     add_executable(overlay_host
         src/host/main.cpp
+        src/host/plugin_pages.cpp
+        src/host/runtime_inventory.cpp
         src/host/browser_workspace_controller.cpp
         src/host/cef_scene_state.cpp
         src/host/cef_input_adapter.cpp
@@ -131,7 +134,10 @@ if(OVERLAY_BUILD_HOST)
 
     if(WIN32)
         add_dependencies(overlay_host overlay_sample_plugin)
-        add_library(overlay_cef STATIC src/host/cef_runtime.cpp)
+        if(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE)
+            add_dependencies(overlay_host fyde_rhythm fyde_rhythm_web)
+        endif()
+        add_library(overlay_cef STATIC src/host/cef_runtime.cpp src/host/plugin_resources.cpp src/host/plugin_network.cpp)
         target_include_directories(overlay_cef PUBLIC include "${CEF_INCLUDE_PATH}")
         target_compile_definitions(overlay_cef PUBLIC OVERLAY_WITH_CEF=1 NOMINMAX WIN32_LEAN_AND_MEAN
             ${CEF_COMPILER_DEFINES})
@@ -189,6 +195,38 @@ if(OVERLAY_BUILD_SAMPLE_PLUGIN)
     add_library(overlay_sample_plugin SHARED plugins/sample/plugin.cpp)
     target_include_directories(overlay_sample_plugin PRIVATE include)
     set_target_properties(overlay_sample_plugin PROPERTIES PREFIX "")
+endif()
+
+if(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/native/CMakeLists.txt")
+        message(FATAL_ERROR
+            "FydeRhythm is an external repository. Clone the maintained fork into "
+            "plugins/fyde_rhythm before configuring with OVERLAY_BUILD_FYDE_RHYTHM_NATIVE=ON.")
+    endif()
+    add_subdirectory(plugins/fyde_rhythm/native)
+    find_program(OVERLAY_PNPM_EXECUTABLE NAMES pnpm pnpm.cmd)
+    if(NOT OVERLAY_PNPM_EXECUTABLE)
+        message(FATAL_ERROR "OVERLAY_BUILD_FYDE_RHYTHM_NATIVE requires pnpm to build the bundled input-view assets")
+    endif()
+    add_custom_target(fyde_rhythm_web
+        COMMAND "${OVERLAY_PNPM_EXECUTABLE}" build:overlay
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm"
+        BYPRODUCTS
+            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/web/inputview/index.html"
+            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/web/inputview/rime_emscripten.js"
+            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/web/inputview/rime_emscripten.wasm"
+        VERBATIM)
+    add_dependencies(fyde_rhythm_web fyde_rhythm)
+    if(TARGET overlay_host)
+        # Copy on plugin builds too: POST_BUILD on the host alone leaves stale
+        # plugin binaries/assets whenever overlay_host.exe does not relink.
+        add_custom_command(TARGET fyde_rhythm_web POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:overlay_host>/fyde_rhythm/native"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:fyde_rhythm>" "$<TARGET_FILE_DIR:overlay_host>/fyde_rhythm/native/fyde_rhythm.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/plugin.json" "$<TARGET_FILE_DIR:overlay_host>/fyde_rhythm/plugin.json"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/web" "$<TARGET_FILE_DIR:overlay_host>/fyde_rhythm/web"
+            VERBATIM)
+    endif()
 endif()
 
 if(OVERLAY_BUILD_TESTS)

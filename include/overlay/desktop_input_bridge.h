@@ -32,6 +32,7 @@ public:
 private:
     struct PointerCapture {
         ovl_id page{};
+        ovl_id view{};
         int page_x{};
         int page_y{};
         int screen_x{};
@@ -40,7 +41,10 @@ private:
         int click_count{1};
     };
 
-    bool hit_test(int screen_x, int screen_y) const;
+    bool hit_test(int screen_x, int screen_y);
+    bool capture_is_live() const;
+    bool page_has_browser(ovl_id page) const;
+    bool view_has_frame(ovl_id view) const;
     std::optional<ovl_id> page_for_view_locked(ovl_id view) const;
     void mouse(uint32_t message, uintptr_t wparam, intptr_t lparam);
 

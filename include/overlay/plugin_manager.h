@@ -32,15 +32,43 @@ public:
               std::string* error);
     bool stop(const std::string& id, std::string* error);
     std::vector<std::string> list() const;
+    struct RuntimeInfo {
+        std::string id;
+        std::vector<ovl_id> pages;
+        std::vector<ovl_id> entities;
+        uint32_t commands{};
+        uint32_t inputs{};
+        bool input_method{};
+    };
+    std::vector<RuntimeInfo> runtime_info() const;
 
     using PageCreator = std::function<ovl_result(const ovl_page_create_request*, ovl_page_create_response*, const std::string&)>;
     using PageDestroyer = std::function<ovl_result(const ovl_page_destroy_request*)>;
     using PageResizer = std::function<ovl_result(const ovl_page_resize_request*)>;
     using PageNavigator = std::function<ovl_result(const ovl_page_navigate_request*)>;
+    using ResourceRegistrar = std::function<void(const std::string&, const std::filesystem::path&)>;
+    void set_resource_registrar(ResourceRegistrar registrar) { resource_registrar_ = std::move(registrar); }
     void set_page_creator(PageCreator creator);
     void set_page_destroyer(PageDestroyer destroyer);
     void set_page_resizer(PageResizer resizer);
     void set_page_navigator(PageNavigator navigator);
+    using InputTextHandler = std::function<ovl_result(const ovl_input_text_request*)>;
+    using InputCompositionHandler = std::function<ovl_result(const ovl_input_composition_request*)>;
+    using InputCandidateHandler = std::function<ovl_result(const ovl_input_candidate_request*, ovl_id)>;
+    using InputFocusHandler = std::function<ovl_result(const ovl_input_focus_request*)>;
+    using ClipboardReadHandler = std::function<ovl_result(const ovl_clipboard_history_request*, ovl_clipboard_history_response*)>;
+    using ClipboardItemHandler = std::function<ovl_result(const ovl_clipboard_item_request*)>;
+    using PageMessageHandler = std::function<ovl_result(ovl_id, ovl_string)>;
+    void set_input_text_handler(InputTextHandler handler);
+    void set_input_composition_handler(InputCompositionHandler handler);
+    void set_input_candidate_handler(InputCandidateHandler handler);
+    void set_input_focus_handler(InputFocusHandler handler);
+    void set_clipboard_handlers(ClipboardReadHandler read, ClipboardItemHandler paste, ClipboardItemHandler remove);
+    void set_page_message_handler(PageMessageHandler handler);
+    bool is_plugin_caller(const std::string& id) const;
+    bool is_input_method_page(ovl_id page) const;
+    bool set_input_method_page_ready(ovl_id page, bool ready);
+    std::vector<ovl_id> input_method_pages() const;
     // Catalog-managed packages store mutable state outside immutable package files.
     void set_storage_root(std::filesystem::path root);
     using CommandExecutor = std::function<CommandResult(const std::string&, const std::string&, const std::string&, std::stop_token)>;
@@ -65,6 +93,14 @@ private:
     static ovl_result register_input(const ovl_host_api*, const ovl_input_subscription_request*, ovl_plugin_registration*);
     static ovl_result register_hotkey(const ovl_host_api*, const ovl_hotkey_registration_request*, ovl_plugin_registration*);
     static ovl_result set_input_focus(const ovl_host_api*, const ovl_input_focus_request*);
+    static ovl_result register_input_method(const ovl_host_api*, const ovl_input_method_registration_request*, ovl_plugin_registration*);
+    static ovl_result commit_text(const ovl_host_api*, const ovl_input_text_request*);
+    static ovl_result update_composition(const ovl_host_api*, const ovl_input_composition_request*);
+    static ovl_result update_candidates(const ovl_host_api*, const ovl_input_candidate_request*);
+    static ovl_result read_clipboard_history(const ovl_host_api*, const ovl_clipboard_history_request*, ovl_clipboard_history_response*);
+    static ovl_result paste_clipboard_item(const ovl_host_api*, const ovl_clipboard_item_request*);
+    static ovl_result delete_clipboard_item(const ovl_host_api*, const ovl_clipboard_item_request*);
+    static ovl_result post_page_message(const ovl_host_api*, ovl_id, ovl_string);
     static void free_string(const ovl_host_api*, ovl_string);
 
     CommandRegistry& commands_;
@@ -73,10 +109,19 @@ private:
     InputRouter& input_;
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::unique_ptr<Instance>> instances_;
+    ResourceRegistrar resource_registrar_;
     PageCreator page_creator_;
     PageDestroyer page_destroyer_;
     PageResizer page_resizer_;
     PageNavigator page_navigator_;
+    InputTextHandler input_text_handler_;
+    InputCompositionHandler input_composition_handler_;
+    InputCandidateHandler input_candidate_handler_;
+    InputFocusHandler input_focus_handler_;
+    ClipboardReadHandler clipboard_read_handler_;
+    ClipboardItemHandler clipboard_paste_handler_;
+    ClipboardItemHandler clipboard_delete_handler_;
+    PageMessageHandler page_message_handler_;
     std::filesystem::path storage_root_;
     CommandExecutor command_executor_;
 };

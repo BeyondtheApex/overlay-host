@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <unordered_set>
 
 namespace overlay {
 
@@ -65,7 +66,7 @@ json operation_json(const OperationManager::Snapshot& operation) {
 
 json service_json(const ServiceManager::Status& service) {
     return {{"id", service.id}, {"name", service.name}, {"running", service.running}, {"ready", service.ready},
-            {"exitCode", service.exit_code}, {"log", service.log}};
+            {"restartable", service.restartable}, {"exitCode", service.exit_code}, {"log", service.log}};
 }
 
 json buffer_json(const SharedBufferManager::Info& buffer) {
@@ -146,6 +147,9 @@ ControlPlane::ControlPlane()
       plugin_catalog_(plugins_, script_plugins_) {
     plugins_.set_command_executor([this](const std::string& caller, const std::string& name, const std::string& arguments, std::stop_token stop) {
         return execute_on_main(name, arguments, stop, caller);
+    });
+    script_plugins_.set_resource_cleanup([this](const std::string& owner, std::string* error) {
+        return cleanup_script_resources(owner, error);
     });
     const auto invalid = [](const std::string& message) {
         return CommandResult{OVL_INVALID_ARGUMENT, {}, message};
@@ -435,6 +439,7 @@ ControlPlane::ControlPlane()
                                                    value.at("width").get<uint32_t>(),
                                                    value.at("height").get<uint32_t>());
             if (!id) return invalid("surface creation failed");
+            track_scene_entity(id);
             return CommandResult{OVL_OK, json{{"id", id}}.dump(), {}};
         }, 0);
 
@@ -457,7 +462,7 @@ ControlPlane::ControlPlane()
                 value.value("scaleX", static_cast<float>(value.at("width").get<uint32_t>())),
                 value.value("scaleY", static_cast<float>(value.at("height").get<uint32_t>())),
                 value.value("opacity", 1.0f)};
-            ovl_page_create_response response{sizeof(ovl_page_create_response), OVL_ABI_VERSION, 0, 0, 0, 0};
+            ovl_page_create_response response{sizeof(ovl_page_create_response), OVL_ABI_VERSION, 0, 0, 0, 0, 0};
             const ovl_result result = creator(&request, &response, current_caller());
             if (result.code != OVL_OK) return CommandResult{result.code, {}, std::string(result.message.data, result.message.size)};
             {
@@ -530,6 +535,14 @@ ControlPlane::ControlPlane()
                                     value.value("interactive", true), value.value("visible", true))) {
                 return invalid("page view update failed");
             }
+            if (page_overlay_size(page.page)) {
+                const auto width = static_cast<uint32_t>(std::max(1.0f,
+                    std::hypot(transform.matrix[0], transform.matrix[1], transform.matrix[2])));
+                const auto height = static_cast<uint32_t>(std::max(1.0f,
+                    std::hypot(transform.matrix[4], transform.matrix[5], transform.matrix[6])));
+                const auto resized = resize_managed_page(page.page, width, height);
+                if (resized.code != OVL_OK) return resized;
+            }
             return CommandResult{OVL_OK, json{{"generation", scene_.generation()}, {"phase", "accepted"}}.dump(), {}};
         }, 0);
 
@@ -577,6 +590,8 @@ ControlPlane::ControlPlane()
                 !scene_.bind_view_output(page.view, output_id) ||
                 !scene_.update_view(page.view, value.value("opacity", 1.0f), value.value("interactive", true), true))
                 return invalid("page attachment failed");
+            const auto resized = resize_managed_page(page.page, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+            if (resized.code != OVL_OK) return resized;
             return CommandResult{OVL_OK, json{{"page", page.page}, {"surface", page.surface}, {"view", page.view}, {"output", output_id}}.dump(), {}};
         }, 0);
 
@@ -612,6 +627,20 @@ ControlPlane::ControlPlane()
                 return invalid("page consumer creation failed");
             }
             { std::lock_guard lock(page_mutex_); page_consumers_[page.page].push_back(node); }
+            track_scene_entity(node);
+            track_scene_entity(view);
+            const auto resized = resize_managed_page(page.page, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+            if (resized.code != OVL_OK) {
+                scene_.destroy(node);
+                std::lock_guard lock(page_mutex_);
+                if (const auto consumers = page_consumers_.find(page.page); consumers != page_consumers_.end()) {
+                    std::erase(consumers->second, node);
+                    if (consumers->second.empty()) page_consumers_.erase(consumers);
+                }
+                scene_entity_owners_.erase(node);
+                scene_entity_owners_.erase(view);
+                return resized;
+            }
             return CommandResult{OVL_OK, json{{"node", node}, {"view", view}, {"surface", page.surface}}.dump(), {}};
         }, 0);
 
@@ -623,15 +652,8 @@ ControlPlane::ControlPlane()
             const uint32_t width = value.at("width").get<uint32_t>();
             const uint32_t height = value.at("height").get<uint32_t>();
             if (!width || !height) return invalid("page dimensions must be non-zero");
-            PageResizer resizer;
-            {
-                std::lock_guard lock(page_mutex_);
-                resizer = page_resizer_;
-            }
-            if (!resizer) return invalid("page resize backend is not available");
-            const ovl_page_resize_request request{sizeof(ovl_page_resize_request), OVL_ABI_VERSION, page_id, width, height};
-            const ovl_result resized = resizer(&request);
-            if (resized.code != OVL_OK) return CommandResult{resized.code, {}, std::string(resized.message.data, resized.message.size)};
+            const auto resized = resize_managed_page(page_id, width, height);
+            if (resized.code != OVL_OK) return resized;
             return CommandResult{OVL_OK, json{{"phase", "accepted"}, {"generation", scene_.generation()}}.dump(), {}};
         }, 0);
 
@@ -658,6 +680,7 @@ ControlPlane::ControlPlane()
             const auto value = json::parse(arguments);
             const auto id = scene_.create_node(value.value("parent", ovl_id{0}), value.value("name", std::string{}));
             if (!id) return invalid("node creation failed");
+            track_scene_entity(id);
             return CommandResult{OVL_OK, json{{"id", id}}.dump(), {}};
         }, 0);
 
@@ -673,6 +696,14 @@ ControlPlane::ControlPlane()
             }
             if (!scene_.update_node(id, transform, value.value("order", 0), value.value("visible", true))) {
                 return invalid("node update failed");
+            }
+            if (const auto page = managed_page_for_node(id); page && page_overlay_size(*page)) {
+                const auto width = static_cast<uint32_t>(std::max(1.0f,
+                    std::hypot(transform.matrix[0], transform.matrix[1], transform.matrix[2])));
+                const auto height = static_cast<uint32_t>(std::max(1.0f,
+                    std::hypot(transform.matrix[4], transform.matrix[5], transform.matrix[6])));
+                const auto resized = resize_managed_page(*page, width, height);
+                if (resized.code != OVL_OK) return resized;
             }
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
@@ -701,6 +732,16 @@ ControlPlane::ControlPlane()
                 updates.push_back(update);
             }
             if (!scene_.apply_node_updates(updates)) return invalid("node batch failed");
+            for (const auto& update : updates) {
+                const auto page = managed_page_for_node(update.id);
+                if (!page || !page_overlay_size(*page)) continue;
+                const auto width = static_cast<uint32_t>(std::max(1.0f,
+                    std::hypot(update.transform.matrix[0], update.transform.matrix[1], update.transform.matrix[2])));
+                const auto height = static_cast<uint32_t>(std::max(1.0f,
+                    std::hypot(update.transform.matrix[4], update.transform.matrix[5], update.transform.matrix[6])));
+                const auto resized = resize_managed_page(*page, width, height);
+                if (resized.code != OVL_OK) return resized;
+            }
             return CommandResult{OVL_OK, json{{"generation", scene_.generation()}}.dump(), {}};
         }, 0);
 
@@ -723,6 +764,7 @@ ControlPlane::ControlPlane()
             const auto id = scene_.create_view(value.at("node").get<ovl_id>(),
                                                value.at("surface").get<ovl_id>());
             if (!id) return invalid("view creation failed");
+            track_scene_entity(id);
             return CommandResult{OVL_OK, json{{"id", id}}.dump(), {}};
         }, 0);
 
@@ -771,6 +813,7 @@ ControlPlane::ControlPlane()
             const auto id = scene_.create_camera(value.at("node").get<ovl_id>(), projection,
                                                  value.value("aspectRatio", 16.0f / 9.0f));
             if (!id) return invalid("camera creation failed");
+            track_scene_entity(id);
             return CommandResult{OVL_OK, json{{"id", id}}.dump(), {}};
         }, 0);
 
@@ -802,6 +845,7 @@ ControlPlane::ControlPlane()
                                                   value.value("transparent", true),
                                                   value.value("camera", ovl_id{0}));
             if (!id) return invalid("output creation failed");
+            track_scene_entity(id);
             return CommandResult{OVL_OK, json{{"id", id}}.dump(), {}};
         }, 0);
 
@@ -821,13 +865,39 @@ ControlPlane::ControlPlane()
             const auto value = json::parse(arguments);
             const ovl_id id = value.at("id").get<ovl_id>();
             if (!scene_.destroy(id)) return invalid("entity not found");
+            bool tracked, consumers;
+            {
+                std::lock_guard lock(page_mutex_);
+                tracked = !scene_entity_owners_.empty();
+                consumers = !page_consumers_.empty();
+            }
+            std::unordered_set<ovl_id> live;
+            if (tracked || consumers) {
+                const auto snapshot = scene_.snapshot();
+                for (const auto& item : snapshot.nodes) live.insert(item.id);
+                if (tracked) {
+                    for (const auto& item : snapshot.views) live.insert(item.id);
+                    for (const auto& item : snapshot.surfaces) live.insert(item.id);
+                    for (const auto& item : snapshot.cameras) live.insert(item.id);
+                    for (const auto& item : snapshot.outputs) live.insert(item.id);
+                }
+            }
             std::lock_guard lock(page_mutex_);
             for (auto it = page_consumers_.begin(); it != page_consumers_.end();) {
-                std::erase(it->second, id);
+                std::erase_if(it->second, [&](ovl_id node) { return !live.contains(node); });
                 if (it->second.empty()) it = page_consumers_.erase(it);
                 else ++it;
             }
+            if (tracked) std::erase_if(scene_entity_owners_, [&](const auto& item) { return !live.contains(item.first); });
             return CommandResult{OVL_OK, "{}", {}};
+        }, 0);
+    commands_.register_command(
+        {"overlay.service.restart", "Restart a stopped managed local service", 0},
+        [this, invalid](const std::string& arguments) {
+            std::string error;
+            const auto id = services_.restart(json::parse(arguments).at("id").get<uint64_t>(), &error);
+            if (!id) return invalid(error);
+            return CommandResult{OVL_OK, json{{"service", id}}.dump(), {}};
         }, 0);
 
     commands_.register_command(
@@ -855,13 +925,67 @@ ControlPlane::ControlPlane()
 
 ControlPlane::~ControlPlane() {
     request_shutdown();
+    script_plugins_.request_shutdown();
     std::deque<std::pair<std::function<CommandResult()>, std::promise<CommandResult>>> pending;
     {
         std::lock_guard lock(main_thread_mutex_);
         pending.swap(main_thread_tasks_);
     }
     for (auto& task : pending) task.second.set_value({OVL_BUSY, {}, "host is shutting down"});
+    for (const auto& id : script_plugins_.list()) {
+        std::string ignored;
+        script_plugins_.stop(id, &ignored);
+    }
     destroy_all_pages();
+    script_plugins_.set_resource_cleanup({});
+}
+
+void ControlPlane::track_scene_entity(ovl_id id) {
+    const auto owner = current_caller();
+    if (owner.empty()) return;
+    const auto scripts = script_plugins_.list();
+    if (std::find(scripts.begin(), scripts.end(), owner) == scripts.end()) return;
+    std::lock_guard lock(page_mutex_);
+    scene_entity_owners_[id] = owner;
+}
+
+std::unordered_map<ovl_id, std::string> ControlPlane::scene_entity_owners() const {
+    std::lock_guard lock(page_mutex_);
+    return scene_entity_owners_;
+}
+
+bool ControlPlane::cleanup_script_resources(const std::string& owner, std::string* error) {
+    const auto cleanup = [this, owner] {
+        std::vector<ovl_id> pages;
+        std::vector<ovl_id> entities;
+        {
+            std::lock_guard lock(page_mutex_);
+            for (const auto& [page, id] : page_owners_)
+                if (id == owner && managed_pages_.contains(page)) pages.push_back(page);
+            for (const auto& [entity, id] : scene_entity_owners_)
+                if (id == owner) entities.push_back(entity);
+        }
+        std::string failure;
+        for (const ovl_id page : pages) {
+            const auto result = execute("overlay.page.destroy", json{{"page", page}}.dump());
+            if (result.code != OVL_OK) failure = result.error.empty() ? "failed to destroy a script Page" : result.error;
+        }
+        for (const ovl_id entity : entities)
+            execute("overlay.scene.destroy", json{{"id", entity}}.dump());
+        {
+            std::lock_guard lock(page_mutex_);
+            std::erase_if(scene_entity_owners_, [&](const auto& item) { return item.second == owner; });
+        }
+        return CommandResult{static_cast<uint32_t>(failure.empty() ? OVL_OK : OVL_INTERNAL_ERROR), "{}", std::move(failure)};
+    };
+    bool direct;
+    {
+        std::lock_guard lock(main_thread_mutex_);
+        direct = !main_thread_bound_ || main_thread_id_ == std::this_thread::get_id();
+    }
+    const auto result = direct ? cleanup() : invoke_on_main(cleanup);
+    if (result.code != OVL_OK && error) *error = result.error;
+    return result.code == OVL_OK;
 }
 
 void ControlPlane::begin_frame() {
@@ -941,32 +1065,32 @@ size_t ControlPlane::drain_main_thread_tasks(size_t maximum) {
 CommandResult ControlPlane::execute_on_main(const std::string& name, const std::string& arguments_json,
                                              std::stop_token stop, const std::string& caller) const {
     if (shutdown_requested() && name != "overlay.shutdown") return {OVL_BUSY, {}, "host is shutting down"};
-    if (stop.stop_requested()) return {OVL_BUSY, {}, "operation canceled"};
+    return invoke_on_main([this, name, arguments_json, caller] {
+        CallerScope scope(this, caller);
+        return commands_.execute(name, arguments_json);
+    }, stop);
+}
+
+CommandResult ControlPlane::invoke_on_main(std::function<CommandResult()> task, std::stop_token stop) const {
+    if (stop.stop_requested() || shutdown_requested()) return {OVL_BUSY, {}, "host is stopping"};
     bool direct;
     {
         std::lock_guard lock(main_thread_mutex_);
         direct = !main_thread_bound_ || main_thread_id_ == std::this_thread::get_id();
     }
-    if (direct) {
-        CallerScope scope(this, caller);
-        return commands_.execute(name, arguments_json);
-    }
+    if (direct) return task();
     std::promise<CommandResult> promise;
     auto future = promise.get_future();
     {
         std::lock_guard lock(main_thread_mutex_);
         if (main_thread_tasks_.size() >= 1024) return {OVL_BUSY, {}, "main-thread command queue is full"};
-        main_thread_tasks_.emplace_back(
-            [this, name, arguments_json, stop, caller] {
-                if (stop.stop_requested()) return CommandResult{OVL_BUSY, {}, "operation canceled"};
-                if (shutdown_requested() && name != "overlay.shutdown") return CommandResult{OVL_BUSY, {}, "host is shutting down"};
-                CallerScope scope(this, caller);
-                return commands_.execute(name, arguments_json);
-            }, std::move(promise));
+        main_thread_tasks_.emplace_back([this, task = std::move(task), stop] {
+            if (stop.stop_requested() || shutdown_requested()) return CommandResult{OVL_BUSY, {}, "host is stopping"};
+            return task();
+        }, std::move(promise));
     }
     while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
-        if (stop.stop_requested()) return {OVL_BUSY, {}, "operation canceled"};
-        if (shutdown_requested()) return {OVL_BUSY, {}, "host is shutting down"};
+        if (stop.stop_requested() || shutdown_requested()) return {OVL_BUSY, {}, "host is stopping"};
     }
     return future.get();
 }
@@ -975,6 +1099,56 @@ std::string ControlPlane::current_caller() const {
     for (auto scope = CallerScope::current; scope; scope = scope->previous)
         if (scope->owner == this) return scope->caller;
     return {};
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> ControlPlane::page_overlay_size(ovl_id page) const {
+    ovl_id surface = 0, primary_view = 0;
+    {
+        std::lock_guard lock(page_mutex_);
+        const auto found = managed_pages_.find(page);
+        if (found == managed_pages_.end()) return std::nullopt;
+        surface = found->second.surface;
+        primary_view = found->second.view;
+    }
+    const auto snapshot = scene_.snapshot();
+    const View* selected = nullptr;
+    for (const auto& view : snapshot.views) {
+        if (view.surface != surface || !view.output) continue;
+        const auto output = std::find_if(snapshot.outputs.begin(), snapshot.outputs.end(),
+            [id = view.output](const auto& item) { return item.id == id && item.kind == "desktop.overlay"; });
+        if (output == snapshot.outputs.end()) continue;
+        if (view.id == primary_view) { selected = &view; break; }
+        if (!selected) selected = &view;
+    }
+    if (!selected) return std::nullopt;
+    const auto node = std::find_if(snapshot.nodes.begin(), snapshot.nodes.end(),
+        [id = selected->node](const auto& item) { return item.id == id; });
+    if (node == snapshot.nodes.end()) return std::nullopt;
+    const float width = std::hypot(node->local_transform.matrix[0], node->local_transform.matrix[1], node->local_transform.matrix[2]);
+    const float height = std::hypot(node->local_transform.matrix[4], node->local_transform.matrix[5], node->local_transform.matrix[6]);
+    if (!std::isfinite(width) || !std::isfinite(height) || width < 1.0f || height < 1.0f) return std::nullopt;
+    return std::pair{static_cast<uint32_t>(std::lround(width)), static_cast<uint32_t>(std::lround(height))};
+}
+
+CommandResult ControlPlane::resize_managed_page(ovl_id page, uint32_t width, uint32_t height) const {
+    if (!page || !width || !height) return {OVL_INVALID_ARGUMENT, {}, "page dimensions must be non-zero"};
+    PageResizer resizer;
+    {
+        std::lock_guard lock(page_mutex_);
+        resizer = page_resizer_;
+    }
+    if (!resizer) return {OVL_UNSUPPORTED, {}, "page resize backend is not available"};
+    const ovl_page_resize_request request{sizeof(ovl_page_resize_request), OVL_ABI_VERSION, page, width, height};
+    const ovl_result resized = resizer(&request);
+    if (resized.code != OVL_OK) return {resized.code, {}, std::string(resized.message.data, resized.message.size)};
+    return {OVL_OK, "{}", {}};
+}
+
+std::optional<ovl_id> ControlPlane::managed_page_for_node(ovl_id node) const {
+    std::lock_guard lock(page_mutex_);
+    for (const auto& [page, response] : managed_pages_)
+        if (response.node == node) return page;
+    return std::nullopt;
 }
 
 void ControlPlane::destroy_all_pages() {

@@ -1,0 +1,114 @@
+<div id="runtime-design" aria-label="运行时工具箱管理面板草案">
+  <style>
+    #runtime-design { --rt-bg:light-dark(#f7f9fc,#12171e); --rt-panel:light-dark(#ffffff,#1b2330); --rt-ink:light-dark(#202c3d,#e3ebf6); --rt-muted:light-dark(#59697d,#acb9cb); --rt-line:light-dark(#dbe2ec,#364254); --rt-active:light-dark(#eaf1fb,#283e59); --rt-blue:light-dark(#275b9e,#a5ccff); --rt-green:light-dark(#2a724d,#9dd8b5); --rt-red:light-dark(#a92e44,#ffabba); background:var(--rt-bg); color:var(--rt-ink); font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif; text-align:left; border:1px solid var(--rt-line); border-radius:10px; }
+    #runtime-design * { box-sizing:border-box; }
+    #runtime-design button,#runtime-design input { font:inherit; }
+    #runtime-design button { color:var(--rt-ink); background:var(--rt-panel); border:1px solid var(--rt-line); border-radius:6px; padding:7px 10px; min-height:34px; overflow-wrap:anywhere; }
+    #runtime-design button:hover { background:var(--rt-active); }
+    #runtime-design button:focus-visible,#runtime-design input:focus-visible { outline:2px solid var(--rt-blue); outline-offset:2px; }
+    #runtime-design button.rt-active { color:var(--rt-blue); border-color:var(--rt-blue); background:var(--rt-active); }
+    #runtime-design button.rt-danger { color:var(--rt-red); }
+    #runtime-design .rt-chrome { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 18px; border-bottom:1px solid var(--rt-line); }
+    #runtime-design .rt-brand { font-weight:600; margin-right:auto; }
+    #runtime-design .rt-sub { color:var(--rt-muted); font-size:12px; overflow-wrap:anywhere; margin-top:4px; }
+    #runtime-design nav { display:flex; flex-wrap:wrap; gap:6px; }
+    #runtime-design .rt-header { display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:22px 22px 16px; }
+    #runtime-design h2 { font-size:21px; line-height:1.4; font-weight:600; margin:0 0 4px; }
+    #runtime-design h3 { font-size:16px; font-weight:600; margin:0 0 12px; }
+    #runtime-design .rt-content { display:grid; grid-template-columns:minmax(0,1fr) 310px; border-top:1px solid var(--rt-line); }
+    #runtime-design.rt-below .rt-content { grid-template-columns:minmax(0,1fr); }
+    #runtime-design .rt-list { padding:0 16px 24px; min-width:0; }
+    #runtime-design .rt-columns,#runtime-design .rt-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px; align-items:center; gap:12px; padding:var(--rt-pad,16px) 9px; border-bottom:1px solid var(--rt-line); }
+    #runtime-design .rt-columns { font-size:12px; color:var(--rt-muted); padding-block:12px; }
+    #runtime-design .rt-row.rt-selected { background:var(--rt-active); box-shadow:inset 3px 0 var(--rt-blue); }
+    #runtime-design .rt-name { font-weight:500; overflow-wrap:anywhere; }
+    #runtime-design .rt-status { font-size:13px; overflow-wrap:anywhere; }
+    #runtime-design .rt-dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:var(--rt-green); margin:0 6px 2px 0; }
+    #runtime-design .rt-dot.rt-neutral { background:var(--rt-muted); }
+    #runtime-design .rt-detail { min-width:0; background:var(--rt-panel); border-left:1px solid var(--rt-line); padding:20px; }
+    #runtime-design.rt-below .rt-detail { border-left:0; border-top:1px solid var(--rt-line); }
+    #runtime-design .rt-detail h3 { font-size:18px; overflow-wrap:anywhere; }
+    #runtime-design dl { margin:0; }
+    #runtime-design dt { color:var(--rt-muted); font-size:12px; margin-top:13px; }
+    #runtime-design dd { margin:3px 0 0; overflow-wrap:anywhere; }
+    #runtime-design .rt-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+    #runtime-design .rt-section { margin-top:20px; padding-top:16px; border-top:1px solid var(--rt-line); }
+    #runtime-design .rt-resources { margin:0; padding-left:18px; }
+    #runtime-design .rt-resources li { margin-top:8px; overflow-wrap:anywhere; }
+    #runtime-design .rt-note { color:var(--rt-muted); font-size:12px; margin-top:12px; }
+    #runtime-design .rt-empty { color:var(--rt-muted); padding:28px 9px; }
+    #runtime-design .rt-notice { padding:8px 12px; margin:0 22px 16px; background:var(--rt-active); border-left:3px solid var(--rt-blue); font-size:13px; }
+    #runtime-design .rt-tabs { padding:0 22px 16px; }
+    #runtime-design .rt-footer { border-top:1px solid var(--rt-line); padding:12px 18px; display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between; color:var(--rt-muted); font-size:12px; }
+    #runtime-design .rt-check { display:flex; align-items:flex-start; gap:8px; margin-top:16px; font-size:12px; color:var(--rt-muted); }
+    #runtime-design .rt-check input { margin-top:3px; }
+    #runtime-design .rt-ids { font-size:11px; color:var(--rt-muted); margin-left:5px; }
+    #runtime-design.rt-noids .rt-ids { display:none; }
+    @media(max-width:800px) { #runtime-design .rt-content { grid-template-columns:minmax(0,1fr); } #runtime-design .rt-detail { border-left:0; border-top:1px solid var(--rt-line); } }
+    @media(max-width:480px) { #runtime-design .rt-brand { width:100%; } #runtime-design .rt-header { padding:18px 14px 12px; } #runtime-design .rt-chrome { padding:12px; } #runtime-design .rt-list { padding:0 8px 16px; } #runtime-design .rt-columns { display:none; } #runtime-design .rt-row { grid-template-columns:minmax(0,1fr) 56px; } #runtime-design .rt-row>div:nth-child(2) { grid-row:2; grid-column:1; } #runtime-design .rt-row>button { grid-column:2; grid-row:1 / 3; } #runtime-design .rt-detail { padding:18px 14px; } }
+    @media(pointer:coarse) { #runtime-design button { min-height:44px; } }
+  </style>
+  <header class="rt-chrome"><span class="rt-brand">Overlay Workspace</span><span class="rt-sub">管理面板草案 · 示例状态</span><nav id="rt-nav" aria-label="管理入口"></nav></header>
+  <div id="rt-body"></div>
+  <footer class="rt-footer"><span>宿主可追踪资源 · Service Worker 暂未纳入</span><button type="button" class="cursor-interaction" data-act="nav" data-id="diagnostics">诊断 · 归属核对</button></footer>
+  <script>
+  (()=>{
+    const root=document.getElementById('runtime-design'),body=root.querySelector('#rt-body'),nav=root.querySelector('#rt-nav');
+    const design={detail:'right',compact:false,ids:false,autoView:false};
+    const services=[{id:'s1',name:'输入服务',provider:'FydeRhythm',engine:'原生桥接 + Web 引擎',scope:'plugin',settings:true,page:true,viewName:'候选栏',resources:['原生桥接模块','输入法注册'],activity:'等待输入'},{id:'s2',name:'原生后台服务',provider:'原生扩展（示例）',engine:'原生运行时',scope:'service',settings:false,page:false,resources:['原生任务实例','能力注册'],activity:'等待任务'}];
+    const state={screen:'services',selected:'s1',scope:'desktop',running:{s1:true,s2:true},autostart:{s1:true,s2:false},settings:[],sample:true,sampleView:true,hidden:['sample'],test:true,testView:true,unloaded:[],activeTab:'t1',notice:'',confirm:'',nextPage:20,nextView:40,ids:{s1:2,sample:1,test:6,t1:3,t2:8,host:4,settings:5,testView:27,sampleView:6,autoView:29,settingsView:24}};
+    const esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const button=(label,act,id='',danger=false)=>`<button type="button" class="cursor-interaction${danger?' rt-danger':''}" data-act="${act}" data-id="${id}">${esc(label)}</button>`;
+    const pair=(label,value)=>`<dt>${esc(label)}</dt><dd>${value}</dd>`;
+    const idTag=(kind,key)=>`<span class="rt-ids">${kind} #${state.ids[key]}</span>`;
+    const existsAuto=()=>state.running.s1&&design.autoView;
+    const pageCount=()=>1+Number(state.sample)+Number(state.test)+services.filter(s=>s.page&&state.running[s.id]).length+state.settings.length+2-state.unloaded.length;
+    function viewList(){const a=[];if(state.sample&&state.sampleView)a.push({id:'sample',key:'sampleView',name:'示例 Overlay',source:'界面插件',output:'桌面',group:'desktop',control:'user',owner:'sample'});if(state.test&&state.testView)a.push({id:'test',key:'testView',name:'输入测试页',source:'独立资源 · 控制接口',output:'桌面',group:'desktop',control:'user',owner:'test'});if(existsAuto())a.push({id:'automatic',key:'autoView',name:services[0].viewName,source:services[0].name,output:'桌面',group:'desktop',control:'automatic',owner:'s1'});for(const sid of state.settings)a.push({id:'settings-'+sid,key:'settingsView',name:'配置窗口',source:services.find(s=>s.id===sid).provider,output:'独立窗口',group:'windows',control:'window',owner:sid});a.push({id:'host',name:'管理面板',source:'宿主',output:'管理窗口',group:'windows',control:'host',owner:'host'});if(!state.unloaded.includes(state.activeTab))a.push({id:'browser',name:'当前标签',source:'Browser',output:'浏览窗口',group:'windows',control:'tab',owner:state.activeTab});return a;}
+    function row(id,name,source,status,detail,neutral=false){return `<article class="rt-row ${state.selected===id?'rt-selected':''}"><div><div class="rt-name">${esc(name)}</div><div class="rt-sub">${source}</div></div><div><div class="rt-status"><span class="rt-dot ${neutral?'rt-neutral':''}"></span>${esc(status)}</div><div class="rt-sub">${esc(detail)}</div></div>${button('详情','select',id)}</article>`;}
+    const cols=(a,b)=>`<div class="rt-columns"><span>${a}</span><span>${b}</span><span></span></div>`;
+    function serviceRows(){return cols('服务 / 提供者','运行 / 资源')+services.map(s=>row(s.id,s.name,esc(s.provider),state.running[s.id]?'运行中 · '+s.activity:'已停止',state.running[s.id]?(s.page?'后台 Page + 原生注册':'原生任务 · 0 Page / View'):'保留服务描述，无运行实例',!state.running[s.id])).join('');}
+    function serviceDetail(){const s=services.find(s=>s.id===state.selected)||services[0],running=state.running[s.id],hasAuto=Boolean(s.viewName)&&existsAuto(),configured=state.settings.includes(s.id);return `<div class="rt-sub">服务 · ${esc(s.provider)}</div><h3>${esc(s.name)}</h3><dl>${pair('当前运行',running?'运行中 · '+esc(s.activity):'已停止')}${pair('执行方式',esc(s.engine))}${pair('当前界面',s.viewName?(hasAuto?'自动界面已创建':'按需创建 · 当前没有 View'):'不需要界面')}${pair('启停范围',s.scope==='plugin'?'当前由所属插件整体启停':'此服务可独立启停（示例）')}</dl><div class="rt-section"><h3>持有资源</h3>${running?`<ul class="rt-resources">${s.resources.map(r=>`<li>${esc(r)}</li>`).join('')}${s.page?`<li>后台运行页面${idTag('Page',s.id)}</li>`:''}${hasAuto?`<li>自动呈现${idTag('View','autoView')}</li>`:''}${configured?`<li>配置页面与窗口${idTag('Page','settings')}</li>`:''}</ul>`:'<div class="rt-sub">运行资源已释放。</div>'}</div><div class="rt-actions">${running?(s.settings?button('打开配置','settings',s.id):'')+button(s.scope==='plugin'?'停止所属插件…':'停止服务…','stop-confirm',s.id,true):button(s.scope==='plugin'?'启动所属插件':'启动服务','start',s.id)}${hasAuto?button('查看实际 View','view','automatic'):''}</div><label class="rt-check"><input type="checkbox" data-policy="${s.id}" ${state.autostart[s.id]?'checked':''}>随应用启动</label><div class="rt-sub">启动策略与当前运行状态分别控制。</div>${state.confirm===s.id?`<div class="rt-section"><h3>${s.scope==='plugin'?'停止整个 '+esc(s.provider)+' 插件？':'停止此服务？'}</h3><div class="rt-sub">${s.scope==='plugin'?'停止插件提供的功能，撤销注册并释放其页面和界面。':'结束此原生任务并撤销其注册；示例插件保持加载。'}</div><div class="rt-actions">${button('确认停止','stop',s.id,true)}${button('取消','cancel')}</div></div>`:''}`;}
+    function sceneRows(){const items=viewList().filter(v=>v.group===state.scope);return cols('实际 View / 来源','输出 / 控制')+(items.length?items.map(v=>row(v.id,v.name,esc(v.source)+(v.key?idTag('View',v.key):''),state.hidden.includes(v.id)?'已隐藏':'已提交呈现',v.output+' · '+({user:'用户控制',automatic:'功能自动',window:'跟随窗口',tab:'跟随标签',host:'宿主管理'}[v.control]),state.hidden.includes(v.id))).join(''):'<div class="rt-empty">此场景当前没有 View。无界面的服务仍在服务列表中。</div>');}
+    function sceneDetail(){const v=viewList().find(v=>v.id===state.selected&&v.group===state.scope);if(!v)return '<div class="rt-empty">选择真实 View 查看来源与操作。</div>';return `<div class="rt-sub">场景实例${v.key?idTag('View',v.key):''}</div><h3>${esc(v.name)}</h3><dl>${pair('来源',esc(v.source))}${pair('呈现位置',esc(v.output))}${pair('当前状态',state.hidden.includes(v.id)?'View 存在 · 已隐藏':'View 存在 · 已提交呈现')}${pair('管理策略',({user:'可由用户隐藏或移除',automatic:'按功能需要创建与移除',window:'跟随所属配置窗口',tab:'跟随 Browser 标签',host:'随宿主运行'}[v.control]))}</dl><div class="rt-actions">${v.control==='user'?button(state.hidden.includes(v.id)?'显示 View':'隐藏 View','hide',v.id)+button('移除 View','remove-view',v.id):v.control==='window'?button('关闭配置窗口','close-settings',v.owner):''}${button('查看来源','source',v.owner)}</div>${v.control==='automatic'?'<div class="rt-note">自动 View 没有强制常显开关。停止功能通过其真实生命周期入口执行。</div>':''}`;}
+    function independentRows(){return cols('资源 / 创建者','运行 / 呈现')+row('test','输入测试页','控制接口创建 · 独立 Page',state.test?'运行中':'已关闭',state.test?(state.testView?(state.hidden.includes('test')?'View 已隐藏':'桌面 View 存在'):'无 View · Page 仍运行'):'仅保留会话内重开记录',!state.test);}
+    function independentDetail(){return `<div class="rt-sub">独立资源 · 控制接口创建</div><h3>输入测试页</h3><dl>${pair('运行状态',state.test?`Page 运行中${idTag('Page','test')}`:'已关闭 · 无运行实例')}${pair('呈现状态',state.testView?(state.hidden.includes('test')?'View 已隐藏':'桌面 View 存在'):'无 View')}${pair('生命周期负责人','独立资源管理')}</dl><div class="rt-actions">${state.test?(state.testView?button('查看 View','view','test'):button('创建桌面 View','create-view','test'))+button('关闭页面并释放','close-test','',true):button('重新打开','reopen-test')}</div><div class="rt-note">${state.test?'移除 View 后，仍可以在这里关闭页面。':'重开创建新实例，不保留先前的运行内存。'}</div>`;}
+    function browserRows(){return cols('Web Tab / 工作区','运行 / 呈现')+['t1','t2'].map((id,i)=>row(id,i?'资料页':'当前网页','Browser · 默认工作区',state.unloaded.includes(id)?'未加载':'Page 运行中',state.unloaded.includes(id)?'保留标签记录':state.activeTab===id?'当前标签':'后台标签',state.unloaded.includes(id))).join('');}
+    function browserDetail(){const id=['t1','t2'].includes(state.selected)?state.selected:'t1',live=!state.unloaded.includes(id);return `<div class="rt-sub">Browser · Web Tab</div><h3>${id==='t1'?'当前网页':'资料页'}</h3><dl>${pair('运行状态',live?`Page 运行中${idTag('Page',id)}`:'未加载 · 无 Page')}${pair('呈现状态',live?(state.activeTab===id?'Browser 当前标签':'后台运行 · 未选中'):'无呈现')}</dl><div class="rt-actions">${button(live?'切换到此标签':'加载此标签','activate-tab',id)}${live?button('释放页面，保留标签','unload-tab',id):''}</div>`;}
+    function pluginRows(){return cols('插件 / 加载状态','提供的功能')+services.map(s=>row(s.id,s.provider,'插件提供者',s.scope==='plugin'?(state.running[s.id]?'已加载':'未加载'):'已加载',s.name+(!state.running[s.id]?' · 已停止':''),s.scope==='plugin'&&!state.running[s.id])).join('')+row('sample','示例 Overlay','界面插件',state.sample?'已加载':'未加载',state.sample?'界面 Page · 无独立服务':'无运行资源',!state.sample);}
+    function pluginDetail(){const s=services.find(s=>s.id===state.selected);if(s)return `<div class="rt-sub">插件提供者</div><h3>${esc(s.provider)}</h3><dl>${pair('加载状态',s.scope==='plugin'&&!state.running[s.id]?'未加载':'已加载')}${pair('提供的功能',esc(s.name))}${pair('服务运行',state.running[s.id]?'运行中':'已停止')}${pair('生命周期关系',s.scope==='plugin'?'当前与插件整体启停绑定':'示例服务可停止，插件仍加载')}</dl><div class="rt-actions">${button('管理运行服务','service',s.id)}</div>`;return `<div class="rt-sub">界面插件 · 未声明独立服务</div><h3>示例 Overlay</h3><dl>${pair('当前状态',state.sample?'运行中':'已停止')}${pair('持有资源',state.sample?`界面 Page${idTag('Page','sample')}、Surface${state.sampleView?'、View':''}`:'无运行资源')}</dl><div class="rt-actions">${state.sample?(state.sampleView?button('查看 View','view','sample'):button('创建 View','create-view','sample'))+button('停止插件','sample-stop','',true):button('启动插件','sample-start')}</div>`;}
+    function diagnosticRows(){return cols('诊断分类','当前记录')+row('coverage','归属核对','同一资源仅计数一次','未归类 0 项',`${pageCount()} 个 Page · ${viewList().length} 个 View`)+row('host','宿主资源','随应用生命周期','运行中','管理界面与核心共享组件');}
+    function diagnosticDetail(){if(state.selected==='host')return `<div class="rt-sub">宿主管理</div><h3>宿主资源</h3><dl>${pair('管理界面',`运行 Page${idTag('Page','host')} · 管理窗口`)}${pair('共享组件','输入、场景、渲染与页面运行环境')}${pair('生命周期','随应用运行')}</dl><div class="rt-note">共享核心组件只显示真实可执行的控制能力。</div>`;return `<div class="rt-sub">诊断 · 示例索引</div><h3>资源归属核对</h3><dl>${pair('Browser',`${2-state.unloaded.length} 个运行 Page`)}${pair('插件 / 服务',`${Number(state.sample)+services.filter(s=>s.page&&state.running[s.id]).length+state.settings.length} 个 Page；原生运行实例另行登记`)}${pair('独立资源',`${Number(state.test)} 个 Page`)}${pair('宿主','1 个管理 Page + 共享组件')}${pair('未归类','0 项')}</dl><div class="rt-note">仅核对宿主管理和插件报告的资源；未知归属必须显式列出。</div>`;}
+    function render(){root.classList.toggle('rt-below',design.detail==='below');root.classList.toggle('rt-noids',!design.ids);root.style.setProperty('--rt-pad',design.compact?'10px':'16px');const tabs=[['browser','Browser'],['services','服务'],['scene','场景视图'],['independent','独立资源'],['plugins','插件']];nav.innerHTML=tabs.map(([id,name])=>`<button type="button" class="cursor-interaction ${state.screen===id?'rt-active':''}" data-act="nav" data-id="${id}" aria-pressed="${state.screen===id}">${name}</button>`).join('');const info={services:['服务','功能的运行状态与生命周期，不依赖是否有界面',serviceRows,serviceDetail],scene:['场景视图','仅列出实际存在的 View，按输出场景组织',sceneRows,sceneDetail],independent:['独立资源','无 Tab 或服务归属的资源在此管理',independentRows,independentDetail],browser:['Browser','管理标签及其页面生命周期',browserRows,browserDetail],plugins:['插件','能力提供者与加载边界',pluginRows,pluginDetail],diagnostics:['诊断','资源归属与完整性核对',diagnosticRows,diagnosticDetail]}[state.screen];body.innerHTML=`<div class="rt-header"><div><h2>${info[0]}</h2><div class="rt-sub">${info[1]}</div></div><div class="rt-sub">${state.screen==='services'?services.filter(s=>state.running[s.id]).length+' 个服务运行中':''}</div></div>${state.screen==='scene'?`<nav class="rt-tabs" aria-label="输出场景">${[['desktop','桌面场景'],['windows','应用窗口']].map(([id,label])=>`<button type="button" class="cursor-interaction ${state.scope===id?'rt-active':''}" data-act="scope" data-id="${id}" aria-pressed="${state.scope===id}">${label}</button>`).join('')}</nav>`:''}${state.notice?`<div class="rt-notice" role="status">${esc(state.notice)}</div>`:''}<div class="rt-content"><section class="rt-list" aria-label="运行对象列表">${info[2]()}</section><aside class="rt-detail" aria-label="所选对象详情">${info[3]()}</aside></div>`;}
+    function source(id){if(services.some(s=>s.id===id)){state.screen='services';state.selected=id;}else if(id==='test'){state.screen='independent';state.selected=id;}else if(id==='sample'){state.screen='plugins';state.selected=id;}else if(id==='host'){state.screen='diagnostics';state.selected=id;}else{state.screen='browser';state.selected=id;}}
+    function save(){if(window.openai?.setWidgetState)window.openai.setWidgetState({modelContent:{proposal:'工具箱：Browser、通用服务、实际场景、独立资源与插件提供者',layout:design.detail},privateContent:{version:3,state,design}}).catch(()=>{});}
+    function restore(saved){const d=saved?.privateContent;if(d?.version!==3)return;if(d.state)Object.assign(state,d.state);if(d.design)Object.assign(design,d.design);if(!['browser','services','scene','independent','plugins','diagnostics'].includes(state.screen))state.screen='services';state.confirm='';}
+    restore(window.openai?.widgetState);
+    root.addEventListener('click',event=>{const b=event.target.closest('button[data-act]');if(!b||!root.contains(b))return;const a=b.dataset.act,id=b.dataset.id;state.notice='';state.confirm='';
+      if(a==='nav'){state.screen=id;state.selected=({services:'s1',scene:viewList().find(v=>v.group===state.scope)?.id,independent:'test',browser:state.activeTab,plugins:'s1',diagnostics:'coverage'})[id]||'';}
+      if(a==='select')state.selected=id;
+      if(a==='scope'){state.scope=id;state.selected=viewList().find(v=>v.group===id)?.id||'';}
+      if(a==='source'||a==='service')source(id);
+      if(a==='view'){const v=viewList().find(v=>v.id===id);if(v){state.screen='scene';state.scope=v.group;state.selected=id;}}
+      if(a==='hide'){state.hidden=state.hidden.includes(id)?state.hidden.filter(x=>x!==id):[...state.hidden,id];state.notice=state.hidden.includes(id)?'View 已隐藏；来源页面与功能仍运行。':'View 已恢复显示。';}
+      if(a==='remove-view'){state[id==='test'?'testView':'sampleView']=false;state.notice='仅移除 View；仍可通过独立资源或所属插件管理来源。';}
+      if(a==='create-view'){state[id==='test'?'testView':'sampleView']=true;state.ids[id==='test'?'testView':'sampleView']=state.nextView++;state.hidden=state.hidden.filter(x=>x!==id);state.notice='已为现有来源创建新的 View。';}
+      if(a==='close-test'){state.test=false;state.testView=false;state.notice='独立页面和关联 View 已释放。';}
+      if(a==='reopen-test'){state.test=true;state.testView=true;state.hidden=state.hidden.filter(x=>x!=='test');state.ids.test=state.nextPage++;state.ids.testView=state.nextView++;state.notice='已创建新的 Page / View 实例。';}
+      if(a==='settings'){const exists=state.settings.includes(id);if(!exists){state.settings.push(id);state.ids.settings=state.nextPage++;state.ids.settingsView=state.nextView++;}state.screen='scene';state.scope='windows';state.selected='settings-'+id;state.notice=exists?'已定位现有配置窗口。':'已创建配置窗口；仍属于同一个提供者。';}
+      if(a==='close-settings'){state.settings=state.settings.filter(x=>x!==id);state.notice='仅关闭配置窗口及其页面，服务继续运行。';}
+      if(a==='stop-confirm')state.confirm=id;
+      if(a==='stop'){state.running[id]=false;state.settings=state.settings.filter(x=>x!==id);if(services.find(s=>s.id===id).viewName)design.autoView=false;state.notice=services.find(s=>s.id===id).scope==='plugin'?'所属插件已停止，运行资源已释放。':'服务已停止；示例插件保持加载。';}
+      if(a==='start'){state.running[id]=true;if(services.find(s=>s.id===id).page)state.ids[id]=state.nextPage++;state.notice='已启动，等待工作；不强制创建自动界面。';}
+      if(a==='sample-stop'){state.sample=false;state.sampleView=false;state.notice='界面插件及其资源已停止。';}
+      if(a==='sample-start'){state.sample=true;state.sampleView=true;state.ids.sample=state.nextPage++;state.ids.sampleView=state.nextView++;state.hidden=state.hidden.filter(x=>x!=='sample');state.notice='界面插件已启动。';}
+      if(a==='activate-tab'){if(state.unloaded.includes(id))state.ids[id]=state.nextPage++;state.unloaded=state.unloaded.filter(x=>x!==id);state.activeTab=id;state.selected=id;state.notice='此标签已加载并成为当前标签。';}
+      if(a==='unload-tab'){if(!state.unloaded.includes(id))state.unloaded.push(id);state.notice='页面已释放，Browser 保留标签记录。';}
+      render();save();
+    });
+    root.addEventListener('change',event=>{if(event.target.matches('[data-policy]')){state.autostart[event.target.dataset.policy]=event.target.checked;state.notice='启动策略已修改，当前运行状态未改变。';render();save();}});
+    window.addEventListener('openai:set_globals',event=>{if(event.detail?.globals?.widgetState){restore(event.detail.globals.widgetState);render();}});
+    render();
+    if(globalThis.Tweak){const tweak=new Tweak({container:root,onChange:()=>{render();save();}});tweak.addSelect(design,'detail',{label:'详情位置',options:[{label:'右侧',value:'right'},{label:'列表下方',value:'below'}]});tweak.addToggle(design,'compact',{label:'紧凑列表'});tweak.addToggle(design,'ids',{label:'显示资源编号'});tweak.addToggle(design,'autoView',{label:'演示按需界面存在'});}
+  })();
+  </script>
+</div>

@@ -73,9 +73,9 @@ ovl_id BrowserWorkspaceController::ensure_page(uint64_t tab_id, uint32_t width, 
     }
     const auto tab = control_plane_.workspaces().tab(tab_id);
     if (!tab || tab->url.empty()) { if (error) *error = "tab has no restorable URL"; return 0; }
-    const auto created = control_plane_.execute("overlay.page.create", json{
+    const auto created = control_plane_.execute_on_main("overlay.page.create", json{
         {"url", tab->url}, {"width", width}, {"height", height}, {"x", 0.0f}, {"y", 0.0f},
-        {"z", 100.0f}, {"scaleX", static_cast<float>(width)}, {"scaleY", static_cast<float>(height)}}.dump());
+        {"z", 100.0f}, {"scaleX", static_cast<float>(width)}, {"scaleY", static_cast<float>(height)}}.dump(), {}, "");
     if (created.code != OVL_OK) { if (error) *error = created.error; return 0; }
     const ovl_id page = json::parse(created.json).at("page").get<ovl_id>();
     const auto placed = tab->pinned
@@ -360,9 +360,9 @@ void BrowserWorkspaceController::register_commands() {
             }
             control_plane_.workspaces().update_tab_last_used(tab->id,
                 std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-            const auto created = control_plane_.execute("overlay.page.create", json{
+            const auto created = control_plane_.execute_on_main("overlay.page.create", json{
                 {"url", url}, {"width", width}, {"height", height}, {"x", 0}, {"y", 0},
-                {"z", 100}, {"scaleX", width}, {"scaleY", height}}.dump());
+                {"z", 100}, {"scaleX", width}, {"scaleY", height}}.dump(), {}, "");
             if (created.code != OVL_OK) {
                 // Best effort only. A failed rollback leaves a restorable tab,
                 // but never creates a pending CEF browser and then closes it.
@@ -479,8 +479,8 @@ void BrowserWorkspaceController::register_commands() {
                 if (destroyed.code != OVL_OK) { std::lock_guard lock(tab_pages_mutex_); tab_pages_[tab] = page; return destroyed; }
             }
             if (!control_plane_.workspaces().remove_tab(tab)) {
-                const auto recreated = control_plane_.execute("overlay.page.create", json{{"url", record->url}, {"width", 1000u}, {"height", 700u},
-                    {"x", 0}, {"y", 0}, {"z", 100}, {"scaleX", 1000.0f}, {"scaleY", 700.0f}}.dump());
+                const auto recreated = control_plane_.execute_on_main("overlay.page.create", json{{"url", record->url}, {"width", 1000u}, {"height", 700u},
+                    {"x", 0}, {"y", 0}, {"z", 100}, {"scaleX", 1000.0f}, {"scaleY", 700.0f}}.dump(), {}, "");
                 if (recreated.code == OVL_OK) { const auto recreated_page = json::parse(recreated.json).at("page").get<ovl_id>(); control_plane_.execute("overlay.page.detach", json{{"page", recreated_page}}.dump()); std::lock_guard lock(tab_pages_mutex_); tab_pages_[tab] = recreated_page; }
                 return CommandResult{OVL_INTERNAL_ERROR, {}, "tab could not be removed from storage"};
             }

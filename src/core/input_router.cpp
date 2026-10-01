@@ -8,6 +8,12 @@ namespace {
 constexpr uint32_t kVkShift = 0x10;
 constexpr uint32_t kVkControl = 0x11;
 constexpr uint32_t kVkMenu = 0x12;
+constexpr uint32_t kVkLShift = 0xa0;
+constexpr uint32_t kVkRShift = 0xa1;
+constexpr uint32_t kVkLControl = 0xa2;
+constexpr uint32_t kVkRControl = 0xa3;
+constexpr uint32_t kVkLMenu = 0xa4;
+constexpr uint32_t kVkRMenu = 0xa5;
 constexpr uint32_t kVkLwin = 0x5b;
 constexpr uint32_t kVkRwin = 0x5c;
 }
@@ -51,9 +57,12 @@ bool InputRouter::unregister(RegistrationId id) {
 
 uint32_t InputRouter::modifiers_locked() const {
     uint32_t modifiers = 0;
-    if (pressed_keys_.contains(kVkShift)) modifiers |= InputModifierShift;
-    if (pressed_keys_.contains(kVkControl)) modifiers |= InputModifierControl;
-    if (pressed_keys_.contains(kVkMenu)) modifiers |= InputModifierAlt;
+    if (pressed_keys_.contains(kVkShift) || pressed_keys_.contains(kVkLShift) || pressed_keys_.contains(kVkRShift))
+        modifiers |= InputModifierShift;
+    if (pressed_keys_.contains(kVkControl) || pressed_keys_.contains(kVkLControl) || pressed_keys_.contains(kVkRControl))
+        modifiers |= InputModifierControl;
+    if (pressed_keys_.contains(kVkMenu) || pressed_keys_.contains(kVkLMenu) || pressed_keys_.contains(kVkRMenu))
+        modifiers |= InputModifierAlt;
     if (pressed_keys_.contains(kVkLwin) || pressed_keys_.contains(kVkRwin)) modifiers |= InputModifierMeta;
     return modifiers;
 }
@@ -64,6 +73,7 @@ InputDispatchResult InputRouter::dispatch(RoutedInputEvent event) {
     {
         std::lock_guard lock(mutex_);
         if (event.kind == RoutedInputKind::Keyboard) {
+            if (event.pressed && pressed_keys_.contains(event.code)) event.flags |= OVL_INPUT_FLAG_REPEAT;
             if (event.pressed) pressed_keys_.insert(event.code);
             else pressed_keys_.erase(event.code);
             event.modifiers = modifiers_locked();
@@ -89,6 +99,11 @@ InputDispatchResult InputRouter::dispatch(RoutedInputEvent event) {
         }
     }
     return result;
+}
+
+uint32_t InputRouter::current_modifiers() const {
+    std::lock_guard lock(mutex_);
+    return modifiers_locked();
 }
 
 size_t InputRouter::registration_count() const {

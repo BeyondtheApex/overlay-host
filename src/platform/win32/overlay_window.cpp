@@ -165,7 +165,7 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
             event.kind = InputEventKind::Keyboard;
             event.flags = keyboard.Flags;
             event.code = keyboard.VKey;
-            event.value_x = keyboard.MakeCode;
+            event.value_x = keyboard.MakeCode | ((keyboard.Flags & RI_KEY_E0) ? 0xe000 : 0);
         }
         {
             std::lock_guard lock(input_mutex_);

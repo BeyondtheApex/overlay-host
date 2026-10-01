@@ -5,7 +5,7 @@
     return h('header', {'data-ovl-input': 'capture', className: 'window-bar'},
       h('div', {'data-window-action': 'move', className: 'window-drag'}),
       h('nav', {className: 'main-nav'},
-        ['browser', 'plugins', 'settings', 'scene', 'history', 'downloads', 'archive'].map(panel => h('button', {
+        ['browser', 'runtime', 'scene', 'plugins', 'settings', 'history', 'downloads', 'archive'].map(panel => h('button', {
           key: panel, type: 'button', className: controller.panel === panel ? 'active' : '',
           onClick: () => controller.setPanel(panel)
         }, panel[0].toUpperCase() + panel.slice(1)))),
@@ -31,6 +31,7 @@
 
   function BrowserPage({controller}) {
     if (controller.panel !== 'browser') return null;
+    const pageById = new Map((controller.inventory.pages || []).map(page => [page.id, page]));
     return h(React.Fragment, null,
       h('div', {className: 'browser-canvas', 'aria-hidden': 'true'}),
       h(BrowserToolbar, {controller}),
@@ -43,7 +44,9 @@
             h('button', {title: 'Remove workspace', onClick: () => controller.removeWorkspace(space.id)}, '\u00d7')),
           (space.tabs || []).map(tab => h('div', {className: 'tab-row', key: tab.id},
             h('button', {className: controller.selected.tab === tab.id ? 'tab active' : 'tab',
-              onClick: () => controller.selectTab(space.id, tab.id)}, tab.title || tab.url || 'New Tab'),
+              title: tab.page ? `Page #${tab.page} · ${pageById.get(tab.page)?.runtime || 'starting'}` : 'Page not loaded',
+              onClick: () => controller.selectTab(space.id, tab.id)},
+              `${tab.title || tab.url || 'New Tab'} · ${tab.page ? pageById.get(tab.page)?.runtime || 'starting' : 'unloaded'}`),
             h('button', {className: tab.pinned ? 'active' : '', title: tab.pinned ? 'Unpin from scene' : 'Pin to scene',
               onClick: () => controller.pinTab(tab.id, !tab.pinned)}, '\u25c6'),
             h('button', {className: 'tab-close', title: 'Close tab', onClick: () => controller.closeTab(tab.id)}, '\u00d7'))))),
@@ -83,14 +86,6 @@
         runtimeOnly.map(item => h('article', {className: 'plugin-row builtin', key: `${item.kind}:${item.id}`},
           h('div', {className: 'plugin-name'}, item.id), h('div', {className: 'plugin-meta'}, item.kind),
           h('div', {className: 'status status-on'}, 'Running'), h('div', {className: 'plugin-meta'}, 'Built-in')))),
-      h('section', {className: 'install-section'},
-        h('h2', null, 'Plugin pages'),
-        h('div', {className: 'plugin-page-list'}, controller.pluginPages.map(item => h('article', {className: 'plugin-page-row', key: item.page},
-          h('div', {className: 'plugin-name'}, item.owner),
-          h('div', {className: 'plugin-meta', title: item.url}, item.url || 'about:blank'),
-          h('div', {className: 'status'}, item.visible ? 'On scene' : 'Closed'),
-          h('button', {disabled: item.owner === 'workspace-manager',
-            onClick: () => controller.updatePluginPage(item.page, {visible: !item.visible})}, item.visible ? 'Close view' : 'Show on scene'))))),
       h('section', {className: 'install-section'},
         h('h2', null, 'Install or update'),
         h('div', {className: 'install-fields'},
@@ -142,67 +137,6 @@
           h('div', {className: 'history-url'}, item.path),
           item.state === 'in-progress' ? h('button', {onClick: () => controller.cancelDownload(item.id)}, 'Cancel') :
             item.state === 'complete' ? h('button', {onClick: () => controller.openDownload(item.id)}, 'Open') : null))));
-  }
-
-  function PlacementRow({item, controller, kind}) {
-    const pluginPage = kind === 'plugin';
-    const id = pluginPage ? item.page : item.id;
-    const m = item.transform || [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
-    const sx = Math.hypot(m[0], m[1], m[2]) || 1;
-    const sy = Math.hypot(m[4], m[5], m[6]) || 1;
-    const sz = Math.hypot(m[8], m[9], m[10]) || 1;
-    const ry = Math.asin(Math.max(-1, Math.min(1, -m[2] / sx)));
-    const rx = Math.atan2(m[6] / sy, m[10] / sz);
-    const rz = Math.atan2(m[1] / sx, m[0] / sx);
-    const values = [m[12], m[13], m[14], rx, ry, rz, sx, sy, sz];
-    return h('article', {className: 'placement-row', key: id},
-      h('div', {className: 'placement-name'}, (pluginPage ? item.owner : item.title) || item.url),
-      ['X','Y','Z','RX','RY','RZ','W','H','D'].map((label, index) => h('label', {className: 'placement-field', key: label},
-        h('span', null, label), h('input', {type: 'number', step: index < 3 ? 10 : index < 6 ? 5 : 20,
-          defaultValue: index >= 3 && index < 6 ? (values[index] * 180 / Math.PI).toFixed(1) : values[index].toFixed(1)}))),
-      h('button', {onClick: event => {
-        const row = event.currentTarget.closest('.placement-row');
-        const inputs = Array.from(row.querySelectorAll('input[type="number"]')).map(item => Number(item.value));
-        if (inputs.some(value => !Number.isFinite(value))) return;
-        const position = inputs.slice(0, 3);
-        const [rx, ry, rz] = inputs.slice(3, 6).map(value => value * Math.PI / 180);
-        const [sx, sy, sz] = inputs.slice(6, 9);
-        const cx = Math.cos(rx), sinX = Math.sin(rx), cy = Math.cos(ry), sinY = Math.sin(ry);
-        const cz = Math.cos(rz), sinZ = Math.sin(rz);
-        const matrix = [cz*cy*sx, sinZ*cy*sx, -sinY*sx, 0,
-          (cz*sinY*sinX-sinZ*cx)*sy, (sinZ*sinY*sinX+cz*cx)*sy, cy*sinX*sy, 0,
-          (cz*sinY*cx+sinZ*sinX)*sz, (sinZ*sinY*cx-cz*sinX)*sz, cy*cx*sz, 0,
-          position[0], position[1], position[2], 1];
-        if (pluginPage) controller.updatePluginPage(id, {matrix, visible: item.visible,
-          opacity: item.opacity, interactive: item.interactive});
-        else controller.updatePlacement(id, {position, rotation: [rx, ry, rz], scale: [sx, sy, sz]});
-      }}, 'Apply'),
-      item.view && h('label', {className: 'placement-opacity'}, h('span', null, 'Opacity'),
-        h('input', {type: 'range', min: 0, max: 1, step: 0.05, value: item.opacity ?? 1,
-          onChange: event => pluginPage
-            ? controller.updatePluginPage(id, {opacity: Number(event.target.value), visible: item.visible})
-            : controller.updateView(item.view, {opacity: Number(event.target.value), interactive: item.interactive ?? true, visible: item.visible ?? true})})),
-      item.view && h('label', {className: 'placement-interactive'}, h('span', null, 'Input'),
-        h('input', {type: 'checkbox', checked: item.interactive ?? true,
-          onChange: event => pluginPage
-            ? controller.updatePluginPage(id, {interactive: event.target.checked, visible: item.visible})
-            : controller.updateView(item.view, {opacity: item.opacity ?? 1, interactive: event.target.checked, visible: item.visible ?? true})})),
-      pluginPage
-        ? h('button', {title: item.visible ? 'Close this scene View' : 'Show this scene View',
-            onClick: () => controller.updatePluginPage(id, {visible: !item.visible})}, item.visible ? '\u00d7' : '+')
-        : h('button', {title: 'Close this scene View', onClick: () => controller.pinTab(id, false)}, '\u00d7'));
-  }
-
-  function ScenePage({controller}) {
-    if (controller.panel !== 'scene') return null;
-    const tabs = controller.workspaces.flatMap(space => (space.tabs || []).filter(tab => tab.pinned));
-    const pluginPages = (controller.pluginPages || []).filter(item => item.owner !== 'workspace-manager');
-    return h('main', {'data-ovl-input': 'capture', className: 'page scene-page'},
-      h('header', {className: 'page-heading'}, h('h1', null, 'Scene Views')),
-      h('section', {className: 'placement-list'}, [
-        ...tabs.map(item => h(PlacementRow, {item, controller, kind: 'tab', key: `tab:${item.id}`})),
-        ...pluginPages.map(item => h(PlacementRow, {item, controller, kind: 'plugin', key: `plugin:${item.page}`}))
-      ]));
   }
 
   function SettingsPage({controller}) {
@@ -280,7 +214,7 @@
 
   function AppView({controller}) {
     return h('div', {'data-ovl-input': 'passthrough', className: 'chrome'},
-      h(WindowBar, {controller}), h(BrowserPage, {controller}), h(ScenePage, {controller}), h(HistoryPage, {controller}), h(DownloadsPage, {controller}), h(ArchivePage, {controller}),
+      h(WindowBar, {controller}), h(BrowserPage, {controller}), h(global.OverlayManagerResources.RuntimePage, {controller}), h(global.OverlayManagerResources.ScenePage, {controller}), h(HistoryPage, {controller}), h(DownloadsPage, {controller}), h(ArchivePage, {controller}),
       h(PluginsPage, {controller}), h(SettingsPage, {controller}), h(ResizeHandles));
   }
 

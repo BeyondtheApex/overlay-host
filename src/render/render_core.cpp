@@ -11,7 +11,6 @@
 #include <functional>
 #include <limits>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -147,7 +146,6 @@ struct RenderCore::Impl {
     uint32_t height = 0;
     uint32_t vertex_capacity = 0;
     std::unordered_map<ovl_id, ComPtr<ITexture>> surface_textures;
-    std::unordered_set<ovl_id> retired_surfaces;
     uint64_t cached_scene_generation{};
     ovl_id cached_camera{};
     ovl_id cached_output{};
@@ -413,7 +411,6 @@ bool RenderCore::use_native_color_target(void* native_resource, uint32_t width, 
 bool RenderCore::copy_cef_shared_texture(ovl_id surface, void* shared_handle, uint32_t width,
                                          uint32_t height, std::string* error) {
 #if defined(_WIN32)
-    if (impl_->retired_surfaces.contains(surface)) return true;
     if (!impl_->device || !impl_->queue || !surface || !shared_handle || !width || !height) {
         if (error) *error = "invalid CEF shared-texture frame";
         return false;
@@ -444,7 +441,9 @@ bool RenderCore::copy_cef_shared_texture(ovl_id surface, void* shared_handle, ui
     if (format == Format::Undefined || native_desc.Width != width || native_desc.Height != height ||
         native_desc.ArraySize != 1 || native_desc.MipLevels != 1) {
         source_texture->Release();
-        if (error) *error = "CEF shared texture has an unsupported format or unexpected dimensions";
+        if (error) *error = "CEF texture " + std::to_string(native_desc.Width) + "x" + std::to_string(native_desc.Height) +
+            " does not match frame " + std::to_string(width) + "x" + std::to_string(height) +
+            " or has unsupported format " + std::to_string(native_desc.Format);
         return false;
     }
     auto& bridge = impl_->cef_bridges[surface];
@@ -521,7 +520,6 @@ bool RenderCore::copy_cef_shared_texture(ovl_id surface, void* shared_handle, ui
 
 void RenderCore::release_surface(ovl_id surface) {
     if (!impl_) return;
-    impl_->retired_surfaces.insert(surface);
     impl_->surface_textures.erase(surface);
 #if defined(_WIN32)
     impl_->cef_bridges.erase(surface);

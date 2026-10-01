@@ -19,6 +19,11 @@ class CefInputAdapter final {
 public:
     explicit CefInputAdapter(CefRuntime& cef) : cef_(cef) {}
 
+    // Expose the underlying runtime for host-side routing that must inject a
+    // key exactly once after an overlay input method declines it.
+    CefRuntime& runtime() { return cef_; }
+    const CefRuntime& runtime() const { return cef_; }
+
     void transition_focus(std::optional<ovl_id> previous, std::optional<ovl_id> next);
     void handle_native_message(ovl_id page, HWND hwnd, uint32_t message, uintptr_t wparam,
                                intptr_t lparam, std::optional<RECT> caret_rect);

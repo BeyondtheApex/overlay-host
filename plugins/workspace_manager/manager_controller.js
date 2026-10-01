@@ -14,7 +14,7 @@
     const [history, setHistory] = useState([]);
     const [downloads, setDownloads] = useState([]);
     const [archive, setArchive] = useState([]);
-    const [pluginPages, setPluginPages] = useState([]);
+    const [inventory, setInventory] = useState({pages: [], views: [], runtimes: []});
     const [profileForm, setProfileForm] = useState({id: '', name: ''});
     const [panel, setPanel] = useState('browser');
     const [selected, setSelected] = useState({workspace: 0, tab: 0});
@@ -36,7 +36,7 @@
         setHistory(next.history || []);
         setDownloads(next.downloads || []);
         setArchive(next.archive || []);
-        setPluginPages(next.pluginPages || []);
+        setInventory(next.inventory || {pages: [], views: [], runtimes: []});
         setSelected(current => {
           const workspace = next.workspaces.find(item => item.id === next.session.activeWorkspace) || next.workspaces[0];
           if (!workspace) return {workspace: 0, tab: 0};
@@ -49,6 +49,20 @@
     }, [api]);
 
     useEffect(() => { refresh(); }, [refresh]);
+    useEffect(() => {
+      if (panel !== 'browser' && panel !== 'runtime' && panel !== 'scene') return undefined;
+      let active = true;
+      let timer;
+      const update = async () => {
+        try {
+          const next = await api.runtimeInventory();
+          if (active) setInventory(next);
+        } catch (e) { if (active) setError(message(e)); }
+        if (active) timer = setTimeout(update, 1500);
+      };
+      update();
+      return () => { active = false; clearTimeout(timer); };
+    }, [api, panel]);
     useEffect(() => {
       if (panel !== 'downloads') return undefined;
       const timer = setInterval(() => api.listDownloads().then(setDownloads).catch(e => setError(message(e))), 1000);
@@ -135,8 +149,20 @@
     const togglePackage = useCallback(item => run(() => api.togglePackage(item).then(refresh)), [api, refresh, run]);
     const disablePackage = useCallback(item => run(() => api.disablePackage(item).then(refresh)), [api, refresh, run]);
     const updatePluginPage = useCallback((id, values) => run(() => api.updatePluginPage(id, values).then(refresh)), [api, refresh, run]);
+    const stopRuntime = useCallback(item => run(() => api.stopRuntime(item).then(refresh)), [api, refresh, run]);
+    const restartRuntime = useCallback(item => run(() => api.restartRuntime(item).then(refresh)), [api, refresh, run]);
+    const closeIndependentPage = useCallback(page => run(() => api.closeIndependentPage(page).then(refresh)), [api, refresh, run]);
+    const closePluginSettings = useCallback(id => run(() => api.closePluginSettings(id).then(refresh)), [api, refresh, run]);
+    const updateResourceTransform = useCallback((view, matrix) => run(() => api.updateResourceTransform(view, matrix).then(refresh)), [api, refresh, run]);
+    const updateResourceOpacity = useCallback((view, value) => run(async () => {
+      const page = inventory.pages.find(item => item.id === view.page);
+      if (page?.presentation?.background) await api.updatePluginPage(page.id, {opacity: value});
+      else await api.updateView(view.id, {opacity: value, interactive: view.interactive, visible: view.visible});
+      await refresh();
+    }), [api, inventory.pages, refresh, run]);
     const cancelDownload = useCallback(id => run(() => api.cancelDownload(id).then(refresh)), [api, refresh, run]);
     const openDownload = useCallback(id => run(() => api.openDownload(id)), [api, run]);
+    const openPluginSettings = useCallback(id => run(() => api.openPluginSettings(id)), [api, run]);
     const removePackage = useCallback(item => run(() => api.removePackage(item).then(refresh)), [api, refresh, run]);
 
     const installPackage = useCallback(link => run(async () => {
@@ -188,9 +214,10 @@
       active, activeTab, address, archive, busy, closeTab, clearHistory, createWorkspace, downloads, error, history, installPackage,
       nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, scripts, selectTab,
       selectWorkspace, selected, setAddress, setPackageForm, setWorkspaceName, tabCommand, createTab,
-      cancelDownload, disablePackage, openDownload, pluginPages, pinTab, restoreArchived, updatePlacement, updateView, updatePluginPage,
+      cancelDownload, disablePackage, openDownload, inventory, pinTab, restoreArchived, updatePlacement, updateView, updatePluginPage,
+      stopRuntime, restartRuntime, closeIndependentPage, closePluginSettings, updateResourceTransform, updateResourceOpacity,
       setPanel, setSettings, togglePackage, updatePackage, workspaceName, workspaces, settings,
-      profiles, profileForm, setProfileForm, selectProfile, createProfile
+      openPluginSettings, profiles, profileForm, setProfileForm, selectProfile, createProfile
     };
   }
 

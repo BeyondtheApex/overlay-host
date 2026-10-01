@@ -12,6 +12,10 @@ D:\Program Files\Microsoft Visual Studio\18\Community
 
 Build from a Visual Studio developer environment:
 
+FydeRhythm is optional and disabled by default. To build the local adapter,
+follow `plugins/EXTERNAL_REPOSITORIES.md`, then configure with
+`-DOVERLAY_BUILD_FYDE_RHYTHM_NATIVE=ON`.
+
 ```bat
 call "D:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
 cmake -S G:\ai -B G:\ai\build_cef -G Ninja -DCMAKE_BUILD_TYPE=Release -DOVERLAY_BUILD_TESTS=ON -DCEF_ROOT=G:\ai\third_party\cef_binary_154.0.26+ge72305f+chromium-154.0.8037.58_windows64_minimal

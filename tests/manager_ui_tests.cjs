@@ -7,47 +7,79 @@ const {test} = require('node:test');
 const script = name => fs.readFileSync(path.join(__dirname, '../plugins/workspace_manager', name), 'utf8');
 const h = (type, props, ...children) => ({type, props: props || {}, children: children.flat(Infinity).filter(Boolean)});
 
-function sceneRows(controller) {
+function resources() {
   const context = {window: {}, React: {createElement: h}};
-  vm.runInNewContext(script('manager_views.js'), context);
-  const app = context.window.OverlayManagerViews.AppView({controller});
-  const scene = app.children.find(item => item.type.name === 'ScenePage');
-  const rows = scene.type(scene.props).children[1].children;
-  return rows.map(item => ({key: item.props.key, ...item.type(item.props)}));
+  vm.runInNewContext(script('manager_resources.js'), context);
+  return context.window.OverlayManagerResources;
 }
 
-test('scene actions use tab identity and persistence even when a tab has a Page ID', () => {
+test('Runtime groups multiple live Pages under one owner and retains zero-Page services', () => {
+  const controller = {panel: 'runtime', error: '', inventory: {
+    pages: [
+      {id: 11, owner: 'sample', category: 'plugin', runtime: 'running', url: 'ovl-plugin://sample/a', viewIds: [31], presentation: {}},
+      {id: 12, owner: 'sample', category: 'plugin', runtime: 'running', url: 'ovl-plugin://sample/b', viewIds: [], presentation: {}},
+      {id: 13, owner: '', category: 'independent', runtime: 'running', url: 'about:blank', viewIds: [], presentation: {}, canClose: true}
+    ],
+    views: [], runtimes: [
+      {id: 'sample', kind: 'native-plugin', state: 'running', pages: [11, 12], views: [31]},
+      {id: 4, name: 'worker', kind: 'local-process', state: 'running', pages: [], views: []}
+    ]
+  }};
+  const panel = resources().RuntimePage({controller});
+  const list = panel.children.find(item => item.props.className === 'resource-list');
+  const owners = list.children.filter(item => item.props.className === 'resource-owner');
+  assert.equal(owners.length, 2);
+  assert.equal(owners[0].children.filter(item => item.type.name === 'PageRow').length, 2);
+  assert.equal(owners[1].children.filter(item => item.type.name === 'PageRow').length, 0);
+  assert(list.children.some(item => item.type.name === 'PageRow' && item.props.page.id === 13));
+});
+
+test('a stopped local service exposes a real restart action', () => {
+  const calls = [];
+  const controller = {panel: 'runtime', error: '', inventory: {
+    pages: [], views: [], runtimes: [{id: 9, name: 'worker', kind: 'local-process', state: 'stopped',
+      pages: [], views: [], startCommand: 'overlay.service.restart'}]
+  }, restartRuntime: item => calls.push(item.id)};
+  const panel = resources().RuntimePage({controller});
+  const history = panel.children.find(item => item.props.className === 'resource-list').children
+    .find(item => item.props.className === 'resource-history');
+  const stopped = history.children.find(item => item.props.className === 'resource-stopped');
+  const button = stopped.children.find(item => item.type === 'button');
+  assert.equal(button.children[0], 'Restart service');
+  button.props.onClick();
+  assert.deepEqual(calls, [9]);
+});
+
+test('Scene offers only supported actions, including restoring a hidden plugin View', () => {
   const calls = [];
   const controller = {
-    panel: 'scene',
-    workspaces: [{tabs: [{id: 7, page: 42, view: 101, title: 'Browser', pinned: true, visible: true}]}],
-    pluginPages: [{page: 7, owner: 'sample', view: 102, visible: true}, {page: 99, owner: 'workspace-manager'}],
-    updatePlacement: (...args) => calls.push(['placement', ...args]),
+    panel: 'scene', error: '', inventory: {
+      pages: [{id: 7, owner: 'sample', category: 'plugin', url: 'ovl-plugin://sample/page'}],
+      views: [
+        {id: 102, page: 7, owner: 'sample', category: 'plugin', surface: 1, node: 2,
+          outputKind: '', visible: false, automatic: false, opacity: 1, interactive: true,
+          canHide: true, canTransform: true, canSetOpacity: true, transform: [10,0,0,0,0,20,0,0,0,0,1,0,0,0,0,1]},
+        {id: 103, page: 7, owner: 'sample', category: 'plugin', surface: 1, node: 3,
+          outputKind: 'desktop.overlay', visible: true, automatic: true, opacity: 1, interactive: true,
+          canHide: false, canTransform: false, canSetOpacity: true, transform: []}
+      ]
+    },
     updatePluginPage: (...args) => calls.push(['plugin', ...args]),
-    updateView: (...args) => calls.push(['view', ...args]),
-    pinTab: (...args) => calls.push(['pin', ...args])
+    updateResourceOpacity: (...args) => calls.push(['opacity', ...args]),
+    updateResourceTransform: (...args) => calls.push(['transform', ...args])
   };
-  const [tab, plugin] = sceneRows(controller);
-  assert.equal(sceneRows(controller).length, 2, 'manager chrome must not appear as an editable scene page');
-  assert.notEqual(tab.key, plugin.key, 'tab IDs and Page IDs are independent namespaces');
-  const apply = row => row.children.find(item => item.type === 'button' && item.children[0] === 'Apply');
-  const event = {currentTarget: {closest: () => ({querySelectorAll: () =>
-    [120, 230, 100, 10, 20, 30, 948, 672, 1].map(value => ({value: String(value)}))})}};
-  apply(tab).props.onClick(event);
-  assert.equal(calls[0][0], 'placement');
+  const panel = resources().ScenePage({controller});
+  const group = panel.children.find(item => item.props.className === 'resource-view-group');
+  const rows = group.children.filter(item => item.type.name === 'ViewRow').map(item => item.type(item.props));
+  const hiddenActions = rows[0].children[0].children[1].children;
+  assert.equal(hiddenActions[0].children[0], 'Show View');
+  hiddenActions[0].props.onClick();
+  assert.equal(calls[0][0], 'plugin');
   assert.equal(calls[0][1], 7);
-  assert.deepEqual(Array.from(calls[0][2].position), [120, 230, 100]);
-  tab.children.at(-1).props.onClick();
-  assert.deepEqual(calls[1], ['pin', 7, false]);
-  const opacity = tab.children.find(item => item.props.className === 'placement-opacity').children[1];
-  opacity.props.onChange({target: {value: '0.5'}});
-  assert.equal(calls[2][0], 'view');
-  assert.equal(calls[2][1], 101);
-  assert.equal(calls[2][2].opacity, 0.5);
-  apply(plugin).props.onClick(event);
-  assert.equal(calls[3][0], 'plugin');
-  assert.equal(calls[3][1], 7);
-  assert.equal(calls[3][2].matrix[12], 120);
+  assert.equal(calls[0][2].policy, 'shown');
+  assert(rows[0].children.some(item => item.props.className === 'resource-placement'));
+  assert(!rows[1].children.some(item => item.props.className === 'resource-placement'));
+  assert(!rows[1].children[0].children[1].children.some(item => item.type === 'button'));
 });
 
 test('presenting a tab fits its viewport to the current manager size', async () => {

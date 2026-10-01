@@ -163,6 +163,11 @@ try {
   const workspace = await command('overlay.workspace.create', {name: 'Persisted selection'});
   const tab = await command('overlay.tab.create', {workspace: workspace.workspace, url, width: 948, height: 672});
   await command('overlay.tab.select', {workspace: workspace.workspace, tab: tab.tab});
+  const resources = await command('overlay.runtime.inventory');
+  assert.equal(resources.pages.find(page => page.id === tab.page)?.category, 'browser');
+  assert.equal(resources.pages.find(page => page.id === tab.page)?.owner, '');
+  assert(!resources.runtimes.find(item => item.id === 'workspace-manager')?.pages.includes(tab.page),
+    'Browser Tab must not be counted as a manager Page');
   const browser = await cdp(await eventually(async () => (await targets()).find(t => t.url === url), 'browser tab'));
   assert.equal(await browser.evaluate(`localStorage.getItem('profile-test')`), null);
   await browser.evaluate(`localStorage.setItem('profile-test', 'default-marker'); document.cookie = 'profile-test=default-marker; Max-Age=86400; Path=/'; true`);
@@ -173,19 +178,30 @@ try {
   await manager.call('Page.reload');
   await eventually(() => manager.evaluate(`document.querySelectorAll('.main-nav button').length > 0`), 'manager reload');
   await manager.evaluate(`[...document.querySelectorAll('.main-nav button')].find(button => button.textContent === 'Scene').click(); true`);
-  await eventually(() => manager.evaluate(`Boolean(document.querySelector('.placement-row'))`), 'scene editor');
+  await eventually(() => manager.evaluate(`Boolean([...document.querySelectorAll('.resource-view-group')]
+    .find(group => group.querySelector('h2')?.textContent.startsWith('Browser Views'))
+    ?.querySelector('.resource-view .resource-placement'))`), 'scene editor');
   await manager.evaluate(`(() => {
-    const row = document.querySelector('.placement-row');
+    const row = [...document.querySelectorAll('.resource-view-group')]
+      .find(group => group.querySelector('h2')?.textContent.startsWith('Browser Views'))
+      .querySelector('.resource-view:has(.resource-placement)');
     const inputs = row.querySelectorAll('input[type="number"]');
     inputs[0].value = '321'; inputs[1].value = '-123'; inputs[5].value = '15';
-    [...row.querySelectorAll('button')].find(button => button.textContent === 'Apply').click();
+    [...row.querySelectorAll('button')].find(button => button.textContent === 'Apply position').click();
     return true;
   })()`);
   await eventually(async () => (await tabState(tab.tab)).transform[12] === 321, 'persist browser placement from Scene UI');
   const placed = await tabState(tab.tab);
   const savedTransform = placed.transform;
   assert.equal(savedTransform[13], -123);
-  await manager.evaluate(`document.querySelector('.placement-row button[title="Close this scene View"]').click(); true`);
+  const sceneScreenshot = await manager.call('Page.captureScreenshot', {format: 'png'});
+  await writeFile(join(root, 'scene-desktop.png'), Buffer.from(sceneScreenshot.data, 'base64'));
+  await manager.evaluate(`(() => {
+    const group = [...document.querySelectorAll('.resource-view-group')]
+      .find(item => item.querySelector('h2')?.textContent.startsWith('Browser Views'));
+    group.querySelector('.resource-view:has(.resource-placement) button').click();
+    return true;
+  })()`);
   await eventually(async () => !(await tabState(tab.tab)).pinned, 'unpin browser tab from Scene UI');
   await command('overlay.tab.pin', {tab: tab.tab, pinned: true});
   assert.deepEqual((await tabState(tab.tab)).transform, savedTransform);
@@ -203,9 +219,13 @@ try {
   assert.equal(changedPlugin.opacity, 0.5);
   assert.equal(changedPlugin.interactive, false);
   await command('overlay.plugin.page.view.update', {page: pluginPage.page, visible: false});
+  const hiddenView = (await command('overlay.runtime.inventory')).views.find(view => view.page === pluginPage.page);
+  assert(hiddenView?.canTransform && hiddenView?.canHide, 'hidden plugin View must remain manageable');
+  const hiddenTransform = pluginTransform.slice(); hiddenTransform[12] = -334;
+  await command('overlay.runtime.view.transform', {view: hiddenView.id, matrix: hiddenTransform});
   await command('overlay.plugin.page.view.update', {page: pluginPage.page, visible: true});
   changedPlugin = (await command('overlay.plugin.pages.list')).find(item => item.page === pluginPage.page);
-  assert.deepEqual(changedPlugin.transform, pluginTransform);
+  assert.deepEqual(changedPlugin.transform, hiddenTransform);
   await command('overlay.plugin.page.view.update', {page: pluginPage.page, visible: false});
 
   await manager.evaluate(`document.querySelector('.main-nav button').click(); true`);
@@ -215,7 +235,10 @@ try {
     view => view.surface === tabScene.surface && view.output === managerWindow.output), 'browser consumer');
   await command('overlay.window.resize', {window: managerWindow.window, x: 100, y: 100, width: 800, height: 600});
   await eventually(() => manager.evaluate('innerWidth === 800 && innerHeight === 600'), 'manager consumer resize');
-  await eventually(() => browser.evaluate('innerWidth === 548 && innerHeight === 512'), 'CEF browser viewport resize');
+  // The pinned desktop overlay is the authoritative renderer. Resizing the
+  // manager consumer changes only that consumer's rectangle and must not
+  // resample the browser Page to the manager window.
+  await eventually(() => browser.evaluate('innerWidth === 948 && innerHeight === 672'), 'CEF browser viewport remains overlay size');
   let scene = await command('overlay.scene.query');
   let consumerNode = scene.nodes.find(node => node.id === consumerView.node);
   assert.equal(consumerNode.matrix[0], 548);
@@ -226,13 +249,23 @@ try {
   await eventually(() => browser.evaluate('innerWidth === 948 && innerHeight === 672'), 'browser viewport restored');
   console.log('PASS: Scene UI persistence, pin/unpin, independent consumer resize, plugin partial updates');
 
-  await manager.evaluate(`document.querySelectorAll('.main-nav button')[2].click(); true`);
+  await manager.evaluate(`[...document.querySelectorAll('.main-nav button')].find(button => button.textContent === 'Runtime').click(); true`);
+  await eventually(() => manager.evaluate(`Boolean(document.querySelector('.resource-owner'))`), 'Runtime owners');
+  const runtimeScreenshot = await manager.call('Page.captureScreenshot', {format: 'png'});
+  await writeFile(join(root, 'runtime-desktop.png'), Buffer.from(runtimeScreenshot.data, 'base64'));
+  await manager.evaluate(`[...document.querySelectorAll('.main-nav button')].find(button => button.textContent === 'Settings').click(); true`);
   await eventually(() => manager.evaluate(`Boolean(document.querySelector('#browser-profile'))`), 'settings profile controls');
   const screenshot = await manager.call('Page.captureScreenshot', {format: 'png'});
   await writeFile(join(root, 'settings-desktop.png'), Buffer.from(screenshot.data, 'base64'));
   await command('overlay.window.resize', {window: managerWindow.window, x: 100, y: 100, width: 480, height: 800});
   await eventually(() => manager.evaluate(`innerWidth === 480 && innerHeight === 800`), 'narrow manager resize');
   assert.equal(await manager.evaluate(`document.documentElement.scrollWidth <= innerWidth`), true);
+  await manager.evaluate(`[...document.querySelectorAll('.main-nav button')].find(button => button.textContent === 'Runtime').click(); true`);
+  await eventually(() => manager.evaluate(`Boolean(document.querySelector('.resource-owner'))`), 'narrow Runtime owners');
+  assert.equal(await manager.evaluate(`document.documentElement.scrollWidth <= innerWidth`), true);
+  const narrowRuntime = await manager.call('Page.captureScreenshot', {format: 'png'});
+  await writeFile(join(root, 'runtime-narrow.png'), Buffer.from(narrowRuntime.data, 'base64'));
+  await manager.evaluate(`[...document.querySelectorAll('.main-nav button')].find(button => button.textContent === 'Settings').click(); true`);
   const narrowScreenshot = await manager.call('Page.captureScreenshot', {format: 'png'});
   await writeFile(join(root, 'settings-narrow.png'), Buffer.from(narrowScreenshot.data, 'base64'));
   await command('overlay.window.resize', {window: managerWindow.window, x: 100, y: 100,

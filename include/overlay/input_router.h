@@ -1,8 +1,11 @@
 #pragma once
 
+#include <overlay/abi.h>
+
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -22,6 +25,13 @@ struct RoutedInputEvent {
     uint64_t timestamp{};
     uint32_t modifiers{};
     bool pressed{};
+    // Logical destination selected by FocusController. Zero means that the
+    // event has not crossed the host routing boundary yet.
+    ovl_id output{};
+    ovl_id view{};
+    ovl_id page{};
+    uint32_t domain{};
+    std::string text;
 };
 
 enum InputModifier : uint32_t {
@@ -46,6 +56,7 @@ public:
     bool has_hotkey_conflict(uint32_t virtual_key, uint32_t modifiers, int32_t priority) const;
     bool unregister(RegistrationId id);
     InputDispatchResult dispatch(RoutedInputEvent event);
+    uint32_t current_modifiers() const;
     size_t registration_count() const;
 
 private:

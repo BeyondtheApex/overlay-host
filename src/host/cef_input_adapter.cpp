@@ -2,6 +2,9 @@
 
 #if defined(_WIN32)
 
+#include <cstdlib>
+#include <iostream>
+
 namespace overlay {
 
 std::string CefInputAdapter::utf8_from_wide(const std::wstring& value) {
@@ -48,6 +51,13 @@ void CefInputAdapter::place_ime_windows(HWND hwnd, const RECT& caret) const {
 void CefInputAdapter::handle_native_message(ovl_id page, HWND hwnd, uint32_t message, uintptr_t wparam,
                                             intptr_t lparam, std::optional<RECT> caret_rect) {
     if (!page || !hwnd) return;
+    if (std::getenv("OVERLAY_INPUT_TRACE")) {
+        const HIMC ime_context = ImmGetContext(hwnd);
+        std::cerr << "cef-native-input page=" << page << " message=" << message
+                  << " wparam=" << wparam << " lparam=" << lparam
+                  << " ime-context=" << ime_context << '\n';
+        if (ime_context) ImmReleaseContext(hwnd, ime_context);
+    }
     ImeState& state = ime_[hwnd];
     if (message == WM_IME_STARTCOMPOSITION) {
         state.composing = true;

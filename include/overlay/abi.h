@@ -24,6 +24,14 @@ typedef struct ovl_blob {
     uint64_t size;
 } ovl_blob;
 
+// Stable values used in ovl_input_event.kind/domain. Keep these in the ABI so
+// plugins do not have to duplicate host-side C++ enum values.
+#define OVL_INPUT_KIND_KEYBOARD 4u
+#define OVL_INPUT_FLAG_TEXT_TARGET (1u << 16)
+#define OVL_INPUT_FLAG_REPEAT (1u << 17)
+#define OVL_INPUT_DOMAIN_NATIVE_WINDOW 0u
+#define OVL_INPUT_DOMAIN_DESKTOP_OVERLAY 1u
+
 typedef enum ovl_result_code {
     OVL_OK = 0,
     OVL_INVALID_ARGUMENT = 1,
@@ -84,6 +92,15 @@ typedef struct ovl_input_event {
     uint64_t timestamp;
     uint32_t modifiers;
     uint32_t pressed;
+    // Appended target metadata. Older plugins can ignore fields beyond their
+    // compiled struct size; new plugins use these ids to route overlay input.
+    ovl_id output;
+    ovl_id view;
+    ovl_id page;
+    uint32_t domain;
+    // UTF-8 character produced by the active keyboard layout for this raw
+    // keydown. Empty for non-printable keys and keyup events.
+    ovl_string text;
 } ovl_input_event;
 
 typedef ovl_result (OVL_ABI_CALL* ovl_input_handler_fn)(
@@ -114,7 +131,75 @@ typedef struct ovl_input_focus_request {
     uint32_t size;
     uint32_t version;
     ovl_id target;
+    ovl_id output;
+    ovl_id view;
+    ovl_id page;
+    uint32_t domain;
 } ovl_input_focus_request;
+
+typedef struct ovl_input_text_request {
+    uint32_t size;
+    uint32_t version;
+    ovl_id output;
+    ovl_id view;
+    ovl_id page;
+    ovl_string text;
+} ovl_input_text_request;
+
+typedef struct ovl_input_composition_request {
+    uint32_t size;
+    uint32_t version;
+    ovl_id output;
+    ovl_id view;
+    ovl_id page;
+    ovl_string text;
+    int32_t selection_start;
+    int32_t selection_end;
+    uint32_t commit;
+} ovl_input_composition_request;
+
+typedef struct ovl_input_candidate_request {
+    uint32_t size;
+    uint32_t version;
+    ovl_id output;
+    ovl_id view;
+    ovl_id page;
+    ovl_string candidates_json;
+    uint32_t highlighted_index;
+} ovl_input_candidate_request;
+
+typedef struct ovl_input_method_registration_request {
+    uint32_t size;
+    uint32_t version;
+    int32_t priority;
+    uint32_t consume;
+    ovl_input_handler_fn handler;
+    void* plugin_state;
+    // Optional UI Page owned by this plugin. When present, host candidate
+    // updates are delivered to this Page and it is treated as an input-method
+    // surface for focus routing.
+    ovl_id page;
+} ovl_input_method_registration_request;
+
+typedef struct ovl_clipboard_history_request {
+    uint32_t size;
+    uint32_t version;
+    uint32_t max_items;
+} ovl_clipboard_history_request;
+
+typedef struct ovl_clipboard_history_response {
+    uint32_t size;
+    uint32_t version;
+    // Host-owned JSON. Release with host->free_string after consuming it;
+    // the buffer remains valid until released and is not NUL-terminated.
+    ovl_string items_json;
+} ovl_clipboard_history_response;
+
+typedef struct ovl_clipboard_item_request {
+    uint32_t size;
+    uint32_t version;
+    ovl_string item_id;
+} ovl_clipboard_item_request;
 
 typedef struct ovl_page_create_request {
     uint32_t size;
@@ -129,7 +214,12 @@ typedef struct ovl_page_create_request {
     float scale_x;
     float scale_y;
     float opacity;
+    // Optional tail. A background page has a browser and Surface, but no
+    // Node/View until its UI is requested. It remains loaded while hidden.
+    uint32_t flags;
 } ovl_page_create_request;
+
+#define OVL_PAGE_BACKGROUND 1u
 
 typedef struct ovl_page_create_response {
     uint32_t size;
@@ -138,6 +228,9 @@ typedef struct ovl_page_create_response {
     ovl_id surface;
     ovl_id node;
     ovl_id view;
+    // Output selected by the host for pages that are immediately interactive.
+    // Appended so older plugins keep the original response layout.
+    ovl_id output;
 } ovl_page_create_response;
 
 typedef struct ovl_page_destroy_request {
@@ -276,6 +369,34 @@ struct ovl_host_api {
     ovl_result (OVL_ABI_CALL* navigate_page)(
         const ovl_host_api* api,
         const ovl_page_navigate_request* request);
+    // Input method and clipboard APIs are appended for ABI compatibility.
+    ovl_result (OVL_ABI_CALL* register_input_method)(
+        const ovl_host_api* api,
+        const ovl_input_method_registration_request* request,
+        ovl_plugin_registration* registration);
+    ovl_result (OVL_ABI_CALL* commit_text)(
+        const ovl_host_api* api,
+        const ovl_input_text_request* request);
+    ovl_result (OVL_ABI_CALL* update_composition)(
+        const ovl_host_api* api,
+        const ovl_input_composition_request* request);
+    ovl_result (OVL_ABI_CALL* update_candidates)(
+        const ovl_host_api* api,
+        const ovl_input_candidate_request* request);
+    ovl_result (OVL_ABI_CALL* read_clipboard_history)(
+        const ovl_host_api* api,
+        const ovl_clipboard_history_request* request,
+        ovl_clipboard_history_response* response);
+    ovl_result (OVL_ABI_CALL* paste_clipboard_item)(
+        const ovl_host_api* api,
+        const ovl_clipboard_item_request* request);
+    ovl_result (OVL_ABI_CALL* delete_clipboard_item)(
+        const ovl_host_api* api,
+        const ovl_clipboard_item_request* request);
+    ovl_result (OVL_ABI_CALL* post_page_message)(
+        const ovl_host_api* api,
+        ovl_id page,
+        ovl_string message);
 };
 
 struct ovl_plugin_context {

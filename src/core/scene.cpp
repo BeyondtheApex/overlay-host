@@ -317,7 +317,13 @@ bool Scene::destroy(ovl_id id) {
     }
     removed = views_.erase(id) != 0 || removed;
     removed = cameras_.erase(id) != 0 || removed;
-    removed = outputs_.erase(id) != 0 || removed;
+    if (outputs_.erase(id)) {
+        for (auto& [view_id, view] : views_) {
+            (void)view_id;
+            if (view.output == id) view.output = 0;
+        }
+        removed = true;
+    }
     if (removed) {
         for (auto it = views_.begin(); it != views_.end();) {
             if (it->second.node == id || it->second.surface == id ||
@@ -459,7 +465,12 @@ std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
                                          (world_hit[2] - origin[2]) * (world_hit[2] - origin[2]));
         const auto node_it = nodes.find(view.node);
         const int32_t order = node_it == nodes.end() ? 0 : node_it->second->order;
-        if (!best || order > best->order || (order == best->order && distance < best->distance)) {
+        // RenderCore draws equal-order views in ascending entity id. When two
+        // coplanar views overlap, the later-drawn view is therefore the one
+        // visible on top and must also win input picking.
+        if (!best || order > best->order ||
+            (order == best->order &&
+             (distance < best->distance || (distance == best->distance && view.id > best->view)))) {
             best = PickResult{view.id, view.node, distance, order,
                               hit_x + 0.5f, 0.5f - hit_y};
         }

@@ -1,4 +1,5 @@
 build/
+build-*/
 build_cef/
 build_cef_release/
 data/
@@ -10,3 +11,11 @@ build_local.bat
 build_manual.bat
 test_vs.bat
 build_cef_release/
+# Local release/build scratch directories
+.tmp-fyde*/
+.tmp-librime/
+.tmp-zhangkaiser/
+.tmp-fyde.zip
+
+# FydeRhythm is maintained as an external fork/repository.
+/plugins/fyde_rhythm/

@@ -27,11 +27,15 @@ public:
     void route_native_message(ovl_id output, ovl_id page, HWND hwnd, uint32_t message,
                               uintptr_t wparam, intptr_t lparam, std::optional<RECT> caret_rect);
     InputDispatchResult dispatch_raw(RoutedInputEvent event);
+    bool text_focused(ovl_id page) const { return focus_.page_text_focused(page); }
+    FocusSnapshot input_focus() const { return focus_.snapshot(); }
+    std::optional<InputTarget> active_target() const { return focus_.snapshot().active; }
 
 private:
     InputRouter& router_;
     CefInputAdapter cef_input_;
     FocusController focus_;
+    bool suppress_native_char_{};
 };
 
 } // namespace overlay

@@ -20,6 +20,7 @@
 #include <future>
 #include <stop_token>
 #include <thread>
+#include <optional>
 
 namespace overlay {
 
@@ -59,7 +60,10 @@ public:
     size_t drain_main_thread_tasks(size_t maximum = 64);
     CommandResult execute_on_main(const std::string& name, const std::string& arguments_json,
                                   std::stop_token stop = {}, const std::string& caller = {}) const;
+    CommandResult invoke_on_main(std::function<CommandResult()> task,
+                                 std::stop_token stop = {}) const;
     std::string current_caller() const;
+    std::unordered_map<ovl_id, std::string> scene_entity_owners() const;
     void begin_frame();
     void frame_applied(uint64_t generation);
     void frame_ready(uint64_t generation);
@@ -70,9 +74,14 @@ public:
     bool shutdown_requested() const { return shutdown_requested_.load(std::memory_order_acquire); }
 
     CommandResult execute(const std::string& name, const std::string& arguments_json) const;
+    std::optional<std::pair<uint32_t, uint32_t>> page_overlay_size(ovl_id page) const;
     std::string describe() const;
 
 private:
+    void track_scene_entity(ovl_id id);
+    bool cleanup_script_resources(const std::string& owner, std::string* error);
+    CommandResult resize_managed_page(ovl_id page, uint32_t width, uint32_t height) const;
+    std::optional<ovl_id> managed_page_for_node(ovl_id node) const;
     CommandRegistry commands_;
     EventBus events_;
     Scene scene_;
@@ -92,6 +101,7 @@ private:
     std::unordered_map<ovl_id, ovl_page_create_response> managed_pages_;
     std::unordered_map<ovl_id, std::vector<ovl_id>> page_consumers_;
     std::unordered_map<ovl_id, std::string> page_owners_;
+    std::unordered_map<ovl_id, std::string> scene_entity_owners_;
     mutable std::mutex main_thread_mutex_;
     mutable std::deque<std::pair<std::function<CommandResult()>, std::promise<CommandResult>>> main_thread_tasks_;
     std::thread::id main_thread_id_{};

@@ -12,6 +12,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -120,13 +121,23 @@ int main() {
     assert(control.scene().update_node(node, pick_transform, 0, true));
     const auto hit = control.scene().pick(camera, 320.0f, 240.0f, 640, 480);
     assert(hit && hit->view == view);
+    // A later view at the same order and depth is drawn on top of the earlier
+    // one and must receive the corresponding pointer hit.
+    const auto upper_node = control.scene().create_node(0);
+    const auto upper_surface = control.scene().create_surface("test-upper", 640, 480);
+    const auto upper_view = control.scene().create_view(upper_node, upper_surface);
+    assert(upper_node && upper_surface && upper_view);
+    assert(control.scene().update_node(upper_node, pick_transform, 0, true));
+    const auto upper_hit = control.scene().pick(camera, 320.0f, 240.0f, 640, 480);
+    assert(upper_hit && upper_hit->view == upper_view);
     assert(control.scene().update_node(node, pick_transform, 0, false));
+    assert(control.scene().update_node(upper_node, pick_transform, 0, false));
     assert(!control.scene().pick(camera, 320.0f, 240.0f, 640, 480));
     assert(control.scene().update_node(node, pick_transform, 0, true));
     const auto scene = nlohmann::json::parse(control.scene().to_json());
-    assert(scene.at("nodes").size() == 2);
-    assert(scene.at("surfaces").size() == 1);
-    assert(scene.at("views").size() == 1);
+    assert(scene.at("nodes").size() == 3);
+    assert(scene.at("surfaces").size() == 2);
+    assert(scene.at("views").size() == 2);
     assert(scene.at("cameras").size() == 1);
     const auto commands = control.execute("overlay.commands.list", "{}");
     assert(commands.code == OVL_OK);
@@ -288,6 +299,16 @@ int main() {
         const std::filesystem::path plugin_path = OVERLAY_TEST_PLUGIN_PATH;
         std::string lifecycle_error;
         assert(lifecycle.plugins().load(plugin_path.parent_path(), "overlay_lifecycle_test_plugin", "1.0.0", &lifecycle_error));
+        const auto orphan_present = [&] {
+            const auto snapshot = lifecycle.scene().snapshot();
+            return std::any_of(snapshot.nodes.begin(), snapshot.nodes.end(), [](const auto& node) {
+                return node.name == "lifecycle-orphan";
+            });
+        };
+        assert(orphan_present());
+        const auto native_runtimes = lifecycle.plugins().runtime_info();
+        assert(native_runtimes.size() == 1 && native_runtimes[0].pages.empty() &&
+            native_runtimes[0].entities.size() == 1);
         overlay::CommandResult command_result;
         std::thread command_thread([&] { command_result = lifecycle.execute("lifecycle.block", "{}"); });
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -299,6 +320,7 @@ int main() {
         assert(command_result.code == OVL_OK);
         assert(stopping.get());
         assert(lifecycle.execute("lifecycle.block", "{}").code == OVL_NOT_FOUND);
+        assert(!orphan_present());
     }
 #endif
 #if defined(_WIN32)
@@ -316,7 +338,22 @@ int main() {
         assert(running && running->running && running->ready && running->log.find("service-ready") != std::string::npos);
         assert(services.services().stop(id, &service_error));
         const auto stopped = services.services().query(id);
-        assert(stopped && !stopped->running);
+        assert(stopped && !stopped->running && stopped->restartable);
+        const auto restarted = services.services().restart(id, &service_error);
+        assert(restarted != 0 && restarted != id);
+        assert(!services.services().query(id)->restartable);
+        assert(services.services().query(restarted)->running);
+        assert(services.services().stop(restarted, &service_error));
+        const auto sentinel = services.services().start("exit-259", "cmd.exe /d /s /c \"exit /b 259\"", "", "", 0, &service_error);
+        assert(sentinel != 0);
+        std::optional<overlay::ServiceManager::Status> exited;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            exited = services.services().query(sentinel);
+            if (exited && !exited->running) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(exited && !exited->running && exited->exit_code == 259);
+        assert(services.services().list().size() == 3);
     }
 #endif
     {
@@ -343,6 +380,25 @@ int main() {
         assert(input.unregister(fallback));
         assert(input.registration_count() == 0);
     }
+    {
+        // Raw Input reports the left/right modifier virtual keys rather than
+        // the aggregate VK_SHIFT/VK_CONTROL/VK_MENU values.
+        overlay::InputRouter input;
+        int calls = 0;
+        const auto hotkey = input.register_hotkey('K', overlay::InputModifierShift | overlay::InputModifierControl,
+            0, true, [&calls](const overlay::RoutedInputEvent& event) {
+                ++calls;
+                return event.modifiers == (overlay::InputModifierShift | overlay::InputModifierControl);
+            });
+        assert(hotkey);
+        input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 0xa0, 0, 0, 1, 0, true});
+        input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 0xa2, 0, 0, 2, 0, true});
+        assert(input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 'K', 0, 0, 3, 0, true}).consumed);
+        assert(calls == 1);
+        input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 'K', 0, 0, 4, 0, false});
+        input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 0xa2, 0, 0, 5, 0, false});
+        input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 0xa0, 0, 0, 6, 0, false});
+    }
 #if defined(_WIN32) && defined(OVERLAY_SOURCE_DIR)
     {
         const auto root = std::filesystem::temp_directory_path() / "overlay_script_plugin_test";
@@ -363,6 +419,11 @@ int main() {
         scripted.script_plugins().set_runner_path(std::filesystem::path(OVERLAY_SOURCE_DIR) / "src/script/plugin_runner.mjs");
         std::string script_error;
         assert(scripted.script_plugins().load(root, "script-test", "1.0.0", &script_error));
+        const auto owned_node = scripted.execute_on_main("overlay.scene.node.create",
+            R"({"name":"script-owned-node"})", {}, "script-test");
+        assert(owned_node.code == OVL_OK);
+        const auto owned_id = nlohmann::json::parse(owned_node.json).at("id").get<ovl_id>();
+        assert(scripted.scene_entity_owners().at(owned_id) == "script-test");
         scripted.input().dispatch({overlay::RoutedInputKind::Keyboard, 0, 0x11, 0, 0, 1, 0, true});
         const auto hotkey = scripted.input().dispatch({overlay::RoutedInputKind::Keyboard, 0, 'K', 0, 0, 2, 0, true});
         assert(hotkey.consumed);
@@ -370,6 +431,10 @@ int main() {
         assert(script_status.code == OVL_OK);
         assert(nlohmann::json::parse(script_status.json).at("hits") == 1);
         assert(scripted.script_plugins().stop("script-test", &script_error));
+        const auto after_script_stop = scripted.scene().snapshot();
+        assert(std::none_of(after_script_stop.nodes.begin(), after_script_stop.nodes.end(),
+            [owned_id](const auto& node) { return node.id == owned_id; }));
+        assert(!scripted.scene_entity_owners().contains(owned_id));
         assert(scripted.execute("script.test.status", "{}").code == OVL_NOT_FOUND);
         const auto catalog_root = std::filesystem::temp_directory_path() / "overlay_plugin_catalog_test";
         std::filesystem::remove_all(catalog_root, cleanup_error);

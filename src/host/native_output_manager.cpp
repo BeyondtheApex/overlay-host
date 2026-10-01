@@ -78,13 +78,44 @@ NativeOutputManager::~NativeOutputManager() {
 bool NativeOutputManager::destroy(ovl_id id) {
     const auto found = outputs_.find(id);
     if (found == outputs_.end()) return false;
+    // Remove the Output first. Destroying an attached settings Page closes its
+    // owning window through the same command and must not recurse here.
+    auto output = std::move(found->second);
+    outputs_.erase(found);
     if (focused_output_ == id) focused_output_ = 0;
     input_.native_window_lost_focus(id);
-    found->second->window.destroy();
-    control_plane_.scene().destroy(found->second->output);
-    control_plane_.scene().destroy(found->second->camera);
-    control_plane_.scene().destroy(found->second->camera_node);
-    outputs_.erase(found);
+    const auto snapshot = control_plane_.scene().snapshot();
+    std::vector<ovl_id> owned_pages, consumers;
+    for (const auto& view : snapshot.views) {
+        const auto node = std::find_if(snapshot.nodes.begin(), snapshot.nodes.end(),
+            [id = view.node](const auto& item) { return item.id == id; });
+        if (node == snapshot.nodes.end() || node->parent != output->camera_node) continue;
+        if (node->name == "page") {
+            if (const auto page = page_for_view_locked(view.id)) owned_pages.push_back(*page);
+        } else if (node->name == "page-consumer") consumers.push_back(node->id);
+    }
+    for (const auto page : owned_pages)
+        control_plane_.execute("overlay.page.destroy", nlohmann::json{{"page", page}}.dump());
+    for (const auto node : consumers)
+        control_plane_.execute("overlay.scene.destroy", nlohmann::json{{"id", node}}.dump());
+    {
+        std::lock_guard popup_lock(dom_regions_mutex_);
+        for (auto it = popup_surfaces_.begin(); it != popup_surfaces_.end();) {
+            const auto popup_view = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+                [id = it->second.view](const auto& view) { return view.id == id; });
+            if (popup_view == snapshot.views.end() || popup_view->output != id) { ++it; continue; }
+            control_plane_.scene().destroy(it->second.view);
+            control_plane_.scene().destroy(it->second.node);
+            control_plane_.scene().destroy(it->second.surface);
+            renderer_.release_surface(it->second.surface);
+            view_pages_.erase(it->second.view);
+            it = popup_surfaces_.erase(it);
+        }
+    }
+    output->window.destroy();
+    control_plane_.scene().destroy(output->output);
+    control_plane_.scene().destroy(output->camera);
+    control_plane_.scene().destroy(output->camera_node);
     return true;
 }
 
@@ -176,7 +207,6 @@ void NativeOutputManager::resize_output_pages(const NativeOutput& output, uint32
         const auto resized = control_plane_.execute("overlay.page.resize",
             nlohmann::json{{"page", page.page}, {"width", page_width}, {"height", page_height}}.dump());
         if (resized.code != OVL_OK) continue;
-        cef_.request_frame(static_cast<int64_t>(page.page));
         Transform transform = Transform::identity();
         transform.matrix[0] = static_cast<float>(page_width);
         transform.matrix[5] = static_cast<float>(page_height);
@@ -397,7 +427,7 @@ void NativeOutputManager::handle_mouse(NativeOutput& output, uint32_t message, u
     output.hovered_y = y;
     bool delivered = false;
     if (message == WM_MOUSEMOVE) {
-        delivered = cef_.send_mouse_move(target_page, x, y);
+        delivered = cef_.send_mouse_move(target_page, x, y, false, capture.page ? capture.button : -1);
     } else if (message == WM_MOUSEWHEEL) {
         delivered = cef_.send_mouse_wheel(target_page, x, y, 0, GET_WHEEL_DELTA_WPARAM(wparam));
     } else {
@@ -405,13 +435,15 @@ void NativeOutputManager::handle_mouse(NativeOutput& output, uint32_t message, u
         const int click_count = released ? capture.click_count : (message == WM_LBUTTONDBLCLK ? 2 : 1);
         if (pressed && !capture.page) {
             const InputTarget target{output.output, target_view, target_page, InputDomain::NativeWindow};
-            output.input_target = target;
-            input_.activate_native(target);
+            if (!control_plane_.plugins().is_input_method_page(target_page)) {
+                output.input_target = target;
+                input_.activate_native(target);
+            }
             SetFocus(static_cast<HWND>(output.window.native_handle()));
             output.pointer_capture = {target_page, target_view, x, y, point.x, point.y, button, click_count};
             SetCapture(static_cast<HWND>(output.window.native_handle()));
         }
-        const bool moved = cef_.send_mouse_move(target_page, x, y);
+        const bool moved = cef_.send_mouse_move(target_page, x, y, false, capture.page ? capture.button : button);
         delivered = cef_.send_mouse_click(target_page, x, y, button, released, click_count);
         if (trace && !moved) std::cerr << "input page=" << target_page << " move-delivery=failed\n";
         if (released && capture.button == button) {
@@ -528,6 +560,16 @@ void NativeOutputManager::register_commands() {
                 {"width", item->width}, {"height", item->height}, {"visible", item->window.visible()},
                 {"maximized", item->window.maximized()}, {"minimized", item->window.minimized()}});
             return CommandResult{OVL_OK, items.dump(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.window.show", "Show an existing native Output", 0},
+        [this](const std::string& arguments) {
+            const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
+            const auto found = outputs_.find(id);
+            if (found == outputs_.end()) return CommandResult{OVL_NOT_FOUND, {}, "window was not found"};
+            ShowWindow(static_cast<HWND>(found->second->window.native_handle()), SW_RESTORE);
+            SetForegroundWindow(static_cast<HWND>(found->second->window.native_handle()));
+            return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane_.commands().register_command(
         {"overlay.window.close", "Close an independent native Output", 0},
