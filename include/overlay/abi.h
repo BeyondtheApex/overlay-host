@@ -56,6 +56,9 @@ typedef struct ovl_command_description {
     uint32_t flags;
 } ovl_command_description;
 
+// The command accepts one JSON boolean as its complete arguments value.
+#define OVL_COMMAND_ARGUMENT_BOOL 1u
+
 typedef struct ovl_command_request {
     uint32_t size;
     uint32_t version;
@@ -220,6 +223,8 @@ typedef struct ovl_page_create_request {
 } ovl_page_create_request;
 
 #define OVL_PAGE_BACKGROUND 1u
+// Opt in to the layer above focused Views under orthographic cameras.
+#define OVL_PAGE_TOPMOST 2u
 
 typedef struct ovl_page_create_response {
     uint32_t size;

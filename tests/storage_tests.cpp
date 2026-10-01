@@ -250,6 +250,12 @@ int main() {
         overlay::RuntimeSettings settings;
         settings.set_path(path);
         assert(settings.load(&error) && settings.snapshot().max_frame_rate == 120);
+        auto configured = settings.snapshot();
+        configured.clipboard_retention_days = 14;
+        assert(settings.update(configured, &error));
+        overlay::RuntimeSettings restored;
+        restored.set_path(path);
+        assert(restored.load(&error) && restored.snapshot().clipboard_retention_days == 14);
         write(path, {{"maxFrameRate", 120}, {"excludeFromCapture", true}});
         assert(!settings.load(&error));
         assert(!settings.update_max_frame_rate(60, &error));

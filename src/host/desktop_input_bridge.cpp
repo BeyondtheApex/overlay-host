@@ -81,7 +81,9 @@ bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
     if (capture_.page) return true;
     const int x = screen_x - origin_x_, y = screen_y - origin_y_;
     if (x < 0 || y < 0 || x >= static_cast<int>(width_) || y >= static_cast<int>(height_)) return false;
-    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y), width_, height_, output_);
+    const auto focus = input_.active_target();
+    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y),
+        width_, height_, output_, 0, focus && focus->domain == InputDomain::DesktopOverlay ? focus->view : 0);
     if (!hit) return false;
     std::lock_guard lock(dom_regions_mutex_);
     const auto page = page_for_view_locked(hit->view);
@@ -113,7 +115,9 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
     if (message == WM_MOUSEWHEEL) GetCursorPos(&point);
     else { point.x += origin_x_; point.y += origin_y_; }
     const int x = point.x - origin_x_, y = point.y - origin_y_;
-    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y), width_, height_, output_);
+    const auto focus = input_.active_target();
+    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y),
+        width_, height_, output_, 0, focus && focus->domain == InputDomain::DesktopOverlay ? focus->view : 0);
     if (!hit && !capture_.page) return;
     std::lock_guard lock(dom_regions_mutex_);
     ovl_id page = capture_.page;
@@ -172,6 +176,21 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
         capture_.screen_x = x;
         capture_.screen_y = y;
     }
+}
+
+void DesktopInputBridge::raw_mouse_button(uint32_t flags, int screen_x, int screen_y) {
+    constexpr uint32_t kButtonDown = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+        RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN;
+    if (!(flags & kButtonDown)) return;
+    const auto saved_capture = capture_;
+    capture_ = {};
+    const bool captured = hit_test(screen_x, screen_y);
+    input_.note_overlay_pointer(captured);
+    if (captured) {
+        capture_ = saved_capture;
+        return;
+    }
+    if (!input_.shared_input()) input_.clear_overlay();
 }
 
 void DesktopInputBridge::install() {

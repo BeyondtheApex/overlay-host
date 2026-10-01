@@ -9,6 +9,8 @@
 #include <Windows.h>
 
 #include <optional>
+#include <functional>
+#include <array>
 
 namespace overlay {
 
@@ -18,6 +20,11 @@ public:
 
     void activate_native(InputTarget target);
     void activate_overlay(InputTarget target);
+    void clear_overlay();
+    void set_shared_input(bool enabled);
+    bool shared_input() const { return shared_input_; }
+    void note_overlay_pointer(bool inside);
+    void set_desktop_focus_handler(std::function<void(bool)> handler);
     void native_window_lost_focus(ovl_id output);
     void remove_page(ovl_id page);
     void set_page_text_focus(ovl_id page, bool focused);
@@ -35,6 +42,10 @@ private:
     InputRouter& router_;
     CefInputAdapter cef_input_;
     FocusController focus_;
+    std::function<void(bool)> desktop_focus_handler_;
+    bool shared_input_{};
+    bool outside_click_{};
+    std::array<BYTE, 256> keyboard_state_{};
     bool suppress_native_char_{};
 };
 

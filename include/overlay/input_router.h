@@ -42,7 +42,7 @@ enum InputModifier : uint32_t {
 };
 
 struct InputDispatchResult {
-    bool consumed{}; // Consumption applies to host routing. Raw Input never suppresses another application.
+    bool consumed{}; // Host routing only; Win32 capture decides system suppression before dispatch.
 };
 
 class InputRouter final {
@@ -56,6 +56,8 @@ public:
     bool has_hotkey_conflict(uint32_t virtual_key, uint32_t modifiers, int32_t priority) const;
     bool unregister(RegistrationId id);
     InputDispatchResult dispatch(RoutedInputEvent event);
+    // Reconcile native/raw copies and captured releases without firing handlers.
+    void observe_keyboard(RoutedInputEvent event);
     uint32_t current_modifiers() const;
     size_t registration_count() const;
 
@@ -72,6 +74,7 @@ private:
     };
 
     uint32_t modifiers_locked() const;
+    void update_keyboard_locked(RoutedInputEvent& event);
     mutable std::mutex mutex_;
     RegistrationId next_id_{1};
     std::unordered_set<uint32_t> pressed_keys_;

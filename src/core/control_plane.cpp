@@ -420,7 +420,8 @@ ControlPlane::ControlPlane()
         [this](const std::string&) {
             json value = json::array();
             for (const CommandDescription& command : commands_.list()) {
-                value.push_back({{"name", command.name}, {"summary", command.summary}, {"flags", command.flags}});
+                value.push_back({{"name", command.name}, {"summary", command.summary}, {"flags", command.flags},
+                    {"argumentType", command.flags & OVL_COMMAND_ARGUMENT_BOOL ? "boolean" : "json"}});
             }
             return CommandResult{OVL_OK, value.dump(), {}};
         }, 0);
@@ -461,7 +462,7 @@ ControlPlane::ControlPlane()
                 value.value("x", 0.0f), value.value("y", 0.0f), value.value("z", 100.0f),
                 value.value("scaleX", static_cast<float>(value.at("width").get<uint32_t>())),
                 value.value("scaleY", static_cast<float>(value.at("height").get<uint32_t>())),
-                value.value("opacity", 1.0f)};
+                value.value("opacity", 1.0f), value.value("topmost", false) ? OVL_PAGE_TOPMOST : 0u};
             ovl_page_create_response response{sizeof(ovl_page_create_response), OVL_ABI_VERSION, 0, 0, 0, 0, 0};
             const ovl_result result = creator(&request, &response, current_caller());
             if (result.code != OVL_OK) return CommandResult{result.code, {}, std::string(result.message.data, result.message.size)};
@@ -769,11 +770,12 @@ ControlPlane::ControlPlane()
         }, 0);
 
     commands_.register_command(
-        {"overlay.scene.view.update", "Update View visibility, opacity and interaction", 0},
+        {"overlay.scene.view.update", "Update View visibility, opacity, interaction and orthographic topmost", 0},
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
             if (!scene_.update_view(value.at("id").get<ovl_id>(), value.value("opacity", 1.0f),
-                                    value.value("interactive", true), value.value("visible", true))) {
+                                    value.value("interactive", true), value.value("visible", true),
+                                    value.contains("topmost") ? std::optional<bool>(value.at("topmost").get<bool>()) : std::nullopt)) {
                 return invalid("view update failed");
             }
             return CommandResult{OVL_OK, "{}", {}};
@@ -1184,7 +1186,8 @@ CommandResult ControlPlane::execute(const std::string& name, const std::string& 
 std::string ControlPlane::describe() const {
     json value = json::array();
     for (const CommandDescription& command : commands_.list()) {
-        value.push_back({{"name", command.name}, {"summary", command.summary}, {"flags", command.flags}});
+        value.push_back({{"name", command.name}, {"summary", command.summary}, {"flags", command.flags},
+            {"argumentType", command.flags & OVL_COMMAND_ARGUMENT_BOOL ? "boolean" : "json"}});
     }
     return value.dump();
 }

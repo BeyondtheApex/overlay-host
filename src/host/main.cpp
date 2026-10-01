@@ -9,8 +9,10 @@
 #include <overlay/input_coordinator.h>
 #include <overlay/native_output_manager.h>
 #include <overlay/overlay_window.h>
+#include <overlay/keyboard_capture_hook.h>
 #include <overlay/runtime_settings.h>
 #include <overlay/browser_profiles.h>
+#include <overlay/clipboard_history.h>
 #include <overlay/host_paths.h>
 #if defined(_WIN32)
 #include <overlay/render_core.h>
@@ -129,6 +131,13 @@ int overlay_main() {
         std::cerr << "browser history load failed: " << workspace_error << "\n";
         return 6;
     }
+    overlay::ClipboardHistory clipboard_history;
+    clipboard_history.set_path(profiles.database_path());
+    if (!clipboard_history.load(&workspace_error)) {
+        std::cerr << "clipboard history load failed: " << workspace_error << "\n";
+        return 6;
+    }
+    clipboard_history.register_commands(control_plane.commands());
     overlay::RenderCore renderer;
 #if defined(_WIN32)
     const auto desktop = virtual_desktop_bounds();
@@ -202,6 +211,7 @@ int overlay_main() {
         std::cerr << "overlay window creation failed\n";
         return 4;
     }
+    clipboard_history.set_owner(window.native_handle());
     if (!window.set_capture_protection(capture_protected, &error)) {
         std::cerr << "overlay capture protection initialization failed: " << error << "\n";
         window.destroy();
@@ -225,6 +235,15 @@ int overlay_main() {
         return 5;
     }
     overlay::InputCoordinator input_coordinator(control_plane.input(), cef);
+    overlay::platform::KeyboardCaptureHook keyboard_capture;
+    if (!keyboard_capture.install([&window](const overlay::platform::InputEvent& event) {
+            return window.enqueue_captured_key(event);
+        }, &error)) {
+        std::cerr << "keyboard capture hook unavailable: " << error << "\n";
+    }
+    input_coordinator.set_desktop_focus_handler([&keyboard_capture](bool focused) {
+        keyboard_capture.set_enabled(focused);
+    });
     overlay::NativeOutputManager* native_output_manager_ptr = nullptr;
     const auto settings_json = [&runtime_settings] {
         const auto settings = runtime_settings.snapshot();
@@ -232,6 +251,7 @@ int overlay_main() {
                               {"excludeFromCapture", settings.exclude_from_capture},
                               {"searchUrl", settings.search_url}, {"tabIdleMinutes", settings.tab_idle_minutes},
                               {"tabArchiveDays", settings.tab_archive_days}, {"pluginIdleMinutes", settings.plugin_idle_minutes},
+                              {"clipboardRetentionDays", settings.clipboard_retention_days},
                               {"downloadDirectory", settings.download_directory}}.dump();
     };
     control_plane.commands().register_command(
@@ -280,6 +300,14 @@ int overlay_main() {
                 if (minutes > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "pluginIdleMinutes is too large"};
                 desired.plugin_idle_minutes = static_cast<uint32_t>(minutes);
             }
+            if (value.contains("clipboardRetentionDays")) {
+                if (!value.at("clipboardRetentionDays").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "clipboardRetentionDays must be an integer"};
+                const auto days = value.at("clipboardRetentionDays").get<uint64_t>();
+                if (days < 1 || days > 3650)
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "clipboardRetentionDays must be between 1 and 3650"};
+                desired.clipboard_retention_days = static_cast<uint32_t>(days);
+            }
             if (value.contains("downloadDirectory")) {
                 if (!value.at("downloadDirectory").is_string())
                     return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "downloadDirectory must be a string"};
@@ -292,7 +320,7 @@ int overlay_main() {
             }
             if (!value.contains("maxFrameRate") && !value.contains("excludeFromCapture") && !value.contains("searchUrl") &&
                 !value.contains("tabIdleMinutes") && !value.contains("tabArchiveDays") && !value.contains("pluginIdleMinutes") &&
-                !value.contains("downloadDirectory"))
+                !value.contains("downloadDirectory") && !value.contains("clipboardRetentionDays"))
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "no supported settings were provided"};
             std::string settings_error;
             auto restore_capture = [&] {
@@ -375,7 +403,7 @@ int overlay_main() {
         }, 0);
     overlay::PluginPages plugin_pages(control_plane, cef, input_coordinator, desktop_output_id, camera_node,
         dom_regions_mutex, page_views, page_nodes, page_surfaces, view_pages, page_sizes,
-        page_owners, tab_pages, ime_ranges_mutex, ime_ranges);
+        page_owners, tab_pages, ime_ranges_mutex, ime_ranges, clipboard_history);
     auto page_creator =
         [&plugin_pages, &control_plane, &cef, &renderer, &input_coordinator, camera_node, desktop_output_id, trusted_manager_prefix, &dom_regions, &dom_regions_mutex, &ime_ranges_mutex, &ime_ranges, &page_views, &page_nodes, &page_surfaces, &page_sizes, &view_pages, &surface_pages, &page_owners, &popup_surfaces](const ovl_page_create_request* request,
                                                         ovl_page_create_response* response, const std::string& owner) {
@@ -388,6 +416,8 @@ int overlay_main() {
             }
             const bool background = request->size >= offsetof(ovl_page_create_request, flags) + sizeof(request->flags) &&
                 (request->flags & OVL_PAGE_BACKGROUND) != 0;
+            const bool topmost = request->size >= offsetof(ovl_page_create_request, flags) + sizeof(request->flags) &&
+                (request->flags & OVL_PAGE_TOPMOST) != 0;
             const ovl_id parent = request->parent_node ? request->parent_node : camera_node;
             const ovl_id node = background ? 0 : control_plane.scene().create_node(parent, "page");
             const ovl_id surface = control_plane.scene().create_surface("cef", request->width, request->height);
@@ -410,7 +440,7 @@ int overlay_main() {
                 return ovl_result{OVL_INTERNAL_ERROR, {"node initialization failed", 25}};
             }
             view = control_plane.scene().create_view(node, surface);
-            if (!view || !control_plane.scene().update_view(view, request->opacity, true)) {
+            if (!view || !control_plane.scene().update_view(view, request->opacity, true, true, topmost)) {
                 control_plane.scene().destroy(node);
                 control_plane.scene().destroy(surface);
                 return ovl_result{OVL_INTERNAL_ERROR, {"view allocation failed", 22}};
@@ -602,7 +632,7 @@ int overlay_main() {
                 page_sizes[response->page] = {request->width, request->height};
                 if (view) view_pages[view] = response->page;
             }
-            plugin_pages.created(response->page, background);
+            plugin_pages.created(response->page, background, topmost);
             return ovl_result{OVL_OK, {nullptr, 0}};
         };
     auto page_destroyer =
@@ -732,6 +762,10 @@ int overlay_main() {
         if (!cef.register_plugin_resources(id, root)) std::cerr << "plugin resource origin registration failed: " << id << "\n";
     });
     plugin_pages.bind();
+    window.set_clipboard_callback([&clipboard_history] { clipboard_history.changed(); });
+    if (!AddClipboardFormatListener(static_cast<HWND>(window.native_handle())))
+        std::cerr << "clipboard listener registration failed: " << GetLastError() << "\n";
+    clipboard_history.changed();
     overlay::BrowserWorkspaceController browser_workspaces(control_plane, cef, browser_history, runtime_settings, tab_pages, page_owners);
     browser_workspaces.register_commands();
     overlay::register_runtime_inventory(control_plane, cef, plugin_pages,
@@ -752,6 +786,19 @@ int overlay_main() {
         control_plane, cef, input_coordinator, window, camera_id, desktop_output_id, desktop.x, desktop.y,
         scene_width, scene_height, dom_regions, dom_regions_mutex, page_sizes, view_pages, surface_pages, popup_surfaces);
     desktop_input.install();
+
+    control_plane.commands().register_command(
+        {"overlay.input.shared.set", "Set simultaneous overlay and foreground-app keyboard input", OVL_COMMAND_ARGUMENT_BOOL},
+        [&input_coordinator](const std::string& arguments) {
+            const auto value = nlohmann::json::parse(arguments);
+            input_coordinator.set_shared_input(value.get<bool>());
+            return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
+        }, 0);
+    control_plane.commands().register_command(
+        {"overlay.input.shared.get", "Return simultaneous keyboard input state", 0},
+        [&input_coordinator](const std::string&) {
+            return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
+        }, 0);
 
 
     std::string plugin_error;
@@ -780,9 +827,12 @@ int overlay_main() {
     std::string last_session_error;
     uint64_t last_render_generation = 0;
     uint64_t last_render_surface_generation = 0;
+    uint64_t last_focus_generation = 0;
     bool browser_pages_restored = false;
     while (!window.should_close() && !control_plane.shutdown_requested()) {
         window.pump_messages();
+        if (clipboard_history.tick(runtime_settings.snapshot().clipboard_retention_days))
+            plugin_pages.clipboard_changed();
         native_output_manager.collect_closed();
         control_plane.begin_frame();
         control_plane.drain_main_thread_tasks();
@@ -833,6 +883,8 @@ int overlay_main() {
         }
         const auto input_events = window.drain_input_events();
         for (const auto& raw : input_events) {
+            if (raw.kind == overlay::platform::InputEventKind::MouseButton)
+                desktop_input.raw_mouse_button(raw.flags, raw.screen_x, raw.screen_y);
             overlay::RoutedInputKind kind = overlay::RoutedInputKind::MouseMove;
             switch (raw.kind) {
             case overlay::platform::InputEventKind::MouseButton: kind = overlay::RoutedInputKind::MouseButton; break;
@@ -841,7 +893,8 @@ int overlay_main() {
             default: break;
             }
             const bool pressed = kind != overlay::RoutedInputKind::Keyboard || (raw.flags & RI_KEY_BREAK) == 0;
-            input_coordinator.dispatch_raw({kind, raw.flags, raw.code, raw.value_x, raw.value_y, raw.timestamp, 0, pressed});
+            input_coordinator.dispatch_raw({kind, raw.flags, raw.code, raw.value_x, raw.value_y,
+                raw.timestamp, 0, pressed});
         }
 #if defined(OVERLAY_WITH_CEF)
         cef.pump();
@@ -854,11 +907,15 @@ int overlay_main() {
             browser_pages_restored = true;
         }
 #endif
+        const auto focus_snapshot = input_coordinator.input_focus();
         const bool frame_dirty = frame_snapshot.generation != last_render_generation ||
-            frame_snapshot.surface_generation != last_render_surface_generation;
+            frame_snapshot.surface_generation != last_render_surface_generation ||
+            focus_snapshot.generation != last_focus_generation;
         if (frame_dirty) {
             if (output.begin_frame(renderer, &error) &&
-                renderer.render(frame_snapshot, camera_id, desktop_output_id, &error)) {
+                renderer.render(frame_snapshot, camera_id, desktop_output_id, &error,
+                    focus_snapshot.active && focus_snapshot.active->domain == overlay::InputDomain::DesktopOverlay
+                        ? focus_snapshot.active->view : 0)) {
                 control_plane.frame_ready(frame_snapshot.generation);
                 if (output.present(&error)) control_plane.frame_presented(frame_snapshot.generation);
                 else control_plane.frame_failed(error);
@@ -867,6 +924,7 @@ int overlay_main() {
             }
             last_render_generation = frame_snapshot.generation;
             last_render_surface_generation = frame_snapshot.surface_generation;
+            last_focus_generation = focus_snapshot.generation;
             native_output_manager.render(frame_snapshot);
         }
         next_frame_deadline += frame_interval;
@@ -881,6 +939,7 @@ int overlay_main() {
     // Publish shutdown before draining/destroying host-owned objects so any
     // control request waiting on the main-thread queue can return promptly.
     control_plane.request_shutdown();
+    RemoveClipboardFormatListener(static_cast<HWND>(window.native_handle()));
     control_plane.script_plugins().request_shutdown();
     if (manager_plugin_loader.joinable()) manager_plugin_loader.join();
     // The manager plugin may already have reached ready before shutdown was

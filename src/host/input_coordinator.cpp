@@ -3,13 +3,22 @@
 
 #if defined(_WIN32)
 namespace {
-std::string raw_key_text(uint32_t virtual_key, uint32_t scan_code, bool pressed) {
+void update_keyboard_state(std::array<BYTE, 256>& keys, uint32_t virtual_key, uint32_t scan_code, bool pressed) {
+    if (virtual_key >= keys.size()) return;
+    if (virtual_key == VK_SHIFT) virtual_key = (scan_code & 0xffu) == 0x36 ? VK_RSHIFT : VK_LSHIFT;
+    else if (virtual_key == VK_CONTROL) virtual_key = (scan_code & 0xff00u) == 0xe000u ? VK_RCONTROL : VK_LCONTROL;
+    else if (virtual_key == VK_MENU) virtual_key = (scan_code & 0xff00u) == 0xe000u ? VK_RMENU : VK_LMENU;
+    BYTE& key = keys[virtual_key];
+    if (pressed && !(key & 0x80u) &&
+        (virtual_key == VK_CAPITAL || virtual_key == VK_NUMLOCK || virtual_key == VK_SCROLL)) key ^= 1u;
+    key = (key & 1u) | (pressed ? 0x80u : 0u);
+    keys[VK_SHIFT] = (keys[VK_LSHIFT] | keys[VK_RSHIFT]) & 0x80u;
+    keys[VK_CONTROL] = (keys[VK_LCONTROL] | keys[VK_RCONTROL]) & 0x80u;
+    keys[VK_MENU] = (keys[VK_LMENU] | keys[VK_RMENU]) & 0x80u;
+}
+
+std::string raw_key_text(uint32_t virtual_key, uint32_t scan_code, bool pressed, const BYTE* keys) {
     if (!pressed || !virtual_key) return {};
-    BYTE keys[256]{};
-    GetKeyboardState(keys);
-    for (const int modifier : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN})
-        keys[modifier] = (keys[modifier] & 1u) | ((GetAsyncKeyState(modifier) & 0x8000) ? 0x80u : 0u);
-    keys[virtual_key & 0xffu] |= 0x80u;
     if ((keys[VK_LWIN] & 0x80u) || (keys[VK_RWIN] & 0x80u) ||
         ((keys[VK_CONTROL] & 0x80u) != (keys[VK_MENU] & 0x80u))) return {};
     const DWORD foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
@@ -41,14 +50,41 @@ namespace overlay {
 
 InputCoordinator::InputCoordinator(InputRouter& router, CefRuntime& cef)
     : router_(router), cef_input_(cef) {
+    GetKeyboardState(keyboard_state_.data());
+    for (size_t key = 0; key < keyboard_state_.size(); ++key)
+        keyboard_state_[key] = (keyboard_state_[key] & 1u) | ((GetAsyncKeyState(static_cast<int>(key)) & 0x8000) ? 0x80u : 0u);
     focus_.set_transition_handler([this](std::optional<InputTarget> previous, std::optional<InputTarget> next) {
         cef_input_.transition_focus(previous ? std::optional<ovl_id>(previous->page) : std::nullopt,
                                     next ? std::optional<ovl_id>(next->page) : std::nullopt);
+        if (desktop_focus_handler_)
+            desktop_focus_handler_(!shared_input_ && next && next->domain == InputDomain::DesktopOverlay);
     });
 }
 
 void InputCoordinator::activate_native(InputTarget target) { focus_.activate_native(std::move(target)); }
-void InputCoordinator::activate_overlay(InputTarget target) { focus_.activate_overlay(std::move(target)); }
+void InputCoordinator::activate_overlay(InputTarget target) {
+    outside_click_ = false;
+    focus_.activate_overlay(std::move(target));
+}
+void InputCoordinator::clear_overlay() { focus_.clear_overlay(); }
+void InputCoordinator::set_shared_input(bool enabled) {
+    if (shared_input_ == enabled) return;
+    if (!enabled && outside_click_) focus_.clear_overlay();
+    shared_input_ = enabled;
+    outside_click_ = false;
+    const auto active = focus_.snapshot().active;
+    if (desktop_focus_handler_)
+        desktop_focus_handler_(!enabled && active && active->domain == InputDomain::DesktopOverlay);
+}
+void InputCoordinator::note_overlay_pointer(bool inside) {
+    if (shared_input_) outside_click_ = !inside;
+}
+void InputCoordinator::set_desktop_focus_handler(std::function<void(bool)> handler) {
+    desktop_focus_handler_ = std::move(handler);
+    const auto active = focus_.snapshot().active;
+    if (desktop_focus_handler_)
+        desktop_focus_handler_(!shared_input_ && active && active->domain == InputDomain::DesktopOverlay);
+}
 void InputCoordinator::native_window_lost_focus(ovl_id output) { focus_.native_window_lost_focus(output); }
 void InputCoordinator::remove_page(ovl_id page) { focus_.remove_page(page); }
 void InputCoordinator::set_page_text_focus(ovl_id page, bool focused) { focus_.set_page_text_focus(page, focused); }
@@ -80,11 +116,18 @@ void InputCoordinator::route_native_message(ovl_id output, ovl_id page, HWND hwn
 }
 
 InputDispatchResult InputCoordinator::dispatch_raw(RoutedInputEvent event) {
+    // Swallowed keys do not update Windows' async state. Track both event
+    // sources in queue order for modifiers and lock-key text translation.
+    if (event.kind == RoutedInputKind::Keyboard)
+        update_keyboard_state(keyboard_state_, event.code, static_cast<uint32_t>(event.value_x), event.pressed);
     const auto snapshot = focus_.snapshot();
     // Focused native windows dispatch WM_KEY* synchronously. Their Raw Input
     // copies are only observations and must not execute hotkeys a second time.
     if (event.kind == RoutedInputKind::Keyboard && !event.page && snapshot.active &&
-        snapshot.active->domain == InputDomain::NativeWindow) return {};
+        snapshot.active->domain == InputDomain::NativeWindow) {
+        router_.observe_keyboard(event);
+        return {};
+    }
     if (!event.page && snapshot.active) {
         event.output = snapshot.active->output;
         event.view = snapshot.active->view;
@@ -93,12 +136,12 @@ InputDispatchResult InputCoordinator::dispatch_raw(RoutedInputEvent event) {
     }
     if (event.kind == RoutedInputKind::Keyboard &&
         event.domain == static_cast<uint32_t>(InputDomain::DesktopOverlay)) {
-        event.text = raw_key_text(event.code, static_cast<uint32_t>(event.value_x), event.pressed);
+        event.text = raw_key_text(event.code, static_cast<uint32_t>(event.value_x), event.pressed, keyboard_state_.data());
     }
     if (event.page && focus_.page_text_focused(event.page)) event.flags |= OVL_INPUT_FLAG_TEXT_TARGET;
     const InputDispatchResult routed = router_.dispatch(event);
     if (event.kind == RoutedInputKind::Keyboard) event.modifiers = router_.current_modifiers();
-    // Overlay windows receive raw input without activating a HWND. If no
+    // Overlay windows receive raw/captured input without activating a HWND. If no
     // input method consumed the key, deliver it exactly once to the focused
     // CEF page. A consumed event never reaches the DOM view a second time.
     if (!routed.consumed && event.kind == RoutedInputKind::Keyboard && event.page &&

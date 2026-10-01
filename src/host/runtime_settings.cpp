@@ -41,8 +41,10 @@ bool RuntimeSettings::load(std::string* error) {
         const uint32_t idle_minutes = value.value("tabIdleMinutes", settings_.tab_idle_minutes);
         const uint32_t archive_days = value.value("tabArchiveDays", settings_.tab_archive_days);
         const uint32_t plugin_idle_minutes = value.value("pluginIdleMinutes", settings_.plugin_idle_minutes);
+        const uint32_t clipboard_retention_days = value.value("clipboardRetentionDays", settings_.clipboard_retention_days);
         if (idle_minutes < 1 || idle_minutes > 10080 || archive_days < 1 || archive_days > 3650 ||
-            plugin_idle_minutes < 1 || plugin_idle_minutes > 10080)
+            plugin_idle_minutes < 1 || plugin_idle_minutes > 10080 ||
+            clipboard_retention_days < 1 || clipboard_retention_days > 3650)
             throw std::runtime_error("invalid tab lifecycle timeout");
         const std::string download_directory = value.value("downloadDirectory", settings_.download_directory);
         if (!download_directory.empty() && !std::filesystem::u8path(download_directory).is_absolute())
@@ -58,6 +60,7 @@ bool RuntimeSettings::load(std::string* error) {
         settings_.tab_idle_minutes = idle_minutes;
         settings_.tab_archive_days = archive_days;
         settings_.plugin_idle_minutes = plugin_idle_minutes;
+        settings_.clipboard_retention_days = clipboard_retention_days;
         settings_.download_directory = download_directory;
         load_failed_ = false;
         return true;
@@ -109,6 +112,7 @@ bool RuntimeSettings::update(Snapshot settings, std::string* error) {
         settings_.tab_idle_minutes == settings.tab_idle_minutes &&
         settings_.tab_archive_days == settings.tab_archive_days &&
         settings_.plugin_idle_minutes == settings.plugin_idle_minutes &&
+        settings_.clipboard_retention_days == settings.clipboard_retention_days &&
         settings_.download_directory == settings.download_directory) return true;
     if (!settings.download_directory.empty() && !std::filesystem::u8path(settings.download_directory).is_absolute()) {
         if (error) *error = "downloadDirectory must be an absolute path";
@@ -125,6 +129,10 @@ bool RuntimeSettings::update(Snapshot settings, std::string* error) {
     }
     if (settings.plugin_idle_minutes < 1 || settings.plugin_idle_minutes > 10080) {
         if (error) *error = "plugin idle timeout must be between 1 and 10080 minutes";
+        return false;
+    }
+    if (settings.clipboard_retention_days < 1 || settings.clipboard_retention_days > 3650) {
+        if (error) *error = "clipboard retention must be between 1 and 3650 days";
         return false;
     }
     const Snapshot previous = settings_;
@@ -146,7 +154,9 @@ bool RuntimeSettings::save_locked(std::string* error) const {
     return write_json_file(path_, json{{"version", 2}, {"maxFrameRate", settings_.max_frame_rate},
         {"excludeFromCapture", settings_.exclude_from_capture}, {"searchUrl", settings_.search_url},
         {"tabIdleMinutes", settings_.tab_idle_minutes}, {"tabArchiveDays", settings_.tab_archive_days},
-        {"pluginIdleMinutes", settings_.plugin_idle_minutes}, {"downloadDirectory", settings_.download_directory}}, error);
+        {"pluginIdleMinutes", settings_.plugin_idle_minutes},
+        {"clipboardRetentionDays", settings_.clipboard_retention_days},
+        {"downloadDirectory", settings_.download_directory}}, error);
 }
 
 bool RuntimeSettings::valid_search_url(const std::string& value) {

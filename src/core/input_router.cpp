@@ -67,17 +67,25 @@ uint32_t InputRouter::modifiers_locked() const {
     return modifiers;
 }
 
+void InputRouter::update_keyboard_locked(RoutedInputEvent& event) {
+    if (event.pressed && pressed_keys_.contains(event.code)) event.flags |= OVL_INPUT_FLAG_REPEAT;
+    if (event.pressed) pressed_keys_.insert(event.code);
+    else pressed_keys_.erase(event.code);
+    event.modifiers = modifiers_locked();
+}
+
+void InputRouter::observe_keyboard(RoutedInputEvent event) {
+    if (event.kind != RoutedInputKind::Keyboard) return;
+    std::lock_guard lock(mutex_);
+    update_keyboard_locked(event);
+}
+
 InputDispatchResult InputRouter::dispatch(RoutedInputEvent event) {
     std::vector<Registration> matches;
     InputDispatchResult result;
     {
         std::lock_guard lock(mutex_);
-        if (event.kind == RoutedInputKind::Keyboard) {
-            if (event.pressed && pressed_keys_.contains(event.code)) event.flags |= OVL_INPUT_FLAG_REPEAT;
-            if (event.pressed) pressed_keys_.insert(event.code);
-            else pressed_keys_.erase(event.code);
-            event.modifiers = modifiers_locked();
-        }
+        if (event.kind == RoutedInputKind::Keyboard) update_keyboard_locked(event);
         const uint32_t mask = input_kind_mask(event.kind);
         for (const auto& [id, registration] : registrations_) {
             (void)id;

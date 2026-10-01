@@ -142,7 +142,8 @@
   function SettingsPage({controller}) {
     if (controller.panel !== 'settings') return null;
     const settings = controller.settings || {maxFrameRate: 60, excludeFromCapture: false,
-      searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30, pluginIdleMinutes: 30};
+      searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30,
+      pluginIdleMinutes: 30, clipboardRetentionDays: 7};
     return h('main', {'data-ovl-input': 'capture', className: 'page settings-page'},
       h('header', {className: 'page-heading'}, h('h1', null, 'Settings')),
       h('section', {className: 'setting-row'},
@@ -190,6 +191,12 @@
           h('input', {type: 'number', min: 1, max: 10080, 'aria-label': 'Plugin idle minutes',
             value: settings.pluginIdleMinutes, onChange: e => controller.setSettings({...settings, pluginIdleMinutes: e.target.value})}),
           h('span', {className: 'setting-unit'}, 'min'), h('button', {onClick: controller.saveSettings}, 'Save'))),
+      h('section', {className: 'setting-row'},
+        h('div', null, h('label', null, 'Clipboard history'), h('p', null, 'Remove copied items after this many days.')),
+        h('div', {className: 'setting-control settings-actions'},
+          h('input', {type: 'number', min: 1, max: 3650, 'aria-label': 'Clipboard history retention days',
+            value: settings.clipboardRetentionDays, onChange: e => controller.setSettings({...settings, clipboardRetentionDays: e.target.value})}),
+          h('span', {className: 'setting-unit'}, 'days'), h('button', {onClick: controller.saveSettings}, 'Save'))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', {htmlFor: 'max-frame-rate'}, 'Maximum frame rate'),
           h('p', null, 'Applies to the compositor and all CEF Pages immediately. Valid range: 1–240 FPS.')),

@@ -29,7 +29,7 @@ public:
                                  uint32_t height, std::string* error = nullptr);
     void release_surface(ovl_id surface);
     bool render(const SceneSnapshot& scene, ovl_id camera, ovl_id output = 0,
-                std::string* error = nullptr);
+                std::string* error = nullptr, ovl_id focused_view = 0);
     bool render(const SceneSnapshot& scene, ovl_id camera, std::string* error) {
         return render(scene, camera, 0, error);
     }

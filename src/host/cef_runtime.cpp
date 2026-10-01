@@ -314,8 +314,26 @@ public:
         }
         window.addEventListener('resize', schedule, {passive:true});
         window.addEventListener('scroll', schedule, {passive:true, capture:true});
-        window.addEventListener('focusin', function() { try { input.requestKeyboardFocus(); } catch (_) {} }, true);
-        window.addEventListener('focusout', function() { if (!document.hasFocus()) try { input.releaseKeyboardFocus(); } catch (_) {} }, true);
+        var isTextInput = function(target) {
+            if (!target || target.nodeType !== 1) return false;
+            var name = (target.tagName || '').toLowerCase();
+            if (name === 'textarea' || name === 'select') return name !== 'select';
+            if (name === 'input') return !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/i.test(target.type || 'text');
+            return target.isContentEditable || target.getAttribute('role') === 'textbox';
+        };
+        var updateTextFocus = function(target) {
+            try {
+                if (isTextInput(target || document.activeElement)) input.requestKeyboardFocus();
+                else input.releaseKeyboardFocus();
+            } catch (_) {}
+        };
+        document.addEventListener('mousedown', function(event) {
+            var active = document.activeElement;
+            if (!isTextInput(event.target) && isTextInput(active) && active.blur) active.blur();
+            updateTextFocus(document.activeElement);
+        }, true);
+        window.addEventListener('focusin', function(event) { updateTextFocus(event.target); }, true);
+        window.addEventListener('focusout', function() { setTimeout(function() { updateTextFocus(document.activeElement); }, 0); }, true);
         if (input.__traceInputEnabled) {
             ['mouseover', 'mouseout', 'mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup'].forEach(function(type) {
                 document.addEventListener(type, function(event) {
@@ -1373,7 +1391,7 @@ bool CefRuntime::go_forward(int64_t) { return false; }
 bool CefRuntime::reload_page(int64_t, bool) { return false; }
 bool CefRuntime::show_devtools(int64_t, std::string* error) { if (error) *error = "CEF support is not compiled"; return false; }
 bool CefRuntime::close_devtools(int64_t, std::string* error) { if (error) *error = "CEF support is not compiled"; return false; }
-bool CefRuntime::query_page(int64_t, PageStatus*, std::string* error) { if (error) *error = "CEF support is not compiled"; return false; }
+bool CefRuntime::query_page(int64_t, PageStatus*, std::string* error) const { if (error) *error = "CEF support is not compiled"; return false; }
 std::vector<CefRuntime::PageStatus> CefRuntime::list_pages() const { return {}; }
 void CefRuntime::send_host_response(int64_t, const std::string&) {}
 bool CefRuntime::send_host_event(int64_t, const std::string&) { return false; }

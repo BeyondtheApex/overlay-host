@@ -219,7 +219,7 @@ bool Scene::reparent_node(ovl_id id, ovl_id parent) {
     return true;
 }
 
-bool Scene::update_view(ovl_id id, float opacity, bool interactive, bool visible) {
+bool Scene::update_view(ovl_id id, float opacity, bool interactive, bool visible, std::optional<bool> topmost) {
     std::unique_lock lock(mutex_);
     const auto it = views_.find(id);
     if (it == views_.end() || !std::isfinite(opacity) || opacity < 0.0f || opacity > 1.0f) {
@@ -228,6 +228,7 @@ bool Scene::update_view(ovl_id id, float opacity, bool interactive, bool visible
     it->second.opacity = opacity;
     it->second.interactive = interactive;
     it->second.visible = visible;
+    if (topmost) it->second.topmost = *topmost;
     ++generation_;
     return true;
 }
@@ -380,7 +381,7 @@ std::string Scene::to_json() const {
     for (const View& view : value.views) {
         result["views"].push_back({{"id", view.id}, {"node", view.node}, {"surface", view.surface},
             {"opacity", view.opacity}, {"interactive", view.interactive}, {"visible", view.visible},
-            {"output", view.output}});
+            {"output", view.output}, {"topmost", view.topmost}});
     }
     for (const Camera& camera : value.cameras) {
         result["cameras"].push_back({{"id", camera.id}, {"node", camera.node},
@@ -402,7 +403,8 @@ std::string Scene::to_json() const {
 }
 
 std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
-                                      uint32_t viewport_width, uint32_t viewport_height, ovl_id output, ovl_id skip_view) const {
+                                      uint32_t viewport_width, uint32_t viewport_height, ovl_id output,
+                                      ovl_id skip_view, ovl_id preferred_view) const {
     if (!std::isfinite(x) || !std::isfinite(y) || viewport_width == 0 || viewport_height == 0) return std::nullopt;
     const SceneSnapshot value = snapshot();
     const auto camera_it = std::find_if(value.cameras.begin(), value.cameras.end(),
@@ -445,6 +447,7 @@ std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
     };
     const auto origin = unproject(0.0f), far_point = unproject(1.0f);
     std::optional<PickResult> best;
+    uint32_t best_layer = 0;
     for (const View& view : value.views) {
         if (output != 0 && view.output != output) continue;
         if (view.id == skip_view) continue;
@@ -468,11 +471,14 @@ std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
         // RenderCore draws equal-order views in ascending entity id. When two
         // coplanar views overlap, the later-drawn view is therefore the one
         // visible on top and must also win input picking.
-        if (!best || order > best->order ||
-            (order == best->order &&
-             (distance < best->distance || (distance == best->distance && view.id > best->view)))) {
+        const auto layer = view_layer(view, camera_it->projection, preferred_view);
+        const bool same_layer_wins = best && (order > best->order ||
+            (order == best->order && (layer ? view.id > best->view :
+             distance < best->distance || (distance == best->distance && view.id > best->view))));
+        if (!best || layer > best_layer || (layer == best_layer && same_layer_wins)) {
             best = PickResult{view.id, view.node, distance, order,
                               hit_x + 0.5f, 0.5f - hit_y};
+            best_layer = layer;
         }
     }
     return best;

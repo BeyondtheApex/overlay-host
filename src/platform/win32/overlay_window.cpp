@@ -1,11 +1,11 @@
 #include <overlay/overlay_window.h>
 #include <overlay/window_capture_protection.h>
+#include <algorithm>
 
 #if defined(_WIN32)
 #include <windows.h>
 #include <windowsx.h>
 #include <hidusage.h>
-#include <algorithm>
 #include <chrono>
 #include <iostream>
 
@@ -102,10 +102,39 @@ void OverlayWindow::destroy() {
 }
 
 std::vector<InputEvent> OverlayWindow::drain_input_events() {
-    std::lock_guard lock(input_mutex_);
     std::vector<InputEvent> result;
-    result.swap(input_events_);
+    {
+        std::lock_guard lock(input_mutex_);
+        result.swap(input_events_);
+    }
+    auto read = captured_read_.load(std::memory_order_relaxed);
+    const auto write = captured_write_.load(std::memory_order_acquire);
+    for (; read != write; read = (read + 1) % kCapturedKeyCapacity)
+        result.push_back(captured_keys_[read]);
+    captured_read_.store(read, std::memory_order_release);
+    // WM_INPUT may wait on the UI thread while captured keys arrive on the
+    // dedicated thread. Merge by input time, not by time of message handling.
+    std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        return a.timestamp < b.timestamp;
+    });
     return result;
+}
+
+bool OverlayWindow::enqueue_captured_key(const InputEvent& event) {
+    const auto write = captured_write_.load(std::memory_order_relaxed);
+    const auto next = (write + 1) % kCapturedKeyCapacity;
+    if (next == captured_read_.load(std::memory_order_acquire)) return false;
+    captured_keys_[write] = event;
+    captured_write_.store(next, std::memory_order_release);
+    return true;
+}
+
+bool OverlayWindow::enqueue_input_event(const InputEvent& event) {
+    std::lock_guard lock(input_mutex_);
+    constexpr size_t kMaxQueuedInputEvents = 4096;
+    if (input_events_.size() >= kMaxQueuedInputEvents) return false;
+    input_events_.push_back(event);
+    return true;
 }
 
 intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
@@ -114,6 +143,9 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
     try {
     const HWND window = static_cast<HWND>(native_window);
     switch (message) {
+    case WM_CLIPBOARDUPDATE:
+        if (clipboard_callback_) clipboard_callback_();
+        return 0;
     case WM_CLOSE:
         DestroyWindow(window);
         return 0;
@@ -150,7 +182,13 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
                             sizeof(RAWINPUTHEADER)) != size) return 0;
         const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
         InputEvent event{};
-        event.timestamp = GetTickCount64();
+        const auto now = GetTickCount64();
+        event.timestamp = now - static_cast<DWORD>(static_cast<DWORD>(now) - static_cast<DWORD>(GetMessageTime()));
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) {
+            event.screen_x = cursor.x;
+            event.screen_y = cursor.y;
+        }
         if (raw->header.dwType == RIM_TYPEMOUSE) {
             const RAWMOUSE& mouse = raw->data.mouse;
             event.kind = (mouse.usButtonFlags != 0 || mouse.usButtonData != 0)
@@ -167,15 +205,8 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
             event.code = keyboard.VKey;
             event.value_x = keyboard.MakeCode | ((keyboard.Flags & RI_KEY_E0) ? 0xe000 : 0);
         }
-        {
-            std::lock_guard lock(input_mutex_);
-            constexpr size_t kMaxQueuedInputEvents = 4096;
-            if (input_events_.size() >= kMaxQueuedInputEvents) {
-                input_events_.erase(input_events_.begin(), input_events_.begin() + 1024);
-            }
-            input_events_.push_back(event);
-        }
-        return 0;
+        enqueue_input_event(event);
+        return DefWindowProcW(window, message, wparam, lparam);
     }
     case WM_DESTROY:
         should_close_ = true;
@@ -203,6 +234,10 @@ void OverlayWindow::set_hit_test_callback(std::function<bool(int, int)> callback
 
 void OverlayWindow::set_mouse_callback(std::function<void(uint32_t, uintptr_t, intptr_t)> callback) {
     mouse_callback_ = std::move(callback);
+}
+
+void OverlayWindow::set_clipboard_callback(std::function<void()> callback) {
+    clipboard_callback_ = std::move(callback);
 }
 
 void OverlayWindow::show() {

@@ -6,13 +6,19 @@
 
 **当前方向：全 C++ 原生宿主，CEF OSR 是核心 Web 渲染后端；带有可直接调用系统与宿主 ABI 的 JS／TS 插件运行时，Surface 来源可由 CEF 页面、图片、视频、网络服务或原生模块提供，Slang shader＋`slang-rhi` 支撑平台无关的 3D 场景与自有多 pass 合成，统一输入，独立 DLL 插件，单实例宿主及可动态扩展的控制面。** CEF 页面渲染为宿主 Surface，再进入 3D 场景和桌面 Output；插件不是网页脚本，可直接使用宿主暴露的系统 ABI。管理界面可以是覆盖层中的一个 CEF 页面；CLI 只是控制面的一个外部客户端，后续管理页、脚本插件、SDK、IPC 和其他协议复用同一核心 API。
 
-### 当前实现边界（2026-09-27）
+### 当前实现边界（输入与正交置顶策略更新于 2026-10-01）
 
 - 已实现：CEF OSR 页面、插件原生 C ABI、插件通过 `create_page` 提供 URL/资源、Surface/Node/View/Camera/Output 场景对象、Slang-RHI D3D12 场景绘制、CEF D3D11 资源桥接、DirectComposition 预乘透明覆盖层、TCP JSON-lines 控制面和 CLI。
 - 示例页面位于 `plugins/sample/page.html`，由示例插件在入口中传给宿主；宿主源码不包含页面 URL 或 DOM。页面停止时由插件所有权记录触发 CEF page、Surface 纹理和场景实体回收。
 - 已补齐：3D Node 树支持命名父子节点、递归可见性、重挂载、变换/旋转/缩放/矩阵更新、层级排序、递归销毁；View 支持独立隐藏、透明度、交互开关和 Surface 重新绑定；控制面、CLI 和原生插件 ABI 均使用同一套对象状态；Scene 提供基于 Camera 逆投影的 3D 面片拾取。
 - 覆盖层输出尺寸不再写死为 1280x720：Windows 启动时读取虚拟桌面边界，窗口、DirectComposition swapchain、RenderCore 和正交 Camera 使用同一尺寸。Page/Surface 的 viewport 和场景中的面片尺寸仍由插件请求独立决定，1280x720 面片在 2560x1440 输出中占据半宽半高是正常布局，不是输出裁剪。
-- 输入策略：覆盖层 HWND 使用 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`，返回 `HTTRANSPARENT` 并处理 `WM_MOUSEACTIVATE=MA_NOACTIVATE`；Raw Input 通过 `RIDEV_INPUTSINK` 后台接收键鼠，平台事件会进入核心 `InputRouter`。原生插件能以 C ABI 订阅事件或注册带优先级的快捷键，按处理结果在宿主路由内消费；相同虚拟键、修饰键和优先级的注册被拒绝，不同优先级按高到低回退。这不使用 hook，故不会声称拦截下层应用。Router 的焦点目标使未消费的键盘事件进入对应 CEF Page，Raw Input 字符经 `ToUnicodeEx` 生成 CEF char 事件。鼠标按下后使用 Win32 capture，移出 View 仍向原 Page 转发移动和释放。CEF 提供 composition/commit 适配接口，但透明非激活窗口尚未取得系统 TSF/IME 焦点，中文 IME 端到端验收仍未完成。
+- 输入策略：覆盖层 HWND 保持 `WS_EX_NOACTIVATE`，按 DOM 命中切换鼠标穿透。未聚焦桌面 View 时由 `RIDEV_INPUTSINK` 接收 Raw Input，不阻止系统投递；聚焦桌面 View 后，`WH_KEYBOARD_LL` 在回调内先将按键复制到 `OverlayWindow` 的固定容量 SPSC 队列，再返回非零拦截。钩子在专用消息线程安装、运行和卸载，捕获开关为原子变量；回调不分配队列存储、不获取 UI 队列锁，也不执行插件、CEF 或文本编辑，因此下层软件的放行不等待宿主渲染和帧率休眠。被拦截的键不会产生可依赖的 `WM_INPUT` 副本，不能等待 Raw Input 或 IME 异步处理后才决定拦截。队列拒绝新按键时保留系统路径；按键重复和释放跟随首次按下的捕获状态，避免焦点切换时给下层窗口留下半个按键序列。
+- 输入合并：Raw Input 仍在主线程收集；主循环将其与专用线程捕获的按键按系统输入时间稳定合并，再进入原有路由。时间来自 `GetMessageTime` / `KBDLLHOOKSTRUCT.time`，避免将处理时刻误作发生时刻。插件和 CEF 仍在主线程消费，专用线程降低的是钩子放行/入队延迟，不承诺文本上屏不受 UI 帧耗时影响。
+- 同时输入命令：`overlay.input.shared.set` 的完整参数是 JSON 布尔值 `true` 或 `false`（不是 `{"enabled": true}`），默认 `false`，重复设置相同值不切换。`true` 时桌面 View 与 DOM 输入框保持逻辑焦点，关闭新按键捕获；Raw Input 仍投递到 Overlay，Windows 同时向当前前台应用正常投递键盘输入。点击下层应用不清除 View／文本焦点，点击 Overlay 不夺走下层应用的 OS 焦点。`false` 恢复独占捕获；如果最近一次点击在 View 外，同时清除旧焦点。`overlay.input.shared.get` 无参数，返回当前布尔值；set 也返回最终布尔值。页面销毁仍按既有生命周期清理焦点。
+- 命令参数类型：`ovl_command_description.flags` 的 `OVL_COMMAND_ARGUMENT_BOOL` 声明命令接收完整 JSON 布尔值；`overlay.commands.list` 和 `ControlPlane::describe()` 暴露 `argumentType: "boolean"`，未声明类型的旧命令显示 `"json"`。后续快捷键可据此在按下／释放时传 `true`／`false`，点击切换时先读状态再传相反值；当前不在宿主中实现快捷键绑定。
+- 正交置顶：每个 View 可显式声明 `topmost`。正交 Camera 的层次固定为普通 View → 焦点 View（含焦点边框）→ 显式 topmost View；置顶层不做深度测试，同层仍按 Node `order` 和 View id 排列。渲染与拾取共用层次规则；透视 Camera 不提升焦点或 topmost 层，隐藏、零透明度及不可交互的拾取规则保持不变。置顶是当前 Output 内的场景层，不改变原生 HWND 层级。
+- 插件注册置顶：原生 `ovl_page_create_request.flags` 可使用 `OVL_PAGE_TOPMOST`，与 `OVL_PAGE_BACKGROUND` 按位组合；未改变 ABI 结构布局。JSON `overlay.page.create` 接受 `"topmost": true`；已有 View 可用 `overlay.scene.view.update` 的 `topmost` 字段，设为 `false` 取消。`overlay.plugin.page.view.update` 同样接受该字段，并为后台呈现保存声明，使候选 View 销毁后重建仍然置顶。Fyde IME 已通过原生页面创建标志主动注册；后续未提供 `topmost` 的 View 更新不会清除声明。
+- 输入路由：队列按序进入 `InputCoordinator` / `InputRouter`，焦点提供 View/Page 目标；只有 DOM 文本焦点才设置 `OVL_INPUT_FLAG_TEXT_TARGET` 交给应用内 IME，未消费事件回退到 CEF。宿主维护收到的键盘状态供 `ToUnicodeEx` 转换，不能依赖被拦截键的 `GetAsyncKeyState`。点击 View 外清除桌面目标和文本焦点、关闭新按键捕获。桌面 Fyde IME 中文组合/上屏已验证；原生窗口继续使用自己的 Windows 消息与系统 IME 路径，透明非激活 HWND 的系统 TSF 集成不在本次验证范围。
 - DOM 选择性输入：`data-ovl-input` 是标准 `data-*` 自定义属性，属性名和值的语义由宿主定义，不要求修改 Web 标准或 CEF。CEF renderer 对每个 Frame 的 `OnContextCreated` 注入桥接，使用 `MutationObserver`/`ResizeObserver` 收集局部区域、Frame 嵌入矩形和打开/closed ShadowRoot；浏览器进程附加 Frame 父子关系，宿主递归合成为 Page 坐标后执行 `屏幕坐标 -> 3D Scene pick -> View UV -> DOM 区域` 命中。命中 `capture` 时返回 `HTCLIENT` 并转发给对应 CEF Page，其他区域仍为 `HTTRANSPARENT`。popup/select 的绘制、坐标和输入未接入。
 - JS/TS 插件：每个脚本包由受宿主管理的 Node 24 子进程执行，可使用 Node 的文件、进程和网络能力，不依赖 CEF 页面。`overlay.host.call` 调用与 CLI 相同的控制面命令；`overlay.commands.register`、`overlay.input.subscribe` 和 `overlay.input.hotkey` 动态接入宿主注册表并随插件停止撤销。`.js`/`.mjs` 与 Node 支持的 `.ts`/`.mts` 入口均可加载。当前尚未提供能力权限收敛和脚本热替换。
 - 插件包：目录或 ZIP 包经隔离暂存目录复制/解压后再安装到宿主数据目录，`enable`/`disable`/`update`/`remove`、`link` 和 `list` 均使用持久注册表。每个 ID 只激活一个版本；新版本激活失败时保留其安装记录为禁用状态并尝试恢复旧版本，宿主启动时恢复被选中的版本。开发链接保存源目录但不会在移除时删除它。原生包的跨版本数据/缓存根已移到宿主数据根。权限模型和显式 restart-required 策略仍未实现。
@@ -263,7 +269,7 @@ CEF／插件／图片等 Surface
 ### 6.2 旁路与独占的边界
 
 - 默认不干扰其他软件，意味着覆盖层和前台程序可能同时响应同一输入；文档和实现不能暗中把旁路监听当作排他输入。
-- 如后续要输入占用或拦截，作为明确的可配置模式实现，默认关闭；不能悄悄改成全局低级 hook。
+- 桌面 View 焦点是显式输入占用状态：只有该状态启用新按键捕获，点击 View 外即关闭；独立消息线程上的钩子在关闭捕获时立即放行，普通监听仍使用 Raw Input。
 - 原生鼠标捕获、逻辑捕获与操作系统焦点分别定义。内部保持拖动目标不等于已获得 OS 独占捕获。
 - 不承诺安全桌面、锁屏或任意受限环境下持续获取输入，也不承诺零开销或与一切第三方软件绝无冲突。
 

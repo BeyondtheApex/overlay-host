@@ -2,6 +2,7 @@
 #include <overlay/control_plane.h>
 #include <overlay/cef_runtime.h>
 #include <overlay/input_coordinator.h>
+#include <overlay/clipboard_history.h>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
 
@@ -16,9 +17,11 @@ public:
         std::mutex&, IdMap& views, IdMap& nodes, IdMap& surfaces, IdMap& view_pages,
         Sizes&, std::unordered_map<ovl_id, std::string>& owners,
         std::unordered_map<uint64_t, ovl_id>& tabs,
-        std::mutex& ranges_mutex, std::unordered_map<ovl_id, RECT>& ranges);
+        std::mutex& ranges_mutex, std::unordered_map<ovl_id, RECT>& ranges,
+        ClipboardHistory& clipboard);
     void bind();
-    void created(ovl_id page, bool background);
+    void clipboard_changed();
+    void created(ovl_id page, bool background, bool topmost = false);
     void removed(ovl_id page);
     bool background(ovl_id page) const;
     nlohmann::json describe(ovl_id page) const;
@@ -36,6 +39,7 @@ private:
         bool ascii{};
         ovl_id target{};
         float opacity{1.0f};
+        bool topmost{};
     };
     struct Settings { std::string url; ovl_id page{}; ovl_id window{}; };
     void present(ovl_id page, bool requested);
@@ -48,6 +52,7 @@ private:
     ControlPlane& control_plane;
     CefRuntime& cef;
     InputCoordinator& input_coordinator;
+    ClipboardHistory& clipboard;
     ovl_id desktop_output_id;
     ovl_id camera_node;
     std::mutex& dom_regions_mutex;

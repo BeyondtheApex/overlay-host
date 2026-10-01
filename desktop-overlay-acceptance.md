@@ -18,7 +18,7 @@
 
 ### 部分实现
 
-- 输入：Raw Input 已进入核心 `InputRouter`；原生插件 ABI 能订阅输入和注册带优先级的快捷键，处理结果只消费宿主路由，Raw Input 默认不拦截下层应用。CEF Page 焦点会接收 key down/up 和 `ToUnicodeEx` 生成的 char；鼠标按下后持有 Win32 capture，移出 View 后继续转发移动/释放。CEF composition/commit 适配接口已经提供，但透明非激活 HWND 尚未完成 TSF/系统 IME 的端到端焦点与候选窗验证。
+- 输入：未聚焦桌面 View 时使用 Raw Input；聚焦后由低级键盘钩子先入宿主队列再阻止系统投递。两条路径共用 `InputRouter`，输入框焦点通过 `OVL_INPUT_FLAG_TEXT_TARGET` 选择应用内 IME；未消费事件回退到 CEF。修饰键和锁定键按队列维护，点击外部恢复放行。鼠标按下后持有 Win32 capture；透明非激活 HWND 的系统 TSF/IME 集成仍未完成。
 - DOM 输入：桥接已注入每个 CEF Frame，Frame 局部区域与嵌入矩形在宿主递归合成为 Page 坐标；桥接包装 `attachShadow` 并分别观察开放和 closed ShadowRoot。popup/select 的显示和输入、跨源与动态 iframe 的端到端验证仍未完成。
 - Web 页面：CEF 可以加载任意 URL，并可通过 `overlay.page.navigate` 在保留 Page/Surface/View 身份的前提下导航；网络页面、Cookie/localStorage 会话、下载、剪贴板和 popup 尚未完成逐项验证。DevTools 原生窗口已验证可打开/关闭；宿主对 CEF 154 启用 in-process GPU 以保持 OSR 共享纹理稳定。
 - GPU/场景：基础透明面片路径可用；每帧记录 accepted、applied、ready、presented/failed 与对应 scene generation，`overlay.frame.status` 只返回最后完成帧。CEF Page 可通过控制面或原生 ABI resize，触发 CEF `WasResized`、Surface generation 更新并隐藏过期 popup。多 pass、模糊/遮罩、材质/渲染图插件 ABI 和第二图形后端未完成。
@@ -35,7 +35,7 @@
 - 服务就绪探针/重启策略、持久任务恢复和完整资源 owner 回收。事件总线已有每订阅者有界队列，满载丢弃最旧事件并可查询丢弃计数；共享缓冲已有受限宿主内二进制资源实现，但尚无原生选区/截图生产者或跨进程共享映射。
 - CEF renderer/GPU 重启、GPU lost、设备切换、尺寸连续变化和跨输出恢复。
 - 完整浏览器功能（书签、下载管理、历史记录 UI、站点权限/隐私控制及跨设备同步）；工作区当前只保存最后 URL/title 与活动选择，不保存完整页面导航栈。
-- 系统 IME/TSF、候选窗定位、应用内输入法插件、系统级下层应用输入抑制和完整文本编辑验收。
+- 透明非激活 HWND 的系统 IME/TSF 集成，以及跨布局、跨显示器和复杂编辑器的完整文本编辑验收。
 - popup/select 的 DOM 输入命中、跨源/动态 iframe 与 ShadowRoot 的端到端验收，以及独立窗口 Output 与覆盖层共用输入路由。
 
 ### 当前输入路由
@@ -48,14 +48,37 @@ WM_NCHITTEST
   -> capture: HTCLIENT + CEF 鼠标事件
   -> passthrough: HTTRANSPARENT
 
-WM_INPUT
-  -> OverlayWindow 队列
-  -> 主循环 drain
-  -> InputRouter（订阅、优先级快捷键、宿主内消费）
-  -> 未消费且 Page 聚焦：CEF key down/up + char
+未聚焦：WM_INPUT
+聚焦桌面 View：专用消息线程 WH_KEYBOARD_LL -> SPSC 入队后返回 1（不等待 WM_INPUT）
+  -> OverlayWindow 原始输入队列 / 捕获按键队列
+  -> 主循环 drain，按系统输入时间稳定合并
+  -> InputCoordinator（View/Page 目标、DOM 文本焦点、键盘状态）
+  -> InputRouter（订阅、优先级快捷键、TEXT_TARGET 输入法、宿主内消费）
+  -> IME 组合/上屏，或未消费事件回退到 CEF
 ```
 
-因此，当前原生插件能提供可显示页面、3D 场景、基础鼠标区域、输入订阅和宿主内快捷键消费；CEF 页面可接收聚焦后的基础键盘与字符事件。系统级按键抑制、TSF/IME、popup 和独立窗口 Output 的统一路由仍是后续项。
+2026-10-01 键盘捕获回归证据：重新构建 `overlay_host`，`overlay_keyboard_capture_tests`、`overlay_core_tests`、`overlay_manager_ui_tests` 全部通过。键盘测试使用实际 Win32 hook / Raw Input / `SendInput`，验证未聚焦时两个事件放行、聚焦时两个事件恰好入队一次且下游为零、文本标记、Shift/Ctrl/CapsLock、跨焦点的按键配对、原生焦点下释放修饰键和队列拒绝时放行。CEF 在测试中使用无浏览器实现，因此这个测试本身不代表文本上屏验收。
+
+同日另用独立临时数据根运行真实 CEF/Fyde：通过 `SendInput` 点击输入框并输入 `nihao`、空格，验证上屏“你好”；切 ASCII 后输入 `Ab` 得到“你好Ab”；点击同一 View 空白处后 F24 仍恰好投递一次且不修改文本，点击外部后 F24 不再进入该 Page。测试宿主已正常退出。完整跨布局/复杂编辑器验收仍待补充。
+
+2026-10-01 专用钩子线程与插件置顶补充验收：
+
+- `overlay_keyboard_capture_tests` 新增主线程停止泵消息 100ms 的回归，验证捕获线程仍完成两次入队、没有下游泄漏，恢复主线程后恰好消费两次。
+- `overlay_core_tests` 验证普通/焦点/topmost 层、同层 order/id、非交互和透明 View、取消声明及更新保留声明；透视 Camera 维持原规则。
+- 真实 CEF + D3D12 + DirectComposition：将 order=-9999、z=900 的绿色 topmost 页面盖在 order=5000 的焦点页面上，屏幕像素为绿色；取消 topmost 后为底层白色，再注册后恢复绿色。实际鼠标点击投递给绿色页面。
+- 真实 Fyde 候选窗口压在焦点页面和焦点边框之上，点击“你好”成功上屏，随后 ASCII/Shift 输入得到“你好Ab”；再次组合后候选 View id 改变且 topmost 保留。View 空白和外部点击路由回归也通过。证据：`build/input-topmost-runtime.txt`、`build/ime-topmost-verified.png`；测试使用独立临时数据根，不修改用户 Profile。
+
+2026-10-01 同时输入布尔命令补充验收：`overlay.commands.list` 报告 `overlay.input.shared.set` 的 `argumentType: "boolean"`；`get` 默认返回 `false`，对象参数 `{ "enabled": true }` 被拒绝且不改变状态。专用 Win32 下层测试窗口取得 OS 前台焦点后，`true` 状态下从 Overlay 点击到下层、再从下层点击回 Overlay，两次 F24 均同时进入下层窗口和 CEF View，DOM 输入框焦点保持。共享模式下再输入 `Ab`，Overlay 文本变为“你好Ab”，下层窗口同时收到键盘／系统输入法消息。回到 Overlay 后设置 `false`，下层不再收到按键；再次开启、点击下层再关闭，Overlay 焦点被清除，下层继续收键。`overlay_keyboard_capture_tests` 另覆盖开关、放行、保留焦点及恢复独占捕获；`overlay_core_tests` 覆盖通用命令层的 boolean 校验和类型发现。真实窗口记录：`build/input-shared-runtime.txt`。
+
+延迟探针 `overlay_keyboard_latency_probe` 使用生产 `KeyboardCaptureHook` 和生产 SPSC 队列，只注入 F24；每组 100 次，UI 每次人为停顿 50ms，独立下游观察线程持续泵消息。测量为 `SendInput` 开始至下游 hook 收到 keydown，捕获组改为至宿主队列入队；不是应用文本上屏延迟。结果保存于 `build/keyboard-latency-after.txt`：
+
+| 路径 | 平均 ms | P50 ms | P95 ms | 最大 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 无宿主钩子基线 | 0.242 | 0.224 | 0.369 | 0.454 |
+| 生产钩子关闭捕获、放行 | 0.329 | 0.286 | 0.530 | 1.714 |
+| 生产钩子开启捕获、入队 | 0.260 | 0.237 | 0.433 | 0.704 |
+
+此前主线程钩子的同类 50ms 停顿实验（20 次）平均为 46.196ms，无钩子基线 0.286ms。本次放行相对本次基线的平均差为 0.087ms；不同样本数的结果仅用于说明已移除 UI 停顿依赖，不作为所有机器的固定延迟保证。探针是手动构建/执行目标，不放入按延迟阈值判定的 CTest。
 
 本轮输入证据：`build_cef` Debug 重新构建了 `overlay_core_tests`、`overlay_host` 和示例插件；`ctest --test-dir build_cef -C Debug --output-on-failure` 通过。测试覆盖 InputRouter 的优先级、宿主内消费、焦点目标、Ctrl+K 快捷键状态机和注销。实际启动 `build_cef/overlay_host.exe` 后，CLI `overlay.input.status {}` 返回 `code=0`、`rawInputOnly=true`、`systemConsumption=false`，随后 `overlay.shutdown {}` 正常停止宿主。
 

@@ -37,6 +37,7 @@ bool CommandRegistry::unregister(RegistrationId registration) {
 
 CommandResult CommandRegistry::execute(const std::string& name, const std::string& arguments_json) const {
     CommandHandler handler;
+    uint32_t flags{};
     {
         std::shared_lock lock(mutex_);
         const auto it = std::find_if(entries_.begin(), entries_.end(),
@@ -45,7 +46,10 @@ CommandResult CommandRegistry::execute(const std::string& name, const std::strin
             return {OVL_NOT_FOUND, {}, "command not found: " + name};
         }
         handler = it->handler;
+        flags = it->description.flags;
     }
+    if ((flags & OVL_COMMAND_ARGUMENT_BOOL) && !nlohmann::json::parse(arguments_json, nullptr, false).is_boolean())
+        return {OVL_INVALID_ARGUMENT, {}, "command expects a JSON boolean: true or false"};
     try {
         return handler(arguments_json);
     } catch (const nlohmann::json::exception&) {

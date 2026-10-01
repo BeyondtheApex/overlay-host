@@ -112,7 +112,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                     {"category", role}, {"automatic", automatic || popup},
                     {"visible", view.visible}, {"bound", view.output != 0},
                     {"drawable", drawable}, {"opacity", view.opacity},
-                    {"interactive", view.interactive},
+                    {"interactive", view.interactive}, {"topmost", view.topmost},
                     {"canTransform", user_placement || browser_placement}, {"canHide", user_placement},
                     {"canUnpin", browser_placement},
                     {"canSetOpacity", page && !popup &&

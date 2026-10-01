@@ -28,6 +28,7 @@ public:
                        std::unordered_map<ovl_id, PopupSurface>& popup_surfaces);
 
     void install();
+    void raw_mouse_button(uint32_t flags, int screen_x, int screen_y);
 
 private:
     struct PointerCapture {

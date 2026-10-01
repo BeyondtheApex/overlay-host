@@ -1,6 +1,7 @@
 #include <overlay/plugin_pages.h>
 #include <overlay/plugin_resources.h>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <stdexcept>
 
@@ -18,14 +19,16 @@ PluginPages::PluginPages(ControlPlane& cp, CefRuntime& runtime, InputCoordinator
     ovl_id desktop, ovl_id camera, std::mutex& mutex, IdMap& views, IdMap& nodes,
     IdMap& surfaces, IdMap& reverse, Sizes& sizes, std::unordered_map<ovl_id, std::string>& owners,
     std::unordered_map<uint64_t, ovl_id>& tabs, std::mutex& ranges_mutex,
-    std::unordered_map<ovl_id, RECT>& ranges)
-    : control_plane(cp), cef(runtime), input_coordinator(input), desktop_output_id(desktop),
+    std::unordered_map<ovl_id, RECT>& ranges, ClipboardHistory& history)
+    : control_plane(cp), cef(runtime), input_coordinator(input), clipboard(history),
+      desktop_output_id(desktop),
       camera_node(camera), dom_regions_mutex(mutex), page_views(views), page_nodes(nodes),
       page_surfaces(surfaces), view_pages(reverse), page_sizes(sizes), page_owners(owners),
       tab_pages(tabs), ime_ranges_mutex(ranges_mutex), ime_ranges(ranges) {}
 
-void PluginPages::created(ovl_id page, bool background) {
+void PluginPages::created(ovl_id page, bool background, bool topmost) {
     states[page] = {background, background ? "auto" : "shown", !background, false, {}, false, 0};
+    states[page].topmost = topmost;
 }
 void PluginPages::removed(ovl_id page) {
     states.erase(page);
@@ -38,6 +41,11 @@ void PluginPages::removed(ovl_id page) {
         if (window) control_plane.execute("overlay.window.close", json{{"window", window}}.dump());
     }
 }
+void PluginPages::clipboard_changed() {
+    const auto event = json{{"method", "clipboard.changed"}}.dump();
+    for (const auto page : control_plane.plugins().input_method_pages())
+        cef.send_host_event(page, event);
+}
 bool PluginPages::background(ovl_id page) const {
     const auto it = states.find(page);
     return it != states.end() && it->second.background;
@@ -49,7 +57,7 @@ nlohmann::json PluginPages::describe(ovl_id page) const {
         const auto& state = found->second;
         result = {{"background", state.background}, {"policy", state.policy},
                   {"requested", state.requested}, {"ready", state.ready},
-                  {"opacity", state.opacity}, {"error", state.error}};
+                  {"opacity", state.opacity}, {"topmost", state.topmost}, {"error", state.error}};
     }
     for (const auto& [owner, config] : settings) {
         (void)owner;
@@ -94,7 +102,7 @@ void PluginPages::present(ovl_id page, bool requested) {
         page_views[page] = view;
         view_pages[view] = page;
         control_plane.scene().bind_view_output(view, target->output);
-        control_plane.scene().update_view(view, state.opacity, true, true);
+        control_plane.scene().update_view(view, state.opacity, true, true, state.topmost);
     }
 }
 
@@ -114,8 +122,14 @@ std::string PluginPages::host_call(ovl_id page, const std::string& owner, bool m
 }
 
 std::string PluginPages::ime_call(ovl_id page, const std::string& command, const json& value) {
-    if (command == "clipboard.read") return R"({"status":"unavailable","available":false,"items":[],"canDelete":false})";
-    if (command == "clipboard.paste" || command == "clipboard.delete") return "false";
+    if (command == "clipboard.read") return clipboard.list().dump();
+    if (command == "clipboard.paste" || command == "clipboard.delete") {
+        const auto id = value.at("id").get<std::string>();
+        int64_t number{};
+        const auto [end, code] = std::from_chars(id.data(), id.data() + id.size(), number);
+        if (code != std::errc{} || end != id.data() + id.size()) return "false";
+        return (command == "clipboard.paste" ? clipboard.restore(number) : clipboard.remove(number)) ? "true" : "false";
+    }
     const auto owner = page_owners.at(page);
     if (!control_plane.plugins().is_input_method_page(page)) throw std::runtime_error("command is unavailable for this page");
     auto& state = states.at(page);
@@ -395,21 +409,33 @@ void PluginPages::bind() {
         } catch (...) { return ovl_result{OVL_INVALID_ARGUMENT, {nullptr, 0}}; }
     });
     control_plane.plugins().set_clipboard_handlers(
-        [](const ovl_clipboard_history_request* request, ovl_clipboard_history_response* response) {
+        [this](const ovl_clipboard_history_request* request, ovl_clipboard_history_response* response) {
             if (!request || !response ||
                 response->size < offsetof(ovl_clipboard_history_response, items_json) + sizeof(response->items_json))
                 return ovl_result{OVL_INVALID_ARGUMENT, {"clipboard request is incomplete", 32}};
-            const std::string empty = R"({"available":false,"items":[],"canDelete":false})";
-            auto* data = new char[empty.size()];
-            std::copy(empty.begin(), empty.end(), data);
-            response->items_json = {data, static_cast<uint32_t>(empty.size())};
+            const std::string items = clipboard.list(request->max_items ? request->max_items : 100).dump();
+            auto* data = new char[items.size()];
+            std::copy(items.begin(), items.end(), data);
+            response->items_json = {data, static_cast<uint32_t>(items.size())};
             return ovl_result{OVL_OK, {nullptr, 0}};
         },
-        [](const ovl_clipboard_item_request*) {
-            return ovl_result{OVL_UNSUPPORTED, {"clipboard service is not available", 34}};
+        [this](const ovl_clipboard_item_request* request) {
+            if (!request || !request->item_id.data) return ovl_result{OVL_INVALID_ARGUMENT, {nullptr, 0}};
+            int64_t id{};
+            const auto [end, code] = std::from_chars(request->item_id.data,
+                request->item_id.data + request->item_id.size, id);
+            if (code != std::errc{} || end != request->item_id.data + request->item_id.size)
+                return ovl_result{OVL_INVALID_ARGUMENT, {nullptr, 0}};
+            return clipboard.restore(id) ? ovl_result{OVL_OK, {nullptr, 0}} : ovl_result{OVL_NOT_FOUND, {nullptr, 0}};
         },
-        [](const ovl_clipboard_item_request*) {
-            return ovl_result{OVL_UNSUPPORTED, {"clipboard service is not available", 34}};
+        [this](const ovl_clipboard_item_request* request) {
+            if (!request || !request->item_id.data) return ovl_result{OVL_INVALID_ARGUMENT, {nullptr, 0}};
+            int64_t id{};
+            const auto [end, code] = std::from_chars(request->item_id.data,
+                request->item_id.data + request->item_id.size, id);
+            if (code != std::errc{} || end != request->item_id.data + request->item_id.size)
+                return ovl_result{OVL_INVALID_ARGUMENT, {nullptr, 0}};
+            return clipboard.remove(id) ? ovl_result{OVL_OK, {nullptr, 0}} : ovl_result{OVL_NOT_FOUND, {nullptr, 0}};
         });
     control_plane.plugins().set_page_message_handler([this](ovl_id page, ovl_string message) {
         if (!message.data || message.size == 0) return ovl_result{OVL_INVALID_ARGUMENT, {"empty page message", 19}};
@@ -482,9 +508,10 @@ CommandResult PluginPages::update(const json& value) {
             return {OVL_INVALID_ARGUMENT, {}, "opacity must be between 0 and 1"};
         presentation.opacity = opacity;
         presentation.policy = policy;
+        presentation.topmost = value.value("topmost", presentation.topmost);
         present(id, presentation.requested);
         if (const auto found = page_views.find(id); found != page_views.end())
-            control_plane.scene().update_view(found->second, opacity, true, true);
+            control_plane.scene().update_view(found->second, opacity, true, true, presentation.topmost);
         position();
         return {OVL_OK, "{}", {}};
     }
@@ -530,7 +557,7 @@ CommandResult PluginPages::update(const json& value) {
             if (!visible) {
                 if (!control_plane.scene().update_node(node, transform, current_node->order, true) ||
                     !control_plane.scene().bind_view_output(view, 0) ||
-                    !control_plane.scene().update_view(view, opacity, interactive, false))
+                    !control_plane.scene().update_view(view, opacity, interactive, false, value.contains("topmost") ? std::optional<bool>(value.at("topmost").get<bool>()) : std::nullopt))
                     return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be hidden"};
                 return overlay::CommandResult{OVL_OK, "{}", {}};
             }
@@ -540,7 +567,7 @@ CommandResult PluginPages::update(const json& value) {
             if (!control_plane.scene().reparent_node(node, camera_node) ||
                 !control_plane.scene().update_node(node, transform, current_node->order, true) ||
                 !control_plane.scene().bind_view_output(view, desktop_output_id) ||
-                !control_plane.scene().update_view(view, opacity, interactive, true))
+                !control_plane.scene().update_view(view, opacity, interactive, true, value.contains("topmost") ? std::optional<bool>(value.at("topmost").get<bool>()) : std::nullopt))
                 return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be shown"};
             const auto width = static_cast<uint32_t>(std::max(1.0f,
                 std::hypot(transform.matrix[0], transform.matrix[1], transform.matrix[2])));
@@ -589,6 +616,7 @@ nlohmann::json PluginPages::list() const {
             {"shortcut", ime ? "Ctrl+Space" : ""},
             {"settingsUrl", configuration != settings.end() ? configuration->second.url : ""},
             {"opacity", view != scene.views.end() ? view->opacity : presentation.opacity},
+            {"topmost", view != scene.views.end() ? view->topmost : presentation.topmost},
             {"interactive", view != scene.views.end() && view->interactive},
             {"transform", node != scene.nodes.end() ? node->local_transform.matrix : Transform::identity().matrix}});
     }

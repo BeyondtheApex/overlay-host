@@ -34,8 +34,11 @@ struct Vertex {
 };
 
 struct DrawBatch {
+    ovl_id view{};
     ovl_id surface{};
     uint32_t first{};
+    uint32_t count{6};
+    uint32_t layer{};
 };
 
 constexpr uint32_t kVertexBufferSlotCount = 6;
@@ -63,6 +66,7 @@ VertexOutput vertexMain(VertexInput input) {
 }
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
+    if (input.uv.x < 0.0) return input.color;
     float4 sampleColor = sourceTexture.Sample(sourceSampler, input.uv);
     return float4(sampleColor.rgb * input.color.rgb * input.color.a,
                   sampleColor.a * input.color.a);
@@ -90,6 +94,82 @@ std::array<float, 4> transform(const Matrix& matrix, float x, float y, float z) 
         matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14],
         matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15],
     };
+}
+
+bool inverse(const Matrix& source, Matrix& inverse);
+
+std::vector<Vertex> focus_outline(const SceneSnapshot& scene, ovl_id camera_id, ovl_id output_id,
+                                  ovl_id view_id, uint32_t width, uint32_t height, bool force_front) {
+    if (!view_id || !width || !height) return {};
+    const auto camera = std::find_if(scene.cameras.begin(), scene.cameras.end(),
+        [camera_id](const Camera& item) { return item.id == camera_id; });
+    const auto view = std::find_if(scene.views.begin(), scene.views.end(),
+        [view_id](const View& item) { return item.id == view_id; });
+    if (camera == scene.cameras.end() || view == scene.views.end() ||
+        (output_id && view->output != output_id) || !view->visible || view->opacity <= 0.0f) return {};
+
+    std::unordered_map<ovl_id, const Node*> nodes;
+    for (const auto& node : scene.nodes) nodes.emplace(node.id, &node);
+    std::unordered_map<ovl_id, Matrix> worlds;
+    std::function<Matrix(ovl_id, uint32_t)> world = [&](ovl_id id, uint32_t depth) -> Matrix {
+        if (depth > 128) return Transform::identity().matrix;
+        if (const auto found = worlds.find(id); found != worlds.end()) return found->second;
+        const auto found = nodes.find(id);
+        if (found == nodes.end()) return Transform::identity().matrix;
+        Matrix result = found->second->local_transform.matrix;
+        if (found->second->parent) result = multiply(world(found->second->parent, depth + 1), result);
+        worlds.emplace(id, result);
+        return result;
+    };
+    for (ovl_id node_id = view->node; node_id;) {
+        const auto found = nodes.find(node_id);
+        if (found == nodes.end() || !found->second->visible) return {};
+        node_id = found->second->parent;
+    }
+    Matrix camera_inverse{};
+    if (!inverse(world(camera->node, 0), camera_inverse)) return {};
+    const Matrix view_projection = multiply(camera->projection_matrix(), camera_inverse);
+    const Matrix mvp = multiply(view_projection, world(view->node, 0));
+    constexpr float corners[4][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}};
+    std::array<std::array<float, 3>, 4> projected{};
+    for (size_t i = 0; i < projected.size(); ++i) {
+        const auto point = transform(mvp, corners[i][0], corners[i][1], 0.0f);
+        if (point[3] <= 1e-6f) return {};
+        projected[i] = {point[0] / point[3], point[1] / point[3], point[2] / point[3]};
+    }
+
+    constexpr float half_width_px = 2.0f;
+    constexpr float depth = 0.0001f;
+    constexpr float color[4] = {0.05f, 0.75f, 1.0f, 0.95f};
+    std::vector<Vertex> result;
+    result.reserve(24);
+    const auto emit = [&](float x, float y, float z) {
+        Vertex vertex{};
+        vertex.position[0] = x;
+        vertex.position[1] = y;
+        vertex.position[2] = force_front ? depth : z;
+        for (size_t channel = 0; channel < 4; ++channel) vertex.color[channel] = color[channel];
+        vertex.uv[0] = -1.0f;
+        vertex.uv[1] = -1.0f;
+        result.push_back(vertex);
+    };
+    for (size_t i = 0; i < projected.size(); ++i) {
+        const auto& a = projected[i];
+        const auto& b = projected[(i + 1) % projected.size()];
+        const float dx = (b[0] - a[0]) * static_cast<float>(width) * 0.5f;
+        const float dy = (a[1] - b[1]) * static_cast<float>(height) * 0.5f;
+        const float length = std::sqrt(dx * dx + dy * dy);
+        if (length < 1.0f) continue;
+        const float nx = -dy / length * half_width_px * 2.0f / static_cast<float>(width);
+        const float ny = dx / length * half_width_px * 2.0f / static_cast<float>(height);
+        const float ax0 = a[0] + nx, ay0 = a[1] + ny;
+        const float ax1 = a[0] - nx, ay1 = a[1] - ny;
+        const float bx0 = b[0] + nx, by0 = b[1] + ny;
+        const float bx1 = b[0] - nx, by1 = b[1] - ny;
+        emit(ax0, ay0, a[2]); emit(bx0, by0, b[2]); emit(bx1, by1, b[2]);
+        emit(ax0, ay0, a[2]); emit(bx1, by1, b[2]); emit(ax1, ay1, a[2]);
+    }
+    return result;
 }
 
 bool inverse(const Matrix& source, Matrix& inverse) {
@@ -125,6 +205,7 @@ struct RenderCore::Impl {
     ComPtr<IDevice> device;
     ComPtr<ICommandQueue> queue;
     ComPtr<IRenderPipeline> pipeline;
+    ComPtr<IRenderPipeline> overlay_pipeline;
     ComPtr<ISampler> sampler;
     ComPtr<IInputLayout> input_layout;
     struct VertexBufferSlot {
@@ -149,6 +230,7 @@ struct RenderCore::Impl {
     uint64_t cached_scene_generation{};
     ovl_id cached_camera{};
     ovl_id cached_output{};
+    ovl_id cached_focused_view{};
     std::vector<Vertex> cached_vertices;
     std::vector<DrawBatch> cached_batches;
 #if defined(_WIN32)
@@ -310,6 +392,12 @@ bool RenderCore::initialize(uint32_t width, uint32_t height, std::string* error,
             }
         }
 #endif
+        return false;
+    }
+    pipeline_desc.depthStencil.depthTestEnable = false;
+    pipeline_desc.depthStencil.depthWriteEnable = false;
+    if (SLANG_FAILED(impl_->device->createRenderPipeline(pipeline_desc, impl_->overlay_pipeline.writeRef()))) {
+        if (error) *error = "failed to create focused-view overlay pipeline";
         return false;
     }
     SamplerDesc sampler_desc{};
@@ -526,13 +614,15 @@ void RenderCore::release_surface(ovl_id surface) {
 #endif
 }
 
-bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id output_id, std::string* error) {
+bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id output_id,
+                        std::string* error, ovl_id focused_view) {
     if (!impl_->color || !impl_->pipeline) {
         if (error) *error = "renderer is not initialized";
         return false;
     }
     const bool rebuild_geometry = impl_->cached_scene_generation != scene.generation ||
-        impl_->cached_camera != camera_id || impl_->cached_output != output_id;
+        impl_->cached_camera != camera_id || impl_->cached_output != output_id ||
+        impl_->cached_focused_view != focused_view;
     if (rebuild_geometry) {
       const auto camera_it = std::find_if(scene.cameras.begin(), scene.cameras.end(),
           [camera_id](const Camera& camera) { return camera.id == camera_id; });
@@ -607,10 +697,26 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
             projected[index].uv[1] = 0.5f - corners[index][1];
         }
         if (!valid) continue;
-        impl_->cached_batches.push_back({view.surface, static_cast<uint32_t>(impl_->cached_vertices.size())});
         constexpr int indices[] = {0, 1, 2, 0, 2, 3};
+        impl_->cached_batches.push_back({view.id, view.surface,
+            static_cast<uint32_t>(impl_->cached_vertices.size()), 6,
+            view_layer(view, camera_it->projection, focused_view)});
         for (int index : indices) impl_->cached_vertices.push_back(projected[index]);
+        if (view.id == focused_view) {
+          std::vector<Vertex> outline = focus_outline(scene, camera_id, output_id, focused_view,
+              impl_->width, impl_->height, camera_it->projection == ProjectionKind::Orthographic);
+          if (!outline.empty()) {
+            const auto layer = view_layer(view, camera_it->projection, focused_view);
+            impl_->cached_batches.push_back({focused_view, 0,
+                static_cast<uint32_t>(impl_->cached_vertices.size()),
+                static_cast<uint32_t>(outline.size()), layer});
+            impl_->cached_vertices.insert(impl_->cached_vertices.end(), outline.begin(), outline.end());
+          }
+        }
       }
+      std::stable_sort(impl_->cached_batches.begin(), impl_->cached_batches.end(),
+          [](const DrawBatch& left, const DrawBatch& right) { return left.layer < right.layer; });
+      impl_->cached_focused_view = focused_view;
       impl_->cached_scene_generation = scene.generation;
       impl_->cached_camera = camera_id;
       impl_->cached_output = output_id;
@@ -677,7 +783,6 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
     pass_desc.depthStencilAttachment = &depth_attachment;
     ComPtr<ICommandEncoder> encoder = impl_->queue->createCommandEncoder();
     IRenderPassEncoder* pass = encoder->beginRenderPass(pass_desc);
-    ShaderCursor shader_cursor(pass->bindPipeline(impl_->pipeline));
     RenderState state{};
     state.viewports[0] = Viewport::fromSize(static_cast<float>(impl_->width), static_cast<float>(impl_->height));
     state.viewportCount = 1;
@@ -689,19 +794,25 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
     }
     pass->setRenderState(state);
     for (const DrawBatch& batch : batches) {
-        ComPtr<ITexture> texture;
-        if (auto found = impl_->surface_textures.find(batch.surface); found != impl_->surface_textures.end()) {
-            texture = found->second;
+        ShaderCursor shader_cursor(pass->bindPipeline(batch.layer ? impl_->overlay_pipeline : impl_->pipeline));
+        if (batch.surface) {
+            ComPtr<ITexture> texture;
+            if (auto found = impl_->surface_textures.find(batch.surface); found != impl_->surface_textures.end()) {
+                texture = found->second;
+            } else {
+                // A surface can be created before its first producer frame arrives. Keep
+                // the output transparent until an application-owned texture is ready.
+                continue;
+            }
+            shader_cursor["sourceTexture"].setBinding(Binding(texture));
+            shader_cursor["sourceSampler"].setBinding(Binding(impl_->sampler));
         } else {
-            // A surface can be created before its first producer frame arrives. Keep
-            // the output transparent until an application-owned texture is ready.
-            continue;
+            shader_cursor["sourceTexture"].setBinding(Binding(impl_->color));
+            shader_cursor["sourceSampler"].setBinding(Binding(impl_->sampler));
         }
-        shader_cursor["sourceTexture"].setBinding(Binding(texture));
-        shader_cursor["sourceSampler"].setBinding(Binding(impl_->sampler));
         state.vertexBuffers[0].offset = static_cast<Offset>(batch.first) * sizeof(Vertex);
         pass->setRenderState(state);
-        pass->draw(DrawArguments{6});
+        pass->draw(DrawArguments{batch.count});
     }
     pass->end();
     ComPtr<ICommandBuffer> command_buffer = encoder->finish();

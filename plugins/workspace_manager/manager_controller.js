@@ -9,7 +9,8 @@
     const [scripts, setScripts] = useState([]);
     const [nativePlugins, setNativePlugins] = useState([]);
     const [settings, setSettings] = useState({maxFrameRate: 60, excludeFromCapture: false,
-      searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30, pluginIdleMinutes: 30});
+      searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30, pluginIdleMinutes: 30,
+      clipboardRetentionDays: 7});
     const [profiles, setProfiles] = useState({profiles: []});
     const [history, setHistory] = useState([]);
     const [downloads, setDownloads] = useState([]);
@@ -194,20 +195,24 @@
       const tabIdleMinutes = Number(settings.tabIdleMinutes);
       const tabArchiveDays = Number(settings.tabArchiveDays);
       const pluginIdleMinutes = Number(settings.pluginIdleMinutes);
+      const clipboardRetentionDays = Number(settings.clipboardRetentionDays);
       if (!Number.isInteger(tabIdleMinutes) || tabIdleMinutes < 1 || tabIdleMinutes > 10080)
         throw new Error('Idle unload time must be between 1 and 10080 minutes.');
       if (!Number.isInteger(tabArchiveDays) || tabArchiveDays < 1 || tabArchiveDays > 3650)
         throw new Error('Archive time must be between 1 and 3650 days.');
       if (!Number.isInteger(pluginIdleMinutes) || pluginIdleMinutes < 1 || pluginIdleMinutes > 10080)
         throw new Error('Plugin idle time must be between 1 and 10080 minutes.');
+      if (!Number.isInteger(clipboardRetentionDays) || clipboardRetentionDays < 1 || clipboardRetentionDays > 3650)
+        throw new Error('Clipboard history must be retained for 1 to 3650 days.');
       const next = await api.updateSettings({
         maxFrameRate,
         excludeFromCapture: Boolean(settings.excludeFromCapture),
-        searchUrl: settings.searchUrl, tabIdleMinutes, tabArchiveDays, pluginIdleMinutes,
+        searchUrl: settings.searchUrl, tabIdleMinutes, tabArchiveDays, pluginIdleMinutes, clipboardRetentionDays,
         downloadDirectory: settings.downloadDirectory || ''
       });
       setSettings(next || {maxFrameRate, excludeFromCapture: Boolean(settings.excludeFromCapture), searchUrl: settings.searchUrl,
-        tabIdleMinutes, tabArchiveDays, pluginIdleMinutes, downloadDirectory: settings.downloadDirectory || ''});
+        tabIdleMinutes, tabArchiveDays, pluginIdleMinutes, clipboardRetentionDays,
+        downloadDirectory: settings.downloadDirectory || ''});
     }), [api, run, settings]);
 
     return {

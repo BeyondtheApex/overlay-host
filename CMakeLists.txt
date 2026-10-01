@@ -104,6 +104,7 @@ if(WIN32)
         src/platform/win32/single_instance.cpp
         src/platform/win32/host_paths.cpp
         src/platform/win32/overlay_window.cpp
+        src/platform/win32/keyboard_capture_hook.cpp
         src/platform/win32/surface_window.cpp
         src/platform/win32/window_capture_protection.cpp
         src/platform/win32/direct_composition_output.cpp
@@ -127,6 +128,7 @@ if(OVERLAY_BUILD_HOST)
         src/host/input_coordinator.cpp
         src/host/native_output_manager.cpp
         src/host/runtime_settings.cpp
+        src/host/clipboard_history.cpp
         src/host/control_server.cpp
     )
     target_include_directories(overlay_host PRIVATE include)
@@ -155,7 +157,7 @@ if(OVERLAY_BUILD_HOST)
         target_compile_options(overlay_host PRIVATE /EHsc)
         target_compile_definitions(overlay_host PRIVATE _HAS_EXCEPTIONS=1 NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(overlay_host PRIVATE "${CEF_LIB_RELEASE}")
-        target_link_libraries(overlay_host PRIVATE delayimp crypt32 wintrust)
+        target_link_libraries(overlay_host PRIVATE delayimp crypt32 wintrust gdi32)
         set_target_properties(overlay_host PROPERTIES WIN32_EXECUTABLE TRUE)
         add_custom_command(TARGET overlay_host POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:overlay_sample_plugin>" "$<TARGET_FILE_DIR:overlay_host>/overlay_sample_plugin.dll"
@@ -255,6 +257,25 @@ if(OVERLAY_BUILD_TESTS)
     endif()
     add_test(NAME overlay_storage_tests COMMAND overlay_storage_tests)
     set_tests_properties(overlay_storage_tests PROPERTIES TIMEOUT 30)
+    if(WIN32 AND OVERLAY_BUILD_HOST)
+        add_executable(overlay_keyboard_capture_tests tests/keyboard_capture_tests.cpp
+            src/host/input_coordinator.cpp src/host/cef_input_adapter.cpp src/host/cef_runtime.cpp)
+        target_link_libraries(overlay_keyboard_capture_tests PRIVATE overlay_core)
+        target_compile_definitions(overlay_keyboard_capture_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_options(overlay_keyboard_capture_tests PRIVATE /EHsc)
+        add_test(NAME overlay_keyboard_capture_tests COMMAND overlay_keyboard_capture_tests)
+        set_tests_properties(overlay_keyboard_capture_tests PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(overlay_keyboard_latency_probe tests/keyboard_hook_latency.cpp)
+        target_link_libraries(overlay_keyboard_latency_probe PRIVATE overlay_core)
+        target_compile_definitions(overlay_keyboard_latency_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_options(overlay_keyboard_latency_probe PRIVATE /EHsc)
+        add_executable(overlay_clipboard_tests tests/clipboard_tests.cpp src/host/clipboard_history.cpp)
+        target_link_libraries(overlay_clipboard_tests PRIVATE overlay_core gdi32)
+        target_compile_definitions(overlay_clipboard_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_options(overlay_clipboard_tests PRIVATE /EHsc)
+        add_test(NAME overlay_clipboard_tests COMMAND overlay_clipboard_tests)
+        set_tests_properties(overlay_clipboard_tests PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+    endif()
     find_program(OVERLAY_NODE_EXECUTABLE NAMES node)
     if(OVERLAY_NODE_EXECUTABLE)
         add_test(NAME overlay_manager_ui_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/manager_ui_tests.cjs")

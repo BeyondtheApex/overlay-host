@@ -43,12 +43,19 @@ struct View {
     bool interactive{true};
     bool visible{true};
     ovl_id output{};
+    bool topmost{};
 };
 
 enum class ProjectionKind : uint32_t {
     Perspective = 0,
     Orthographic = 1
 };
+
+// Shared by rendering and picking; perspective keeps its existing spatial rules.
+constexpr uint32_t view_layer(const View& view, ProjectionKind projection, ovl_id focused_view) {
+    if (projection != ProjectionKind::Orthographic) return 0;
+    return view.topmost ? 2 : view.id == focused_view ? 1 : 0;
+}
 
 struct Camera {
     ovl_id id{};
@@ -116,7 +123,8 @@ public:
     bool update_node(ovl_id id, const Transform& transform, int32_t order, bool visible);
     bool apply_node_updates(const std::vector<NodeUpdate>& updates);
     bool reparent_node(ovl_id id, ovl_id parent);
-    bool update_view(ovl_id id, float opacity, bool interactive, bool visible = true);
+    bool update_view(ovl_id id, float opacity, bool interactive, bool visible = true,
+                     std::optional<bool> topmost = std::nullopt);
     bool update_camera(ovl_id id, ProjectionKind projection, float vertical_fov_radians,
                        float orthographic_height, float aspect_ratio,
                        float near_plane, float far_plane);
@@ -129,7 +137,8 @@ public:
     SceneSnapshot snapshot() const;
     std::optional<PickResult> pick(ovl_id camera, float x, float y,
                                    uint32_t viewport_width, uint32_t viewport_height,
-                                   ovl_id output = 0, ovl_id skip_view = 0) const;
+                                   ovl_id output = 0, ovl_id skip_view = 0,
+                                   ovl_id preferred_view = 0) const;
     std::string to_json() const;
 
 private:

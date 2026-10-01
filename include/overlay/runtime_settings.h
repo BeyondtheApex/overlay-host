@@ -18,6 +18,7 @@ public:
         uint32_t tab_idle_minutes{30};
         uint32_t tab_archive_days{30};
         uint32_t plugin_idle_minutes{30};
+        uint32_t clipboard_retention_days{7};
         std::string download_directory;
     };
 

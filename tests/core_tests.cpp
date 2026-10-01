@@ -165,6 +165,64 @@ int main() {
     const auto invalid_destroy = control.execute("overlay.scene.destroy", R"({"id":999999})");
     assert(invalid_destroy.code == OVL_INVALID_ARGUMENT);
     {
+        overlay::ControlPlane typed;
+        int calls = 0;
+        const auto registered = typed.commands().register_command(
+            {"test.boolean", "Accept a JSON boolean", OVL_COMMAND_ARGUMENT_BOOL},
+            [&calls](const std::string& arguments) {
+                ++calls;
+                return overlay::CommandResult{OVL_OK, arguments, {}};
+            }, 0);
+        assert(registered);
+        assert(typed.execute("test.boolean", "true").json == "true");
+        assert(typed.execute("test.boolean", "false").json == "false");
+        assert(typed.execute("test.boolean", R"({"enabled":true})").code == OVL_INVALID_ARGUMENT);
+        assert(typed.execute("test.boolean", "1").code == OVL_INVALID_ARGUMENT);
+        assert(calls == 2);
+        const auto commands = nlohmann::json::parse(typed.execute("overlay.commands.list", "{}").json);
+        assert(std::any_of(commands.begin(), commands.end(), [](const auto& item) {
+            return item.at("name") == "test.boolean" && item.at("argumentType") == "boolean";
+        }));
+    }
+    {
+        overlay::ControlPlane layers;
+        auto& scene = layers.scene();
+        const auto camera_node = scene.create_node(0);
+        const auto camera = scene.create_camera(camera_node, overlay::ProjectionKind::Orthographic, 1.0f);
+        const auto surface = scene.create_surface("layer-test", 100, 100);
+        const auto a_node = scene.create_node(0), b_node = scene.create_node(0), c_node = scene.create_node(0);
+        const auto a = scene.create_view(a_node, surface), b = scene.create_view(b_node, surface), c = scene.create_view(c_node, surface);
+        auto transform = overlay::Transform::identity(); transform.matrix[14] = 10;
+        assert(scene.update_node(a_node, transform, 100, true));
+        transform.matrix[14] = 20;
+        assert(scene.update_node(b_node, transform, -100, true));
+        assert(scene.update_node(c_node, transform, -100, true));
+        assert(scene.update_view(c, 1, true, false));
+        auto pick = [&](ovl_id focus) { return scene.pick(camera, 50, 50, 100, 100, 0, 0, focus)->view; };
+        assert(pick(0) == a);
+        assert(pick(b) == b);
+        assert(scene.update_view(b, 1, true, true, true));
+        assert(pick(a) == b); // explicit topmost outranks focused view and node order/depth
+        assert(scene.update_view(b, .5f, true));
+        assert(pick(a) == b); // ordinary updates preserve the topmost declaration
+        assert(scene.update_view(c, 1, true, true, true));
+        assert(pick(b) == c); // same topmost layer uses order/id, not focus
+        assert(scene.update_view(c, 0, true));
+        assert(pick(a) == b);
+        assert(scene.update_view(b, 1, false));
+        assert(pick(a) == a); // noninteractive topmost does not take pointer input
+        assert(scene.update_view(b, 1, true));
+        assert(scene.update_camera(camera, overlay::ProjectionKind::Perspective, 1, 10, 1, .01f, 1000));
+        assert(pick(b) == a); // topmost/focus promotion is orthographic only
+        assert(scene.update_camera(camera, overlay::ProjectionKind::Orthographic, 1, 10, 1, .01f, 1000));
+        assert(layers.execute("overlay.scene.view.update", nlohmann::json{{"id", b}, {"topmost", false}}.dump()).code == OVL_OK);
+        assert(pick(a) == a);
+        const auto state = nlohmann::json::parse(scene.to_json());
+        assert(std::any_of(state["views"].begin(), state["views"].end(), [b](const auto& v) {
+            return v.at("id") == b && !v.at("topmost").template get<bool>();
+        }));
+    }
+    {
         overlay::ControlPlane tree;
         const auto root = tree.scene().create_node(0, "root");
         const auto child = tree.scene().create_node(root, "child");
@@ -205,12 +263,16 @@ int main() {
         focus.activate_overlay(desktop);
         assert(!focus.is_native_active(10, 12));
         assert(focus.snapshot().active == desktop);
+        focus.clear_overlay();
+        assert(focus.snapshot().active == native);
+        assert(!focus.page_text_focused(12));
+        focus.activate_overlay(desktop);
         focus.native_window_lost_focus(10);
         assert(focus.snapshot().active == desktop);
         focus.remove_page(12);
         assert(!focus.snapshot().active);
         assert(!focus.page_text_focused(12));
-        assert(transitions.size() == 3);
+        assert(transitions.size() == 5);
     }
     {
         overlay::ControlPlane operations;

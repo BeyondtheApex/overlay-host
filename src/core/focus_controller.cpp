@@ -28,6 +28,7 @@ void FocusController::activate_native(InputTarget target) {
     {
         std::lock_guard lock(mutex_);
         previous = effective_locked();
+        if (overlay_) page_text_focus_[overlay_->page] = false;
         native_ = target;
         overlay_.reset();
         next = effective_locked();
@@ -43,7 +44,24 @@ void FocusController::activate_overlay(InputTarget target) {
     {
         std::lock_guard lock(mutex_);
         previous = effective_locked();
+        if (overlay_ && overlay_->page != target.page) page_text_focus_[overlay_->page] = false;
+        if (native_ && native_->page != target.page) page_text_focus_[native_->page] = false;
         overlay_ = target;
+        next = effective_locked();
+        if (previous != next) ++generation_;
+    }
+    transition(std::move(previous), std::move(next));
+}
+
+void FocusController::clear_overlay() {
+    std::optional<InputTarget> previous;
+    std::optional<InputTarget> next;
+    {
+        std::lock_guard lock(mutex_);
+        if (!overlay_) return;
+        previous = effective_locked();
+        page_text_focus_[overlay_->page] = false;
+        overlay_.reset();
         next = effective_locked();
         if (previous != next) ++generation_;
     }

@@ -38,6 +38,7 @@ public:
     void set_transition_handler(Transition handler);
     void activate_native(InputTarget target);
     void activate_overlay(InputTarget target);
+    void clear_overlay();
     void native_window_lost_focus(ovl_id output);
     void remove_page(ovl_id page);
     void set_page_text_focus(ovl_id page, bool focused);
