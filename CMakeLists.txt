@@ -81,12 +81,15 @@ add_library(overlay_core STATIC
     src/core/event_bus.cpp
     src/core/focus_controller.cpp
     src/core/input_router.cpp
+    src/core/hotkey_manager.cpp
     src/core/shared_buffer_manager.cpp
     src/core/workspace_store.cpp
     src/core/operation_manager.cpp
     src/core/service_manager.cpp
     src/core/plugin_catalog.cpp
     src/core/script_plugin_manager.cpp
+    src/core/transform_json.cpp
+    src/core/base64.cpp
     src/core/scene.cpp
     src/core/plugin_manager.cpp
     src/core/control_plane.cpp
@@ -122,10 +125,20 @@ if(OVERLAY_BUILD_HOST)
         src/host/plugin_pages.cpp
         src/host/runtime_inventory.cpp
         src/host/browser_workspace_controller.cpp
+        src/host/builtin_plugins.cpp
         src/host/cef_scene_state.cpp
         src/host/cef_input_adapter.cpp
         src/host/desktop_input_bridge.cpp
         src/host/input_coordinator.cpp
+        src/host/focus_commands.cpp
+        src/host/view_commands.cpp
+        src/host/host_defaults.cpp
+        src/host/view_frames.cpp
+        src/host/host_loop.cpp
+        src/host/host_catalog.cpp
+        src/host/page_backend.cpp
+        src/host/settings_commands.cpp
+        src/host/input_commands.cpp
         src/host/native_output_manager.cpp
         src/host/runtime_settings.cpp
         src/host/clipboard_history.cpp
@@ -165,6 +178,8 @@ if(OVERLAY_BUILD_HOST)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/script/plugin_runner.mjs" "$<TARGET_FILE_DIR:overlay_host>/plugin_runner.mjs"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/script_sample" "$<TARGET_FILE_DIR:overlay_host>/script_sample"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/workspace_manager" "$<TARGET_FILE_DIR:overlay_host>/workspace_manager"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/view_switcher" "$<TARGET_FILE_DIR:overlay_host>/view_switcher"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/view_editor" "$<TARGET_FILE_DIR:overlay_host>/view_editor"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/libcef.dll" "$<TARGET_FILE_DIR:overlay_host>/libcef.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/chrome_elf.dll" "$<TARGET_FILE_DIR:overlay_host>/chrome_elf.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_RESOURCE_DIR}/icudtl.dat" "$<TARGET_FILE_DIR:overlay_host>/icudtl.dat"
@@ -258,6 +273,8 @@ if(OVERLAY_BUILD_TESTS)
     add_test(NAME overlay_storage_tests COMMAND overlay_storage_tests)
     set_tests_properties(overlay_storage_tests PROPERTIES TIMEOUT 30)
     if(WIN32 AND OVERLAY_BUILD_HOST)
+        add_executable(overlay_input_injector tests/win32_keys.cpp)
+        target_link_libraries(overlay_input_injector PRIVATE user32)
         add_executable(overlay_keyboard_capture_tests tests/keyboard_capture_tests.cpp
             src/host/input_coordinator.cpp src/host/cef_input_adapter.cpp src/host/cef_runtime.cpp)
         target_link_libraries(overlay_keyboard_capture_tests PRIVATE overlay_core)
@@ -278,6 +295,9 @@ if(OVERLAY_BUILD_TESTS)
     endif()
     find_program(OVERLAY_NODE_EXECUTABLE NAMES node)
     if(OVERLAY_NODE_EXECUTABLE)
+        add_test(NAME overlay_view_editor_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/view_editor_tests.mjs")
+        add_test(NAME overlay_view_switcher_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/view_switcher_tests.mjs")
+        add_test(NAME overlay_dom_bridge_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/dom_bridge_tests.cjs")
         add_test(NAME overlay_manager_ui_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/manager_ui_tests.cjs")
         set_tests_properties(overlay_manager_ui_tests PROPERTIES TIMEOUT 30)
     endif()

@@ -3,6 +3,7 @@
 #include <overlay/abi.h>
 
 #include <array>
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <shared_mutex>
@@ -44,6 +45,8 @@ struct View {
     bool visible{true};
     ovl_id output{};
     bool topmost{};
+    // Auxiliary presentation (e.g. CEF popup) shares its owner's stacking group.
+    ovl_id overlay_parent{};
 };
 
 enum class ProjectionKind : uint32_t {
@@ -55,6 +58,16 @@ enum class ProjectionKind : uint32_t {
 constexpr uint32_t view_layer(const View& view, ProjectionKind projection, ovl_id focused_view) {
     if (projection != ProjectionKind::Orthographic) return 0;
     return view.topmost ? 2 : view.id == focused_view ? 1 : 0;
+}
+
+using ViewStack = std::array<int64_t, 4>;
+inline ViewStack view_stack(const View& view, const View* owner, int32_t order, int32_t owner_order,
+                           ProjectionKind projection, ovl_id focused_view) {
+    const auto layer = view_layer(view, projection, focused_view);
+    if (owner && projection == ProjectionKind::Orthographic)
+        return {std::max(layer, view_layer(*owner, projection, focused_view)), owner_order,
+                static_cast<int64_t>(owner->id), static_cast<int64_t>(view.id)};
+    return {layer, order, static_cast<int64_t>(view.id), 0};
 }
 
 struct Camera {
@@ -109,6 +122,7 @@ struct NodeUpdate {
 
 class Scene final {
 public:
+    bool set_view_overlay_parent(ovl_id view, ovl_id parent);
     Scene();
 
     uint64_t generation() const;

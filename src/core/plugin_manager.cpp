@@ -232,6 +232,16 @@ bool PluginManager::set_input_method_page_ready(ovl_id page, bool ready) {
         (void)id;
         if (instance && instance->input_method_page == page) {
             instance->input_method_ready->store(ready);
+            if (ready && active_input_method_page_.load() == 0) active_input_method_page_.store(page);
+            else if (!ready && active_input_method_page_.load() == page) {
+                ovl_id fallback = 0;
+                for (const auto& [other_id, other] : instances_) {
+                    (void)other_id;
+                    if (other && other->input_method_page != page && other->input_method_ready->load() &&
+                        (!fallback || other->input_method_page < fallback)) fallback = other->input_method_page;
+                }
+                active_input_method_page_.store(fallback);
+            }
             return true;
         }
     }
@@ -245,7 +255,20 @@ std::vector<ovl_id> PluginManager::input_method_pages() const {
         (void)id;
         if (instance && instance->input_method_page) pages.push_back(instance->input_method_page);
     }
+    std::sort(pages.begin(), pages.end());
     return pages;
+}
+
+bool PluginManager::select_input_method_page(ovl_id page) {
+    std::lock_guard lock(mutex_);
+    for (const auto& [id, instance] : instances_) {
+        (void)id;
+        if (instance && instance->input_method_page == page && instance->input_method_ready->load()) {
+            active_input_method_page_.store(page);
+            return true;
+        }
+    }
+    return false;
 }
 
 void PluginManager::set_input_text_handler(InputTextHandler handler) {
@@ -440,6 +463,7 @@ bool PluginManager::load(const std::filesystem::path& package_root,
         instance->command_stop.request_stop();
         instance->callback_gate->close_and_wait();
         if (instance->stop) instance->stop(instance->state);
+        if (registration_cleanup_) registration_cleanup_(instance->id);
         // A plugin may have created a Page before reporting initialization
         // failure.  The normal stop path owns those Pages, so perform the
         // same cleanup here before the library is released.  Otherwise the
@@ -510,6 +534,15 @@ bool PluginManager::stop(const std::string& id, std::string* error) {
         }
         instance = std::move(it->second);
         instances_.erase(it);
+        if (active_input_method_page_.load() == instance->input_method_page) {
+            ovl_id fallback = 0;
+            for (const auto& [other_id, other] : instances_) {
+                (void)other_id;
+                if (other && other->input_method_page && other->input_method_ready->load() &&
+                    (!fallback || other->input_method_page < fallback)) fallback = other->input_method_page;
+            }
+            active_input_method_page_.store(fallback);
+        }
     }
 
     // Reject copied registry callbacks before unloading this library.
@@ -517,6 +550,7 @@ bool PluginManager::stop(const std::string& id, std::string* error) {
     instance->command_stop.request_stop();
     instance->callback_gate->close_and_wait();
     if (instance->stop) instance->stop(instance->state);
+    if (registration_cleanup_) registration_cleanup_(instance->id);
     std::vector<ovl_plugin_registration> registrations;
     {
         std::lock_guard lock(instance->registrations_mutex);
@@ -615,7 +649,7 @@ ovl_result OVL_ABI_CALL PluginManager::register_command(
     std::lock_guard registration_lock(instance->registrations_mutex);
     if (!instance->callback_gate->is_accepting()) return result(OVL_BUSY, "plugin is stopping");
     const auto command_id = instance->manager->commands_.register_command(
-        CommandDescription{name, to_string(description->summary), description->flags},
+        CommandDescription{name, to_string(description->summary), description->flags, instance->id},
         [handler, plugin_state, gate = instance->callback_gate](const std::string& arguments) {
             CallbackLease lease(gate);
             if (!lease) return CommandResult{OVL_BUSY, {}, "plugin is stopping"};
@@ -665,6 +699,8 @@ ovl_result OVL_ABI_CALL PluginManager::unregister(const ovl_host_api* api, ovl_p
             if (instance->input_method_page == input_record->input_method_page) {
                 instance->input_method_ready->store(false);
                 instance->input_method_page = 0;
+                if (instance->manager->active_input_method_page_.load() == input_record->input_method_page)
+                    instance->manager->active_input_method_page_.store(0);
             }
         }
     }
@@ -786,6 +822,8 @@ ovl_result OVL_ABI_CALL PluginManager::destroy_page(
         if (instance->input_method_page == page.page) {
             instance->input_method_ready->store(false);
             instance->input_method_page = 0;
+            if (instance->manager->active_input_method_page_.load() == page.page)
+                instance->manager->active_input_method_page_.store(0);
         }
     }
     return destroyed;
@@ -981,11 +1019,13 @@ ovl_result register_input_common(const ovl_host_api* api, const Request* request
                     static_cast<const InputRegistrationRecord*>(record)->input_method;
             })) return result(OVL_ALREADY_EXISTS, "input method is already registered");
     const InputRouter::RegistrationId id = register_callback(
-        [handler, plugin_state, gate = instance->callback_gate, ready, input_method](const RoutedInputEvent& source) {
+        [handler, plugin_state, gate = instance->callback_gate, ready, input_method,
+         manager = instance->manager, input_method_page](const RoutedInputEvent& source) {
             CallbackLease lease(gate);
             if (!lease) return false;
             // Native windows already receive composition from the OS IME.
-            if (input_method && (!ready->load() || source.domain != OVL_INPUT_DOMAIN_DESKTOP_OVERLAY)) return false;
+            if (input_method && (!ready->load() || source.domain != OVL_INPUT_DOMAIN_DESKTOP_OVERLAY ||
+                manager->active_input_method_page() != input_method_page)) return false;
             const ovl_input_event event = to_abi_input(source);
             uint32_t handled = 0;
             const ovl_result called = handler(plugin_state, &event, &handled);
@@ -1011,6 +1051,8 @@ ovl_result register_input_common(const ovl_host_api* api, const Request* request
 ovl_result OVL_ABI_CALL PluginManager::register_input(
     const ovl_host_api* api, const ovl_input_subscription_request* request,
     ovl_plugin_registration* registration) {
+    if (request && (request->event_mask & input_kind_mask(RoutedInputKind::Keyboard)))
+        return result(OVL_UNSUPPORTED, "keyboard input is routed by the host; register commands and default bindings");
     return register_input_common(api, request, registration, [request, api](InputRouter::Handler handler) {
         auto* instance = instance_from(api);
         return instance->manager->input_.subscribe(request->event_mask, request->priority,
@@ -1021,14 +1063,8 @@ ovl_result OVL_ABI_CALL PluginManager::register_input(
 ovl_result OVL_ABI_CALL PluginManager::register_hotkey(
     const ovl_host_api* api, const ovl_hotkey_registration_request* request,
     ovl_plugin_registration* registration) {
-    auto* instance = instance_from(api);
-    if (instance && request && instance->manager->input_.has_hotkey_conflict(request->virtual_key,
-        request->modifiers, request->priority)) return result(OVL_ALREADY_EXISTS, "hotkey conflicts with an existing registration");
-    return register_input_common(api, request, registration, [request, api](InputRouter::Handler handler) {
-        auto* instance = instance_from(api);
-        return instance->manager->input_.register_hotkey(request->virtual_key, request->modifiers,
-            request->priority, request->consume != 0, std::move(handler));
-    });
+    (void)api; (void)request; (void)registration;
+    return result(OVL_UNSUPPORTED, "hotkeys are host-managed; register a command and a default binding");
 }
 
 ovl_result OVL_ABI_CALL PluginManager::set_input_focus(

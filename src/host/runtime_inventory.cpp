@@ -13,11 +13,12 @@ using json = nlohmann::json;
 void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPages& presentations,
     const std::unordered_map<ovl_id, std::string>& page_owners,
     const std::unordered_map<uint64_t, ovl_id>& tab_pages,
+    const std::unordered_map<ovl_id, ovl_id>& page_views,
     const std::unordered_map<ovl_id, ovl_id>& surface_pages,
     const std::unordered_map<ovl_id, ovl_id>& view_pages) {
     control.commands().register_command(
         {"overlay.runtime.inventory", "List live Pages, real Views and managed runtime owners", 0},
-        [&control, &cef, &presentations, &page_owners, &tab_pages, &surface_pages, &view_pages](const std::string&) {
+        [&control, &cef, &presentations, &page_owners, &tab_pages, &page_views, &surface_pages, &view_pages](const std::string&) {
             const auto scene = control.scene().snapshot();
             const auto cef_pages = cef.list_pages();
             const auto native_plugins = control.plugins().runtime_info();
@@ -41,13 +42,13 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                     plugin == "workspace-manager" ? "host" :
                     !plugin.empty() ? "plugin" : owner != page_owners.end() ? "independent" : "unassigned";
                 categories[id] = category;
-                json page_views = json::array();
+                json presented_views = json::array();
                 for (const auto& view : scene.views) {
                     const auto source = surface_pages.find(view.surface);
                     const auto direct = view_pages.find(view.id);
                     const ovl_id view_page = direct != view_pages.end() ? direct->second :
                         source != surface_pages.end() ? source->second : 0;
-                    if (view_page == id) page_views.push_back(view.id);
+                    if (view_page == id) presented_views.push_back(view.id);
                 }
                 const bool managed_independent = category == "independent" &&
                     control.execute("overlay.page.scene", json{{"page", id}}.dump()).code == OVL_OK;
@@ -56,7 +57,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                     {"tab", tab == tabs_by_page.end() ? 0 : tab->second},
                     {"runtime", status.closing ? "closing" : status.renderer_crashed ? "crashed" :
                         !status.browser_created || status.loading ? "loading" : "running"},
-                    {"viewIds", std::move(page_views)}, {"presentation", presentation},
+                    {"viewIds", std::move(presented_views)}, {"presentation", presentation},
                     {"canClose", managed_independent}});
             }
             std::sort(pages.begin(), pages.end(), [](const json& a, const json& b) {
@@ -98,25 +99,36 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                     parent = ancestor == scene.nodes.end() ? 0 : ancestor->parent;
                 }
                 const bool automatic = page && presentations.background(page);
-                const bool popup = node != scene.nodes.end() && node->name == "cef-popup";
+                // Only the Page's registered primary View is user placement.
+                // Popups and IME presentations may share a Page or Surface,
+                // but are not the primary View even if their node is renamed.
+                const bool primary = page && page_views.contains(page) && page_views.at(page) == view.id;
+                const bool popup = page && !primary;
                 // A hidden plugin View is deliberately unbound from its Output.
                 // It must keep the same controls so the user can show it again.
-                const bool user_placement = page && node != scene.nodes.end() && node->name == "page" &&
-                    !automatic && !popup &&
-                    ((output_kind == "desktop.overlay" && (role == "plugin" || role == "independent")) ||
+                const bool user_placement = primary && node != scene.nodes.end() &&
+                    !automatic && !popup && !view.overlay_parent &&
+                    ((!output_kind.empty() && (role == "plugin" || role == "independent")) ||
                      (role == "plugin" && view.output == 0));
-                const bool browser_placement = page && role == "browser" && node != scene.nodes.end() &&
-                    node->name == "page" && output_kind == "desktop.overlay";
+                const bool browser_placement = primary && role == "browser" && node != scene.nodes.end() &&
+                    output_kind == "desktop.overlay";
                 views.push_back({{"id", view.id}, {"page", page}, {"owner", owner}, {"node", view.node},
+                    {"tab", tabs_by_page.contains(page) ? tabs_by_page.at(page) : 0},
                     {"surface", view.surface}, {"output", view.output}, {"outputKind", output_kind},
-                    {"category", role}, {"automatic", automatic || popup},
+                    {"category", role}, {"automatic", automatic || popup || view.overlay_parent != 0},
                     {"visible", view.visible}, {"bound", view.output != 0},
                     {"drawable", drawable}, {"opacity", view.opacity},
                     {"interactive", view.interactive}, {"topmost", view.topmost},
+                    {"overlayParent", view.overlay_parent},
+                    {"canFocus", drawable && view.interactive && output_kind == "desktop.overlay" && (user_placement || browser_placement)},
                     {"canTransform", user_placement || browser_placement}, {"canHide", user_placement},
+                    {"canClose", primary && !automatic &&
+                        (role == "browser" || role == "settings" || role == "independent")},
                     {"canUnpin", browser_placement},
                     {"canSetOpacity", page && !popup &&
-                        (role == "plugin" || (role == "independent" && output_kind == "desktop.overlay"))},
+                        (role == "plugin" || role == "browser" || (role == "independent" && !output_kind.empty()))},
+                    {"canSetTopmost", user_placement},
+                    {"canSetInteractive", user_placement},
                     {"transform", node != scene.nodes.end() ? json(node->local_transform.matrix) : json()}});
             }
             std::sort(views.begin(), views.end(), [](const json& a, const json& b) {
@@ -165,7 +177,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
         }, 0);
     control.commands().register_command(
         {"overlay.runtime.view.transform", "Update a user-managed desktop View transform", 0},
-        [&control, &presentations, &page_owners, &tab_pages, &surface_pages, &view_pages](const std::string& args) {
+        [&control, &presentations, &page_owners, &tab_pages, &page_views, &surface_pages, &view_pages](const std::string& args) {
             const auto value = json::parse(args);
             const ovl_id id = value.at("view").get<ovl_id>();
             const auto& matrix = value.at("matrix");
@@ -188,9 +200,10 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                 [page](const auto& item) { return item.second == page; });
             if (!page || owner == page_owners.end() || tab ||
                 presentations.describe(page).value("role", std::string{}) == "settings" ||
-                presentations.background(page) || node == scene.nodes.end() || node->name != "page" ||
+                presentations.background(page) || node == scene.nodes.end() ||
+                !page_views.contains(page) || page_views.at(page) != view->id ||
                 (output == scene.outputs.end() ?
-                    view->output != 0 || owner->second.empty() : output->kind != "desktop.overlay") ||
+                    view->output != 0 || owner->second.empty() : false) ||
                 owner->second == "workspace-manager")
                 return CommandResult{OVL_UNSUPPORTED, {}, "View placement belongs to its owner"};
             Transform transform = node->local_transform;

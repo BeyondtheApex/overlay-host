@@ -16,6 +16,7 @@
 #include <overlay/json_file.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -198,12 +199,25 @@ public:
         var roots = [];
         var observedRoots = [];
         var schedule;
+        var discoverShadows = function(node) {
+            if (!node || (node.nodeType !== 1 && node.nodeType !== 11)) return;
+            if (node.shadowRoot) watchRoot(node.shadowRoot);
+            var descendants = node.querySelectorAll ? node.querySelectorAll('*') : [];
+            for (var i = 0; i < descendants.length; ++i)
+                if (descendants[i].shadowRoot) watchRoot(descendants[i].shadowRoot);
+        };
         var watchRoot = function(root) {
             if (root && roots.indexOf(root) < 0) roots.push(root);
             if (root && observedRoots.indexOf(root) < 0) {
                 observedRoots.push(root);
-                new MutationObserver(function() { if (schedule) schedule(); }).observe(root,
+                new MutationObserver(function(records) {
+                    for (var i = 0; i < records.length; ++i)
+                        for (var j = 0; j < records[i].addedNodes.length; ++j)
+                            discoverShadows(records[i].addedNodes[j]);
+                    if (schedule) schedule();
+                }).observe(root,
                     {subtree:true, childList:true, attributes:true, attributeFilter:['data-ovl-input','data-window-action','style','class']});
+                discoverShadows(root);
             }
             return root;
         };
@@ -219,18 +233,12 @@ public:
                           dpr: window.devicePixelRatio || 1, regions: [],
                           embedX: 0, embedY: 0};
             if (window.frameElement) { var embed = window.frameElement.getBoundingClientRect(); result.embedX = embed.left; result.embedY = embed.top; }
-            var seen = [];
             var elements = [];
             var collect = function(root) {
-                if (!root || seen.indexOf(root) >= 0) return;
-                seen.push(root);
-                var found = root.querySelectorAll ? root.querySelectorAll('[data-ovl-input], [data-ovl-input] *, [data-window-action]') : [];
+                if (!root || !root.querySelectorAll) return;
+                // Inherited capture is already covered by its declared ancestor.
+                var found = root.querySelectorAll('[data-ovl-input], [data-window-action], [data-ovl-input="capture-children"] *');
                 for (var j = 0; j < found.length; ++j) elements.push(found[j]);
-                var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
-                for (var k = 0; k < all.length; ++k) if (all[k].shadowRoot) {
-                    watchRoot(all[k].shadowRoot);
-                    collect(all[k].shadowRoot);
-                }
             };
             collect(document);
             for (var rootIndex = 0; rootIndex < roots.length; ++rootIndex) collect(roots[rootIndex]);
@@ -272,7 +280,7 @@ public:
         host.call = function(command, args) {
             return new Promise(function(resolve, reject) {
                 var id = hostNext++; hostPending[id] = {resolve:resolve, reject:reject};
-                try { host.__hostCall(JSON.stringify({id:id, command:String(command), args:args || {}})); }
+                try { host.__hostCall(JSON.stringify({id:id, command:String(command), args:args === undefined ? {} : args})); }
                 catch (error) { delete hostPending[id]; reject(error); }
             });
         };
@@ -281,9 +289,9 @@ public:
         // the page never receives a privileged CEF object directly.
         var bridgeListeners = [];
         window.overlayHostBridge = {
-            request: function(method, payload) { return host.call(String(method), payload || {}); },
+            request: function(method, payload) { return host.call(String(method), payload === undefined ? {} : payload); },
             send: function(method, payload) {
-                host.call(String(method), payload || {}).catch(function() {});
+                host.call(String(method), payload === undefined ? {} : payload).catch(function() {});
             },
             subscribe: function(listener) {
                 if (typeof listener !== 'function') return function() {};
@@ -303,7 +311,13 @@ public:
                 });
             }
         };
-        new MutationObserver(schedule).observe(document.documentElement || document, {subtree:true, childList:true, attributes:true, attributeFilter:['data-ovl-input','data-window-action','style','class']});
+        new MutationObserver(function(records) {
+            for (var i = 0; i < records.length; ++i)
+                for (var j = 0; j < records[i].addedNodes.length; ++j)
+                    discoverShadows(records[i].addedNodes[j]);
+            schedule();
+        }).observe(document.documentElement || document, {subtree:true, childList:true, attributes:true, attributeFilter:['data-ovl-input','data-window-action','style','class']});
+        discoverShadows(document.documentElement);
         if (window.ResizeObserver) {
             var resizeObserver = new ResizeObserver(schedule);
             var observeDocumentSize = function() {
@@ -587,6 +601,26 @@ public:
                 const int64_t page_id = page_id_;
                 const auto host_call = host_call_;
                 CefRuntime* runtime = runtime_;
+                // Completion of a host-initiated page action must bypass the
+                // ordinary worker queue: that worker may be waiting for the
+                // main-thread command which initiated this action.
+                if (command == "overlay.page.complete" || command == "ime.hotkey.default.register" ||
+                    command == "ime.hotkey.default.remove" || command == "ime.hotkey.get" ||
+                    command == "ime.hotkey.put" || command == "ime.hotkey.remove" ||
+                    command == "ime.identity") {
+                    nlohmann::json response{{"id", request_id}};
+                    try {
+                        response["result"] = nlohmann::json::parse(host_call(page_id, command, arguments));
+                        response["ok"] = true;
+                    } catch (const std::exception& exception) {
+                        response["ok"] = false;
+                        response["error"] = exception.what();
+                    }
+                    auto reply = CefProcessMessage::Create(kHostResponseMessage);
+                    reply->GetArgumentList()->SetString(0, response.dump());
+                    frame->SendProcessMessage(PID_RENDERER, reply);
+                    return true;
+                }
                 if (!runtime || !runtime->enqueue_host_call([runtime, page_id, request_id, command, arguments, host_call] {
                     nlohmann::json response{{"id", request_id}};
                     try {
@@ -1166,9 +1200,28 @@ bool CefRuntime::send_ime_composition(int64_t page_id, const std::string& text,
     return false;
 }
 
+bool CefRuntime::paste_page(int64_t page_id) {
+    for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
+        const auto frame = client->browser()->GetFocusedFrame();
+        if (!frame) return false;
+        frame->Paste();
+        return true;
+    }
+    return false;
+}
+
 bool CefRuntime::cancel_ime_composition(int64_t page_id) {
     for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
         client->browser()->GetHost()->ImeCancelComposition();
+        return true;
+    }
+    return false;
+}
+
+bool CefRuntime::set_page_zoom(int64_t page_id, double level) {
+    if (!std::isfinite(level) || level < -10 || level > 10) return false;
+    for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
+        client->browser()->GetHost()->SetZoomLevel(level);
         return true;
     }
     return false;
@@ -1260,6 +1313,7 @@ bool CefRuntime::query_page(int64_t page_id, PageStatus* status, std::string* er
         status->closing = client->close_requested();
         if (client->browser()) {
             auto browser = client->browser();
+            status->zoom_level = browser->GetHost()->GetZoomLevel();
             status->loading = browser->IsLoading();
             status->devtools = client->devtools_requested() || browser->GetHost()->HasDevTools();
             auto frame = browser->GetMainFrame();
@@ -1382,7 +1436,9 @@ bool CefRuntime::send_mouse_wheel(int64_t, int, int, int, int) { return false; }
 bool CefRuntime::set_focus(int64_t, bool) { return false; }
 bool CefRuntime::send_key_event(int64_t, uint32_t, uint32_t, bool, uint32_t, uint32_t) { return false; }
 bool CefRuntime::send_ime_composition(int64_t, const std::string&, int, int, bool) { return false; }
+bool CefRuntime::paste_page(int64_t) { return false; }
 bool CefRuntime::cancel_ime_composition(int64_t) { return false; }
+bool CefRuntime::set_page_zoom(int64_t, double) { return false; }
 bool CefRuntime::resize_page(int64_t, uint32_t, uint32_t) { return false; }
 bool CefRuntime::set_page_visible(int64_t, bool) { return false; }
 bool CefRuntime::navigate_page(int64_t, const std::string&) { return false; }

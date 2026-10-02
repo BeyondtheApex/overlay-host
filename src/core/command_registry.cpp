@@ -19,8 +19,20 @@ CommandRegistry::RegistrationId CommandRegistry::register_command(
         return 0;
     }
 
+    if (description.owner.empty()) description.owner = owner ? "plugin" : "host";
+    if (description.category.empty()) {
+        const auto first = description.name.find('.');
+        const auto second = first == std::string::npos ? std::string::npos : description.name.find('.', first + 1);
+        description.category = first == std::string::npos ? description.name :
+            description.name.substr(first + 1, second == std::string::npos ? second : second - first - 1);
+    }
+    if (description.parameters.empty()) description.parameters = description.flags & OVL_COMMAND_ARGUMENT_BOOL ?
+        "JSON boolean" : "JSON value (see command description)";
+    if (description.returns.empty()) description.returns = "JSON result";
+
     const RegistrationId registration = next_registration_++;
     entries_.push_back(Entry{registration, std::move(description), std::move(handler), owner});
+    ++generation_;
     return registration;
 }
 
@@ -32,6 +44,7 @@ bool CommandRegistry::unregister(RegistrationId registration) {
         return false;
     }
     entries_.erase(it);
+    ++generation_;
     return true;
 }
 
@@ -79,6 +92,11 @@ bool CommandRegistry::contains(const std::string& name) const {
     std::shared_lock lock(mutex_);
     return std::any_of(entries_.begin(), entries_.end(),
         [&](const Entry& entry) { return entry.description.name == name; });
+}
+
+uint64_t CommandRegistry::generation() const {
+    std::shared_lock lock(mutex_);
+    return generation_;
 }
 
 }

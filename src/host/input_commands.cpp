@@ -1,0 +1,92 @@
+#include <overlay/input_commands.h>
+#include <overlay/host_defaults.h>
+#include <nlohmann/json.hpp>
+namespace overlay {
+void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, InputCoordinator& input_coordinator, DesktopInputBridge& desktop_input, platform::OverlayWindow& window, platform::KeyboardCaptureHook& keyboard_capture, bool& desktop_enabled) {
+    control_plane.commands().register_command(
+        {"overlay.enabled.get", "Return desktop Overlay enabled state", 0},
+        [&desktop_enabled](const std::string&) {
+            return overlay::CommandResult{OVL_OK, nlohmann::json(desktop_enabled).dump(), {}};
+        }, 0);
+    control_plane.commands().register_command(
+        {"overlay.enabled.set", "Enable or disable the desktop Overlay", OVL_COMMAND_ARGUMENT_BOOL},
+        [&desktop_enabled, &window, &desktop_input, &input_coordinator, &keyboard_capture,
+         &control_plane](const std::string& arguments) {
+            const bool enabled = nlohmann::json::parse(arguments).get<bool>();
+            if (desktop_enabled == enabled) return overlay::CommandResult{OVL_OK, arguments, {}};
+            desktop_enabled = enabled;
+            if (enabled) {
+                input_coordinator.set_desktop_enabled(true);
+                desktop_input.set_enabled(true);
+                window.show();
+            } else {
+                desktop_input.set_enabled(false);
+                input_coordinator.set_desktop_enabled(false);
+                keyboard_capture.set_enabled(false);
+                window.hide();
+            }
+            return overlay::CommandResult{OVL_OK, arguments, {}};
+        }, 0);
+
+    // Host-owned defaults are kept separate from plugin manifests.
+    overlay::register_host_hotkey_defaults(control_plane);
+
+    control_plane.commands().register_command(
+        {"overlay.input.shared.set", "Set simultaneous overlay and foreground-app keyboard input", OVL_COMMAND_ARGUMENT_BOOL},
+        [&input_coordinator](const std::string& arguments) {
+            const auto value = nlohmann::json::parse(arguments);
+            input_coordinator.set_shared_input(value.get<bool>());
+            return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
+        }, 0);
+    control_plane.commands().register_command(
+        {"overlay.input.shared.get", "Return simultaneous keyboard input state", 0},
+        [&input_coordinator](const std::string&) {
+            return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
+        }, 0);
+
+    const auto text_target = [&input_coordinator]() -> std::optional<ovl_id> {
+        const auto target = input_coordinator.active_target();
+        if (!target || target->domain != overlay::InputDomain::DesktopOverlay ||
+            !input_coordinator.text_focused(target->page)) return std::nullopt;
+        return target->page;
+    };
+    control_plane.commands().register_command(
+        {"overlay.text.insert", "Insert text into the focused Overlay text field", 0},
+        [&cef, text_target](const std::string& arguments) {
+            const auto value = nlohmann::json::parse(arguments);
+            if (!value.is_object() || !value.contains("text") || !value.at("text").is_string() ||
+                value.at("text").get<std::string>().empty())
+                return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "text must be a nonempty string"};
+            const auto page = text_target();
+            if (!page) return overlay::CommandResult{OVL_NOT_FOUND, {}, "no focused Overlay text field"};
+            if (!cef.send_ime_composition(*page, value.at("text").get<std::string>(), 0, 0, true))
+                return overlay::CommandResult{OVL_NOT_FOUND, {}, "focused Page is unavailable"};
+            return overlay::CommandResult{OVL_OK,
+                nlohmann::json{{"page", *page}, {"phase", "accepted"}}.dump(), {}};
+        }, 0);
+    control_plane.commands().register_command(
+        {"overlay.text.paste", "Paste clipboard content into the focused Overlay text field", 0},
+        [&cef, text_target](const std::string&) {
+            const auto page = text_target();
+            if (!page) return overlay::CommandResult{OVL_NOT_FOUND, {}, "no focused Overlay text field"};
+            if (!cef.paste_page(*page))
+                return overlay::CommandResult{OVL_NOT_FOUND, {}, "focused Page is unavailable"};
+            return overlay::CommandResult{OVL_OK,
+                nlohmann::json{{"page", *page}, {"phase", "accepted"}}.dump(), {}};
+        }, 0);
+
+    control_plane.set_input_status_provider([&] {
+        const auto focus = input_coordinator.active_target();
+        return nlohmann::json{{"overlayEnabled", desktop_enabled},
+            {"desktopCaptureEnabled", keyboard_capture.enabled()},
+            {"desktopCaptureError", keyboard_capture.last_error()},
+            {"sharedInput", input_coordinator.shared_input()},
+            {"registrationCount", control_plane.input().registration_count()},
+            {"hotkeyRevision", control_plane.hotkeys().revision()},
+            {"focus", focus ? nlohmann::json{{"output", focus->output}, {"view", focus->view},
+                {"page", focus->page}, {"domain", static_cast<uint32_t>(focus->domain)}} : nlohmann::json()}}.dump();
+    });
+
+
+}
+}

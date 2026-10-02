@@ -10,6 +10,8 @@
 
 namespace overlay {
 
+class Scene;
+
 struct DomRegion {
     float x{};
     float y{};
@@ -37,6 +39,7 @@ struct DomSnapshot {
 };
 
 struct PopupSurface {
+    ovl_id owner_view{};
     ovl_id node{};
     ovl_id surface{};
     ovl_id view{};
@@ -47,5 +50,8 @@ struct PopupSurface {
 };
 
 std::vector<DomRegion> compose_dom_regions(const DomSnapshot& snapshot);
+void update_popup_surface(Scene& scene, PopupSurface& popup,
+    std::unordered_map<ovl_id, ovl_id>& view_pages, ovl_id page, ovl_id owner_view,
+    uint32_t page_width, uint32_t page_height, bool show, int x, int y, uint32_t width, uint32_t height);
 
 } // namespace overlay

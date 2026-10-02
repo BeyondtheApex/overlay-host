@@ -1,6 +1,6 @@
 (function (global) {
   const output = Number(new URLSearchParams(location.search).get('window') || 0);
-  const call = (name, args) => window.overlay.host.call(name, args || {});
+  const call = (name, args) => window.overlay.host.call(name, args ?? {});
   const browserSize = () => ({width: Math.max(1, global.innerWidth - 252), height: Math.max(1, global.innerHeight - 88)});
 
   function create() {
@@ -72,7 +72,7 @@
       tabCommand(command, tab) { return call(command, {tab}); },
       pinTab(tab, pinned) { return call('overlay.tab.pin', {tab, pinned, ...browserSize()}); },
       updatePlacement(tab, transform) { return call('overlay.tab.placement.update', {tab, ...transform}); },
-      updateView(view, values) { return call('overlay.scene.view.update', {id: view, ...values}); },
+      updateView(view, values) { return call('overlay.view.update', {view, ...values}); },
       removeWorkspace(workspace) { return call('overlay.workspace.remove', {workspace}); },
       closeTab(tab) { return call('overlay.tab.close', {tab}); },
       togglePackage(item) {
@@ -92,7 +92,8 @@
       installPackage(form, link) {
         return call(link ? 'overlay.package.link' : 'overlay.package.install', {...form, enable: true});
       },
-      updateSettings(values) { return call('overlay.settings.update', values); }
+      updateSettings(values) { return call('overlay.settings.update', values); },
+      hostCall: call
     };
   }
 

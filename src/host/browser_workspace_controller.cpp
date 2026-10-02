@@ -244,6 +244,20 @@ void BrowserWorkspaceController::register_commands() {
         {"overlay.workspace.list", "List host-owned workspaces and browser tabs", 0},
         [list](const std::string&) { return CommandResult{OVL_OK, list(), {}}; }, 0);
     control_plane_.commands().register_command(
+        {"overlay.workspace.cycle", "Select the next or previous workspace", 0},
+        [this](const std::string& arguments) {
+            const int direction = json::parse(arguments).value("direction", 1);
+            if (direction != 1 && direction != -1) return CommandResult{OVL_INVALID_ARGUMENT, {}, "direction must be 1 or -1"};
+            const auto workspaces = control_plane_.workspaces().workspaces();
+            if (workspaces.empty()) return CommandResult{OVL_NOT_FOUND, {}, "no workspaces"};
+            const auto current = control_plane_.workspaces().active_workspace();
+            const auto found = std::find_if(workspaces.begin(), workspaces.end(),
+                [current](const auto& item) { return item.id == current; });
+            const auto index = found == workspaces.end() ? (direction > 0 ? 0u : workspaces.size() - 1) :
+                (static_cast<size_t>(found - workspaces.begin()) + workspaces.size() + direction) % workspaces.size();
+            return control_plane_.execute("overlay.workspace.select", json{{"workspace", workspaces[index].id}}.dump());
+        }, 0);
+    control_plane_.commands().register_command(
         {"overlay.workspace.create", "Create a browser workspace", 0},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
@@ -394,6 +408,65 @@ void BrowserWorkspaceController::register_commands() {
                                               {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
+        {"overlay.tab.cycle", "Select the next or previous tab in a workspace", 0},
+        [this](const std::string& arguments) {
+            const auto request = json::parse(arguments);
+            const int direction = request.value("direction", 1);
+            if (direction != 1 && direction != -1) return CommandResult{OVL_INVALID_ARGUMENT, {}, "direction must be 1 or -1"};
+            const auto workspace_id = request.value("workspace", control_plane_.workspaces().active_workspace());
+            const auto workspace = control_plane_.workspaces().workspace(workspace_id);
+            if (!workspace) return CommandResult{OVL_NOT_FOUND, {}, "workspace not found"};
+            const auto tabs = control_plane_.workspaces().tabs(workspace_id);
+            if (tabs.empty()) return CommandResult{OVL_NOT_FOUND, {}, "workspace has no tabs"};
+            const auto found = std::find_if(tabs.begin(), tabs.end(),
+                [active = workspace->active_tab](const auto& item) { return item.id == active; });
+            const auto index = found == tabs.end() ? (direction > 0 ? 0u : tabs.size() - 1) :
+                (static_cast<size_t>(found - tabs.begin()) + tabs.size() + direction) % tabs.size();
+            return control_plane_.execute("overlay.tab.select", json{{"workspace", workspace_id},
+                {"tab", tabs[index].id}, {"width", request.value("width", 948u)},
+                {"height", request.value("height", 672u)}}.dump());
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.tab.move", "Move or reorder a browser tab", 0},
+        [this, list](const std::string& arguments) {
+            const auto request = json::parse(arguments);
+            const auto tab_id = request.at("tab").get<uint64_t>();
+            const auto tab = control_plane_.workspaces().tab(tab_id);
+            if (!tab) return CommandResult{OVL_NOT_FOUND, {}, "tab not found"};
+            const auto workspace = request.value("workspace", tab->workspace);
+            if (!control_plane_.workspaces().workspace(workspace))
+                return CommandResult{OVL_NOT_FOUND, {}, "target workspace not found"};
+            const auto order = request.value("order", static_cast<uint32_t>(control_plane_.workspaces().tabs(workspace).size()));
+            if (!control_plane_.workspaces().move_tab(tab_id, workspace, order))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, "tab move could not be saved"};
+            return CommandResult{OVL_OK, list(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
+        {"overlay.tab.archive", "Archive a browser tab and release its running Page", 0},
+        [this, list](const std::string& arguments) {
+            const auto tab_id = json::parse(arguments).at("tab").get<uint64_t>();
+            const auto tab = control_plane_.workspaces().tab(tab_id);
+            if (!tab) return CommandResult{OVL_NOT_FOUND, {}, "tab not found"};
+            ovl_id page = 0;
+            { std::lock_guard lock(tab_pages_mutex_);
+              if (const auto found = tab_pages_.find(tab_id); found != tab_pages_.end()) page = found->second; }
+            std::string error;
+            if (!control_plane_.workspaces().archive_tab(tab_id, true, &error))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, error};
+            if (page) {
+                const auto destroyed = control_plane_.execute("overlay.page.destroy", json{{"page", page}}.dump());
+                if (destroyed.code != OVL_OK) {
+                    std::string rollback_error;
+                    if (!control_plane_.workspaces().archive_tab(tab_id, tab->archived, &rollback_error))
+                        return CommandResult{OVL_INTERNAL_ERROR, {}, destroyed.error + "; archive rollback failed: " + rollback_error};
+                    return destroyed;
+                }
+                std::lock_guard lock(tab_pages_mutex_);
+                tab_pages_.erase(tab_id);
+            }
+            return CommandResult{OVL_OK, list(), {}};
+        }, 0);
+    control_plane_.commands().register_command(
         {"overlay.tab.pin", "Pin or unpin a Tab's primary View in the desktop scene", 0},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
@@ -456,16 +529,26 @@ void BrowserWorkspaceController::register_commands() {
             return result;
         }, 0);
     const auto navigation = [this](const std::string& arguments, int operation) {
-        const uint64_t tab = json::parse(arguments).at("tab").get<uint64_t>();
+        const auto request = json::parse(arguments);
+        const uint64_t tab = request.at("tab").get<uint64_t>();
         ovl_id page = 0;
         { std::lock_guard lock(tab_pages_mutex_); const auto it = tab_pages_.find(tab); if (it != tab_pages_.end()) page = it->second; }
         if (!page) return CommandResult{OVL_NOT_FOUND, {}, "tab page is not running"};
-        const bool ok = operation < 0 ? cef_.go_back(page) : operation > 0 ? cef_.go_forward(page) : cef_.reload_page(page);
+        const bool ok = operation < 0 ? cef_.go_back(page) : operation > 0 ? cef_.go_forward(page) :
+            cef_.reload_page(page, request.value("ignoreCache", false));
         return ok ? CommandResult{OVL_OK, json{{"tab", tab}}.dump(), {}} : CommandResult{OVL_NOT_FOUND, {}, "tab page is not available"};
     };
     control_plane_.commands().register_command({"overlay.tab.back", "Go back in a browser tab", 0}, [navigation](const std::string& a) { return navigation(a, -1); }, 0);
     control_plane_.commands().register_command({"overlay.tab.forward", "Go forward in a browser tab", 0}, [navigation](const std::string& a) { return navigation(a, 1); }, 0);
     control_plane_.commands().register_command({"overlay.tab.reload", "Reload a browser tab", 0}, [navigation](const std::string& a) { return navigation(a, 0); }, 0);
+    control_plane_.commands().register_command({"overlay.page.reload", "Reload a managed Page", 0},
+        [this](const std::string& arguments) {
+            const auto request = json::parse(arguments);
+            const auto page = request.at("page").get<ovl_id>();
+            return cef_.reload_page(page, request.value("ignoreCache", false)) ?
+                CommandResult{OVL_OK, json{{"page", page}}.dump(), {}} :
+                CommandResult{OVL_NOT_FOUND, {}, "Page is not available"};
+        }, 0);
     control_plane_.commands().register_command(
         {"overlay.tab.close", "Close a browser tab", 0},
         [this, list](const std::string& arguments) {

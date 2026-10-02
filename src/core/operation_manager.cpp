@@ -10,6 +10,7 @@ struct OperationManager::Entry {
     std::atomic<State> state{State::Pending};
     mutable std::mutex result_mutex;
     CommandResult result;
+    std::string progress;
     std::jthread worker;
 };
 
@@ -36,6 +37,12 @@ OperationManager::~OperationManager() {
 }
 
 uint64_t OperationManager::schedule(std::string name, std::chrono::milliseconds delay, Work work) {
+    if (!work) return 0;
+    return schedule_progress(std::move(name), delay,
+        [work = std::move(work)](std::stop_token stop, Progress) { return work(stop); });
+}
+
+uint64_t OperationManager::schedule_progress(std::string name, std::chrono::milliseconds delay, ProgressWork work) {
     if (!work || delay.count() < 0) return 0;
     auto entry = std::make_shared<Entry>();
     std::vector<std::shared_ptr<Entry>> retired;
@@ -60,7 +67,10 @@ uint64_t OperationManager::schedule(std::string name, std::chrono::milliseconds 
         while (!stop.stop_requested() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         if (stop.stop_requested()) { entry->state = State::Canceled; return; }
         entry->state = State::Running;
-        CommandResult result = work(stop);
+        CommandResult result = work(stop, [entry](std::string value) {
+            std::lock_guard lock(entry->result_mutex);
+            entry->progress = std::move(value);
+        });
         std::lock_guard result_lock(entry->result_mutex);
         entry->result = std::move(result);
         entry->state = stop.stop_requested() ? State::Canceled : (entry->result.code == OVL_OK ? State::Succeeded : State::Failed);
@@ -79,7 +89,7 @@ std::optional<OperationManager::Snapshot> OperationManager::query(uint64_t id) c
     std::shared_ptr<Entry> entry;
     { std::lock_guard lock(mutex_); const auto found = entries_.find(id); if (found == entries_.end()) return std::nullopt; entry = found->second; }
     std::lock_guard result_lock(entry->result_mutex);
-    return Snapshot{entry->id, entry->name, entry->state.load(), entry->result};
+    return Snapshot{entry->id, entry->name, entry->state.load(), entry->result, entry->progress};
 }
 
 std::vector<OperationManager::Snapshot> OperationManager::list() const {

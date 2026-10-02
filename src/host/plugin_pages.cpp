@@ -4,6 +4,9 @@
 #include <charconv>
 #include <cmath>
 #include <stdexcept>
+#include <chrono>
+#include <thread>
+#include <unordered_set>
 
 namespace overlay {
 using json = nlohmann::json;
@@ -32,6 +35,8 @@ void PluginPages::created(ovl_id page, bool background, bool topmost) {
 }
 void PluginPages::removed(ovl_id page) {
     states.erase(page);
+    if (control_plane.plugins().active_input_method_page() == page)
+        control_plane.hotkeys().set_input_provider({}, {});
     for (auto& [owner, config] : settings) {
         (void)owner;
         if (config.page != page) continue;
@@ -106,15 +111,29 @@ void PluginPages::present(ovl_id page, bool requested) {
     }
 }
 
-std::string PluginPages::host_call(ovl_id page, const std::string& owner, bool manager,
+std::string PluginPages::host_call(ovl_id page, const std::string& owner,
     const std::string& command, const std::string& arguments) {
+    if (command == "overlay.page.complete") {
+        const auto payload = json::parse(arguments);
+        const auto id = payload.at("requestId").get<uint64_t>();
+        std::lock_guard lock(page_requests_mutex);
+        const auto found = page_requests.find(id);
+        if (found == page_requests.end() || found->second.page != page || found->second.done)
+            throw std::runtime_error("Page request is no longer active");
+        found->second.result = payload.value("result", json());
+        found->second.error = payload.value("error", std::string{});
+        found->second.done = true;
+        return "true";
+    }
     const auto result = control_plane.invoke_on_main([=, this] {
         if (!page_owners.contains(page) || page_owners.at(page) != owner)
             return CommandResult{OVL_NOT_FOUND, {}, "page is no longer available"};
-        if (manager) return control_plane.execute_on_main(command, arguments, {}, owner);
         try {
-            if (!control_plane.plugins().is_plugin_caller(owner)) throw std::runtime_error("plugin is not running");
-            return CommandResult{OVL_OK, ime_call(page, command, json::parse(arguments)), {}};
+            if (!control_plane.plugins().is_plugin_caller(owner) && control_plane.script_plugins().package_root(owner).empty())
+                throw std::runtime_error("plugin is not running");
+            if (command.starts_with("ime.") || command.starts_with("clipboard."))
+                return CommandResult{OVL_OK, ime_call(page, command, json::parse(arguments)), {}};
+            return control_plane.execute_on_main(command, arguments, {}, owner);
         } catch (const std::exception& error) { return CommandResult{OVL_INVALID_ARGUMENT, {}, error.what()}; }
     });
     if (result.code != OVL_OK) throw std::runtime_error(result.error);
@@ -132,18 +151,43 @@ std::string PluginPages::ime_call(ovl_id page, const std::string& command, const
     }
     const auto owner = page_owners.at(page);
     if (!control_plane.plugins().is_input_method_page(page)) throw std::runtime_error("command is unavailable for this page");
+    if (command == "ime.identity") return json(owner).dump();
     auto& state = states.at(page);
     if (command == "ime.loaded") {
         state.ready = true; state.error.clear();
         control_plane.plugins().set_input_method_page_ready(page, true);
+        if (control_plane.plugins().active_input_method_page() == page)
+            control_plane.hotkeys().set_input_provider(owner, state.schema);
         return "true";
     }
     if (command == "ime.error") {
         state.ready = false; state.error = value.value("error", std::string("Input method failed"));
         control_plane.plugins().set_input_method_page_ready(page, false);
+        if (control_plane.plugins().active_input_method_page() == 0)
+            control_plane.hotkeys().set_input_provider({}, {});
         present(page, false); return "true";
     }
     if (command == "ime.state") { state.ascii = value.value("asciiMode", false); return "true"; }
+    if (command == "ime.schema") {
+        state.schema = value.at("schema").get<std::string>();
+        if (control_plane.plugins().active_input_method_page() == page)
+            control_plane.hotkeys().set_input_provider(owner, state.schema);
+        return "true";
+    }
+    if (command == "ime.hotkey.default.register" || command == "ime.hotkey.default.remove") {
+        const auto result = control_plane.execute_on_main(command == "ime.hotkey.default.register" ?
+            "overlay.hotkey.default.register" : "overlay.hotkey.default.remove", value.dump(), {}, owner);
+        if (result.code != OVL_OK) throw std::runtime_error(result.error);
+        return result.json;
+    }
+    if (command == "ime.hotkey.get" || command == "ime.hotkey.put" || command == "ime.hotkey.remove") {
+        const auto id = value.at("id").get<std::string>();
+        if (!id.starts_with(owner + ".")) throw std::runtime_error("shortcut does not belong to this input method");
+        const auto suffix = command.substr(std::string("ime.hotkey.").size());
+        const auto result = control_plane.execute_on_main("overlay.hotkey." + suffix, value.dump(), {}, owner);
+        if (result.code != OVL_OK) throw std::runtime_error(result.error);
+        return result.json;
+    }
     if (command == "ime.settings.open" || command == "ime.options.open") {
         const auto result = open_settings(owner);
         if (result.code != OVL_OK) throw std::runtime_error(result.error);
@@ -162,6 +206,8 @@ std::string PluginPages::ime_call(ovl_id page, const std::string& command, const
     }
     if (command == "ime.placement.read") return R"({"mode":"floating","side":"right","scale":1})";
     if (command == "ime.placement.write" || command == "ime.connect") return "{}";
+    if (control_plane.plugins().active_input_method_page() != page)
+        throw std::runtime_error("input method is not selected");
     const auto focused = input_coordinator.active_target();
     const auto destination = [&]() {
         if (!focused || focused->domain != InputDomain::DesktopOverlay || !input_coordinator.text_focused(focused->page))
@@ -173,6 +219,8 @@ std::string PluginPages::ime_call(ovl_id page, const std::string& command, const
     if (command == "ime.candidates") {
         const bool candidates = value.contains("candidates") && value.at("candidates").is_array() && !value.at("candidates").empty();
         if (candidates) state.target = destination();
+        state.candidates = candidates;
+        input_coordinator.set_ime_context(state.target, state.composing, state.candidates);
         present(page, candidates); position(); return "{}";
     }
     if (command == "ime.commit" || command == "ime.composition") {
@@ -180,6 +228,10 @@ std::string PluginPages::ime_call(ovl_id page, const std::string& command, const
         if (!cef.send_ime_composition(destination(), value.value("text", std::string{}),
                 value.value("selectionStart", 0), value.value("selectionEnd", 0), commit))
             throw std::runtime_error("input page is unavailable");
+        state.target = focused->page;
+        state.composing = !commit && !value.value("text", std::string{}).empty();
+        if (commit) state.candidates = false;
+        input_coordinator.set_ime_context(state.target, state.composing, state.candidates);
         return "true";
     }
     if (command == "ime.forward") {
@@ -215,8 +267,13 @@ void PluginPages::tick() {
     for (const auto& owner : stale_settings) close_settings(owner);
     auto target = input_coordinator.active_target();
     if (target && target->domain != InputDomain::DesktopOverlay) target.reset();
+    const auto active_ime = control_plane.plugins().active_input_method_page();
     for (const auto page : control_plane.plugins().input_method_pages()) {
         if (!states.contains(page)) continue;
+        if (page != active_ime) {
+            present(page, false);
+            continue;
+        }
         if (target != previous_target || !target || !input_coordinator.text_focused(target->page)) {
             present(page, false);
             if (target != previous_target) cef.send_host_event(page, json{{"method", "ime.focus"},
@@ -364,6 +421,55 @@ void PluginPages::position() {
     }
 
 void PluginPages::bind() {
+    control_plane.commands().register_command({"overlay.ime.provider.list", "List host-registered input methods", 0},
+        [this](const std::string&) {
+            json result = json::array();
+            for (const auto page : control_plane.plugins().input_method_pages())
+                result.push_back({{"page", page}, {"ready", states.contains(page) && states.at(page).ready},
+                    {"selected", control_plane.plugins().active_input_method_page() == page},
+                    {"owner", page_owners.contains(page) ? page_owners.at(page) : ""}});
+            return CommandResult{OVL_OK, result.dump(), {}};
+        }, 0);
+    control_plane.commands().register_command({"overlay.ime.provider.get", "Get the selected input method", 0},
+        [this](const std::string&) {
+            const auto page = control_plane.plugins().active_input_method_page();
+            return CommandResult{OVL_OK, page ? json{{"page", page},
+                {"owner", page_owners.contains(page) ? page_owners.at(page) : ""}}.dump() : "null", {}};
+        }, 0);
+    control_plane.commands().register_command({"overlay.ime.provider.set", "Select a ready input method", 0},
+        [this](const std::string& args) {
+            const auto page = json::parse(args).at("page").get<ovl_id>();
+            if (!control_plane.plugins().select_input_method_page(page))
+                return CommandResult{OVL_NOT_FOUND, {}, "input method page is not ready"};
+            for (const auto other : control_plane.plugins().input_method_pages())
+                if (other != page && states.contains(other)) {
+                    present(other, false);
+                    cef.send_host_event(other, json{{"method", "ime.focus"}, {"payload", {{"targetPage", 0}}}}.dump());
+                }
+            input_coordinator.set_ime_context(0, false, false);
+            control_plane.hotkeys().set_input_provider(page_owners.at(page), states.at(page).schema);
+            previous_target.reset();
+            return CommandResult{OVL_OK, json{{"page", page}}.dump(), {}};
+        }, 0);
+    control_plane.commands().register_command({"overlay.plugin.page.request", "Request an action from a plugin-owned Page", 0},
+        [this](const std::string& arguments) {
+            const auto request = json::parse(arguments);
+            const auto page = request.at("page").get<ovl_id>();
+            const auto owner = control_plane.current_caller();
+            if (owner.empty() || !page_owners.contains(page) || page_owners.at(page) != owner)
+                return CommandResult{OVL_NOT_FOUND, {}, "owned Page not found"};
+            const auto method = request.at("method").get<std::string>();
+            auto payload = request.value("payload", json::object());
+            if (method.empty() || !payload.is_object())
+                return CommandResult{OVL_INVALID_ARGUMENT, {}, "method and object payload are required"};
+            if (request.value("requireTextFocus", false)) {
+                const auto target = input_coordinator.active_target();
+                if (!target || target->domain != InputDomain::DesktopOverlay || !input_coordinator.text_focused(target->page))
+                    return CommandResult{OVL_NOT_FOUND, {}, "no focused overlay text field"};
+                payload["targetPage"] = target->page;
+            }
+            return request_page(page, method, std::move(payload));
+        }, 0);
     control_plane.plugins().set_input_focus_handler([this](const ovl_input_focus_request* request) {
         if (!request || !request->output || !request->view || !request->page)
             return ovl_result{OVL_INVALID_ARGUMENT, {"focus target is incomplete", 26}};
@@ -475,19 +581,40 @@ void PluginPages::bind() {
             if (enabled) domains.push_back(domain);
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
-    toggle_hotkey = control_plane.input().register_hotkey(VK_SPACE, InputModifierControl, 1000, true,
-        [this](const RoutedInputEvent& event) {
-            if (event.domain != OVL_INPUT_DOMAIN_DESKTOP_OVERLAY || !event.page ||
-                !input_coordinator.text_focused(event.page) || (event.flags & OVL_INPUT_FLAG_REPEAT)) return false;
-            for (const auto page : control_plane.plugins().input_method_pages()) {
-                if (states.contains(page) && states.at(page).ready) {
-                    present(page, false);
-                    return cef.send_host_event(page, json{{"method", "ime.toggle"},
-                        {"payload", {{"targetPage", event.page}}}}.dump());
-                }
+}
+
+CommandResult PluginPages::request_page(ovl_id page, const std::string& method, json payload) {
+    uint64_t id;
+    {
+        std::lock_guard lock(page_requests_mutex);
+        id = next_page_request++;
+        page_requests.emplace(id, PageRequest{page});
+    }
+    payload["requestId"] = id;
+    if (!cef.send_host_event(page, json{{"method", method}, {"payload", payload}}.dump())) {
+        std::lock_guard lock(page_requests_mutex);
+        page_requests.erase(id);
+        return {OVL_BUSY, {}, "plugin Page is unavailable"};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        cef.pump();
+        control_plane.drain_main_thread_tasks(4);
+        {
+            std::lock_guard lock(page_requests_mutex);
+            const auto found = page_requests.find(id);
+            if (found != page_requests.end() && found->second.done) {
+                PageRequest finished = std::move(found->second);
+                page_requests.erase(found);
+                if (!finished.error.empty()) return {OVL_INTERNAL_ERROR, {}, finished.error};
+                return {OVL_OK, finished.result.dump(), {}};
             }
-            return false;
-        });
+        }
+        if (!states.contains(page)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    { std::lock_guard lock(page_requests_mutex); page_requests.erase(id); }
+    return {OVL_BUSY, {}, "plugin Page request timed out or stopped"};
 }
 
 CommandResult PluginPages::update(const json& value) {
@@ -534,6 +661,7 @@ CommandResult PluginPages::update(const json& value) {
             if (current_view == snapshot.views.end() || current_node == snapshot.nodes.end())
                 return overlay::CommandResult{OVL_NOT_FOUND, {}, "plugin page scene View was not found"};
             auto& state = states.at(page);
+            if (current_view->output) state.output = current_view->output;
             if (value.contains("policy")) state.policy = value.at("policy").get<std::string>();
             else if (value.contains("visible")) state.policy = value.at("visible").get<bool>() ? "shown" : "hidden";
             const bool visible = state.policy != "hidden";
@@ -561,12 +689,12 @@ CommandResult PluginPages::update(const json& value) {
                     return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be hidden"};
                 return overlay::CommandResult{OVL_OK, "{}", {}};
             }
+            const ovl_id destination = state.output ? state.output : desktop_output_id;
             const auto output = std::find_if(snapshot.outputs.begin(), snapshot.outputs.end(),
-                [this](const auto& item) { return item.id == desktop_output_id; });
-            if (output == snapshot.outputs.end()) return overlay::CommandResult{OVL_NOT_FOUND, {}, "desktop output was not found"};
-            if (!control_plane.scene().reparent_node(node, camera_node) ||
-                !control_plane.scene().update_node(node, transform, current_node->order, true) ||
-                !control_plane.scene().bind_view_output(view, desktop_output_id) ||
+                [destination](const auto& item) { return item.id == destination; });
+            if (output == snapshot.outputs.end()) return overlay::CommandResult{OVL_NOT_FOUND, {}, "View output no longer exists"};
+            if (!control_plane.scene().update_node(node, transform, current_node->order, true) ||
+                !control_plane.scene().bind_view_output(view, destination) ||
                 !control_plane.scene().update_view(view, opacity, interactive, true, value.contains("topmost") ? std::optional<bool>(value.at("topmost").get<bool>()) : std::nullopt))
                 return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be shown"};
             const auto width = static_cast<uint32_t>(std::max(1.0f,
@@ -613,7 +741,7 @@ nlohmann::json PluginPages::list() const {
             {"visible", visible}, {"viewExists", view != scene.views.end()}, {"runtime", runtime},
             {"policy", presentation.policy}, {"requested", presentation.requested}, {"background", presentation.background},
             {"error", presentation.error}, {"inputMethod", ime}, {"asciiMode", presentation.ascii},
-            {"shortcut", ime ? "Ctrl+Space" : ""},
+            {"shortcut", ""},
             {"settingsUrl", configuration != settings.end() ? configuration->second.url : ""},
             {"opacity", view != scene.views.end() ? view->opacity : presentation.opacity},
             {"topmost", view != scene.views.end() ? view->topmost : presentation.topmost},

@@ -170,6 +170,8 @@ bool Scene::update_node(ovl_id id, const Transform& transform, int32_t order, bo
     if (it == nodes_.end()) {
         return false;
     }
+    if (it->second.local_transform.matrix == transform.matrix && it->second.order == order &&
+        it->second.visible == visible) return true;
     it->second.local_transform = transform;
     it->second.order = order;
     it->second.visible = visible;
@@ -225,10 +227,28 @@ bool Scene::update_view(ovl_id id, float opacity, bool interactive, bool visible
     if (it == views_.end() || !std::isfinite(opacity) || opacity < 0.0f || opacity > 1.0f) {
         return false;
     }
+    if (it->second.opacity == opacity && it->second.interactive == interactive &&
+        it->second.visible == visible && (!topmost || it->second.topmost == *topmost)) return true;
     it->second.opacity = opacity;
     it->second.interactive = interactive;
     it->second.visible = visible;
     if (topmost) it->second.topmost = *topmost;
+    ++generation_;
+    return true;
+}
+
+bool Scene::set_view_overlay_parent(ovl_id view, ovl_id parent) {
+    std::unique_lock lock(mutex_);
+    const auto found = views_.find(view), owner = views_.find(parent);
+    if (found == views_.end()) return false;
+    if (found->second.overlay_parent == parent) return true;
+    // Auxiliary Views form a single level: render order and focus resolve to
+    // one primary owner. Reject both ways of introducing a nested chain.
+    if (parent && (owner == views_.end() || view == parent || owner->second.overlay_parent ||
+        std::any_of(views_.begin(), views_.end(), [view](const auto& entry) {
+            return entry.second.overlay_parent == view;
+        }))) return false;
+    found->second.overlay_parent = parent;
     ++generation_;
     return true;
 }
@@ -293,6 +313,7 @@ bool Scene::bind_view_output(ovl_id view, ovl_id output) {
     std::unique_lock lock(mutex_);
     const auto view_it = views_.find(view);
     if (view_it == views_.end() || (output != 0 && !outputs_.contains(output))) return false;
+    if (view_it->second.output == output) return true;
     view_it->second.output = output;
     ++generation_;
     return true;
@@ -381,7 +402,7 @@ std::string Scene::to_json() const {
     for (const View& view : value.views) {
         result["views"].push_back({{"id", view.id}, {"node", view.node}, {"surface", view.surface},
             {"opacity", view.opacity}, {"interactive", view.interactive}, {"visible", view.visible},
-            {"output", view.output}, {"topmost", view.topmost}});
+            {"output", view.output}, {"topmost", view.topmost}, {"overlayParent", view.overlay_parent}});
     }
     for (const Camera& camera : value.cameras) {
         result["cameras"].push_back({{"id", camera.id}, {"node", camera.node},
@@ -447,11 +468,17 @@ std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
     };
     const auto origin = unproject(0.0f), far_point = unproject(1.0f);
     std::optional<PickResult> best;
-    uint32_t best_layer = 0;
+    ViewStack best_stack{};
+    std::unordered_map<ovl_id, const View*> views;
+    for (const auto& view : value.views) views.emplace(view.id, &view);
     for (const View& view : value.views) {
         if (output != 0 && view.output != output) continue;
         if (view.id == skip_view) continue;
         if (!view.visible || !view.interactive || view.opacity <= 0.0f || !is_visible(view.node, 0)) continue;
+        const auto owner = views.find(view.overlay_parent);
+        const View* parent = owner == views.end() ? nullptr : owner->second;
+        if (view.overlay_parent && (!parent || !parent->visible ||
+            parent->output != view.output || !is_visible(parent->node, 0))) continue;
         const Matrix model = world(view.node, 0);
         Matrix inverse_model;
         if (!inverse_matrix(model, inverse_model)) continue;
@@ -471,14 +498,16 @@ std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
         // RenderCore draws equal-order views in ascending entity id. When two
         // coplanar views overlap, the later-drawn view is therefore the one
         // visible on top and must also win input picking.
-        const auto layer = view_layer(view, camera_it->projection, preferred_view);
-        const bool same_layer_wins = best && (order > best->order ||
-            (order == best->order && (layer ? view.id > best->view :
-             distance < best->distance || (distance == best->distance && view.id > best->view))));
-        if (!best || layer > best_layer || (layer == best_layer && same_layer_wins)) {
+        const auto parent_node = parent ? nodes.find(parent->node) : nodes.end();
+        const auto stack = view_stack(view, parent, order, parent_node == nodes.end() ? 0 : parent_node->second->order,
+                                      camera_it->projection, preferred_view);
+        const bool wins = stack[0] || best_stack[0] ? stack > best_stack :
+            order > (best ? best->order : 0) || (best && order == best->order &&
+                (distance < best->distance || (distance == best->distance && view.id > best->view)));
+        if (!best || wins) {
             best = PickResult{view.id, view.node, distance, order,
                               hit_x + 0.5f, 0.5f - hit_y};
-            best_layer = layer;
+            best_stack = stack;
         }
     }
     return best;

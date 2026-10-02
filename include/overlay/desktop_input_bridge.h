@@ -28,6 +28,7 @@ public:
                        std::unordered_map<ovl_id, PopupSurface>& popup_surfaces);
 
     void install();
+    void set_enabled(bool enabled);
     void raw_mouse_button(uint32_t flags, int screen_x, int screen_y);
 
 private:
@@ -66,6 +67,7 @@ private:
     std::unordered_map<ovl_id, ovl_id>& surface_pages_;
     std::unordered_map<ovl_id, PopupSurface>& popup_surfaces_;
     PointerCapture capture_{};
+    bool enabled_{true};
 };
 
 } // namespace overlay

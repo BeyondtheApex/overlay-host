@@ -1,4 +1,6 @@
 #include <overlay/control_plane.h>
+#include <overlay/base64.h>
+#include <overlay/transform_json.h>
 
 #include <nlohmann/json.hpp>
 
@@ -30,38 +32,10 @@ struct CallerScope {
 };
 thread_local const CallerScope* CallerScope::current = nullptr;
 
-bool finite_array(const json& value, size_t count) {
-    return value.is_array() && value.size() == count &&
-        std::all_of(value.begin(), value.end(), [](const json& item) {
-            return item.is_number_float() || item.is_number_integer();
-        });
-}
-
-bool parse_transform(const json& value, Transform& transform) {
-    transform = Transform::identity();
-    if (value.contains("matrix")) {
-        if (!finite_array(value.at("matrix"), 16)) return false;
-        for (size_t index = 0; index < 16; ++index) transform.matrix[index] = value.at("matrix").at(index).get<float>();
-        return std::all_of(transform.matrix.begin(), transform.matrix.end(), [](float v) { return std::isfinite(v); });
-    }
-    const auto position = value.value("position", json::array({0.0, 0.0, 0.0}));
-    const auto scale = value.value("scale", json::array({1.0, 1.0, 1.0}));
-    const auto rotation = value.value("rotation", json::array({0.0, 0.0, 0.0}));
-    if (!finite_array(position, 3) || !finite_array(scale, 3) || !finite_array(rotation, 3)) return false;
-    const float x = rotation.at(0).get<float>(), y = rotation.at(1).get<float>(), z = rotation.at(2).get<float>();
-    const float cx = std::cos(x), sx = std::sin(x), cy = std::cos(y), sy = std::sin(y), cz = std::cos(z), sz = std::sin(z);
-    const float sxv = scale.at(0).get<float>(), syv = scale.at(1).get<float>(), szv = scale.at(2).get<float>();
-    transform.matrix = {
-        (cz * cy) * sxv, (sz * cy) * sxv, (-sy) * sxv, 0.0f,
-        (cz * sy * sx - sz * cx) * syv, (sz * sy * sx + cz * cx) * syv, (cy * sx) * syv, 0.0f,
-        (cz * sy * cx + sz * sx) * szv, (sz * sy * cx - cz * sx) * szv, (cy * cx) * szv, 0.0f,
-        position.at(0).get<float>(), position.at(1).get<float>(), position.at(2).get<float>(), 1.0f};
-    return std::all_of(transform.matrix.begin(), transform.matrix.end(), [](float v) { return std::isfinite(v); });
-}
-
 json operation_json(const OperationManager::Snapshot& operation) {
     return {{"id", operation.id}, {"name", operation.name}, {"state", operation_state_name(operation.state)},
-            {"code", operation.result.code}, {"result", operation.result.json}, {"error", operation.result.error}};
+            {"code", operation.result.code}, {"result", operation.result.json}, {"error", operation.result.error},
+            {"progress", operation.progress.empty() ? json() : json::parse(operation.progress, nullptr, false)}};
 }
 
 json service_json(const ServiceManager::Status& service) {
@@ -72,47 +46,6 @@ json service_json(const ServiceManager::Status& service) {
 json buffer_json(const SharedBufferManager::Info& buffer) {
     return {{"id", buffer.id}, {"owner", buffer.owner}, {"mimeType", buffer.mime_type},
             {"size", buffer.size}, {"generation", buffer.generation}};
-}
-
-const char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-std::string base64_encode(const std::vector<uint8_t>& bytes) {
-    std::string output;
-    output.reserve(((bytes.size() + 2) / 3) * 4);
-    for (size_t index = 0; index < bytes.size(); index += 3) {
-        const uint32_t value = static_cast<uint32_t>(bytes[index]) << 16 |
-            (index + 1 < bytes.size() ? static_cast<uint32_t>(bytes[index + 1]) << 8 : 0) |
-            (index + 2 < bytes.size() ? bytes[index + 2] : 0);
-        output.push_back(kBase64Alphabet[(value >> 18) & 63]);
-        output.push_back(kBase64Alphabet[(value >> 12) & 63]);
-        output.push_back(index + 1 < bytes.size() ? kBase64Alphabet[(value >> 6) & 63] : '=');
-        output.push_back(index + 2 < bytes.size() ? kBase64Alphabet[value & 63] : '=');
-    }
-    return output;
-}
-
-std::optional<std::vector<uint8_t>> base64_decode(const std::string& text) {
-    if (text.empty() || text.size() % 4 != 0) return std::nullopt;
-    std::array<int8_t, 256> table{};
-    table.fill(-1);
-    for (int index = 0; index < 64; ++index) table[static_cast<uint8_t>(kBase64Alphabet[index])] = static_cast<int8_t>(index);
-    std::vector<uint8_t> output;
-    output.reserve(text.size() / 4 * 3);
-    for (size_t index = 0; index < text.size(); index += 4) {
-        const bool third_padding = text[index + 2] == '=';
-        const bool fourth_padding = text[index + 3] == '=';
-        if ((third_padding && !fourth_padding) || (third_padding || fourth_padding) && index + 4 != text.size()) return std::nullopt;
-        const int first = table[static_cast<uint8_t>(text[index])];
-        const int second = table[static_cast<uint8_t>(text[index + 1])];
-        const int third = third_padding ? 0 : table[static_cast<uint8_t>(text[index + 2])];
-        const int fourth = fourth_padding ? 0 : table[static_cast<uint8_t>(text[index + 3])];
-        if (first < 0 || second < 0 || third < 0 || fourth < 0) return std::nullopt;
-        const uint32_t value = static_cast<uint32_t>(first << 18 | second << 12 | third << 6 | fourth);
-        output.push_back(static_cast<uint8_t>(value >> 16));
-        if (!third_padding) output.push_back(static_cast<uint8_t>(value >> 8));
-        if (!fourth_padding) output.push_back(static_cast<uint8_t>(value));
-    }
-    return output;
 }
 
 const char* frame_phase_name(ControlPlane::FramePhase phase) {
@@ -138,7 +71,7 @@ json frame_json(const ControlPlane::FrameStatus& status) {
 }
 
 ControlPlane::ControlPlane()
-    : plugins_(commands_, events_, scene_, input_),
+    : hotkeys_(commands_, input_), plugins_(commands_, events_, scene_, input_),
       script_plugins_(commands_, events_, input_, [this](const std::string& caller, const std::string& name, const std::string& arguments) {
           // Script plugin stdout is read on its own thread. Route mutations to
           // the host loop so HWND, CEF and Scene ownership stays coherent.
@@ -151,6 +84,9 @@ ControlPlane::ControlPlane()
     script_plugins_.set_resource_cleanup([this](const std::string& owner, std::string* error) {
         return cleanup_script_resources(owner, error);
     });
+    script_plugins_.set_wait_pump([this] { drain_main_thread_tasks(4); });
+    hotkeys_.set_owner_lookup([this] { return current_caller(); });
+    plugins_.set_registration_cleanup([this](const std::string& owner) { hotkeys_.remove_defaults(owner); });
     const auto invalid = [](const std::string& message) {
         return CommandResult{OVL_INVALID_ARGUMENT, {}, message};
     };
@@ -356,17 +292,11 @@ ControlPlane::ControlPlane()
     commands_.register_command(
         {"overlay.input.status", "Return host input routing status", 0},
         [this](const std::string&) {
+            if (input_status_provider_) return CommandResult{OVL_OK, input_status_provider_(), {}};
             json value{{"registrations", input_.registration_count()},
-                       {"rawInputOnly", true},
-                       {"systemConsumption", false},
-                       {"focusOwner", "host-output"}};
+                       {"hostHotkeys", true},
+                       {"rawInputObserved", true}};
             return CommandResult{OVL_OK, value.dump(), {}};
-        }, 0);
-
-    commands_.register_command(
-        {"overlay.input.focus", "Deprecated: focus is selected by a native or overlay View click", 0},
-        [](const std::string&) {
-            return CommandResult{OVL_UNSUPPORTED, {}, "focus must be established by an output View"};
         }, 0);
 
     commands_.register_command(
@@ -421,7 +351,10 @@ ControlPlane::ControlPlane()
             json value = json::array();
             for (const CommandDescription& command : commands_.list()) {
                 value.push_back({{"name", command.name}, {"summary", command.summary}, {"flags", command.flags},
-                    {"argumentType", command.flags & OVL_COMMAND_ARGUMENT_BOOL ? "boolean" : "json"}});
+                    {"argumentType", command.flags & OVL_COMMAND_ARGUMENT_BOOL ? "boolean" : "json"},
+                    {"owner", command.owner}, {"category", command.category},
+                    {"parameters", command.parameters}, {"returns", command.returns},
+                    {"userAction", command.user_action}});
             }
             return CommandResult{OVL_OK, value.dump(), {}};
         }, 0);
@@ -472,7 +405,7 @@ ControlPlane::ControlPlane()
                 page_owners_[response.page] = current_caller();
             }
             return CommandResult{OVL_OK, json{{"page", response.page}, {"surface", response.surface},
-                {"node", response.node}, {"view", response.view}}.dump(), {}};
+                {"node", response.node}, {"view", response.view}, {"output", response.output}}.dump(), {}};
         }, 0);
 
     commands_.register_command(
@@ -773,12 +706,53 @@ ControlPlane::ControlPlane()
         {"overlay.scene.view.update", "Update View visibility, opacity, interaction and orthographic topmost", 0},
         [this, invalid](const std::string& arguments) {
             const auto value = json::parse(arguments);
-            if (!scene_.update_view(value.at("id").get<ovl_id>(), value.value("opacity", 1.0f),
-                                    value.value("interactive", true), value.value("visible", true),
+            const ovl_id id = value.at("id").get<ovl_id>();
+            const auto snapshot = scene_.snapshot();
+            const auto found = std::find_if(snapshot.views.begin(), snapshot.views.end(),
+                [id](const View& view) { return view.id == id; });
+            if (found == snapshot.views.end()) return CommandResult{OVL_NOT_FOUND, {}, "View not found"};
+            if (!scene_.update_view(id, value.value("opacity", found->opacity),
+                                    value.value("interactive", found->interactive),
+                                    value.value("visible", found->visible),
                                     value.contains("topmost") ? std::optional<bool>(value.at("topmost").get<bool>()) : std::nullopt)) {
                 return invalid("view update failed");
             }
             return CommandResult{OVL_OK, "{}", {}};
+        }, 0);
+
+    commands_.register_command(
+        {"overlay.commands.describe", "Describe one discovered command", 0},
+        [this](const std::string& arguments) {
+            const auto name = json::parse(arguments).at("name").get<std::string>();
+            for (const CommandDescription& command : commands_.list()) {
+                if (command.name != name) continue;
+                return CommandResult{OVL_OK, json{{"name", command.name}, {"summary", command.summary},
+                    {"flags", command.flags}, {"argumentType", command.flags & OVL_COMMAND_ARGUMENT_BOOL ? "boolean" : "json"},
+                    {"owner", command.owner}, {"category", command.category},
+                    {"parameters", command.parameters}, {"returns", command.returns},
+                    {"userAction", command.user_action}}.dump(), {}};
+            }
+            return CommandResult{OVL_NOT_FOUND, {}, "command not found: " + name};
+        }, 0);
+
+    commands_.register_command(
+        {"overlay.scene.view.overlay", "Associate an auxiliary View with its stacking/visibility owner (0 detaches)", 0},
+        [this](const std::string& args) {
+            const auto value = json::parse(args);
+            if (!scene_.set_view_overlay_parent(value.at("view").get<ovl_id>(), value.value("parent", ovl_id{0})))
+                return CommandResult{OVL_INVALID_ARGUMENT, {}, "invalid auxiliary View relationship"};
+            return CommandResult{OVL_OK, "true", {}};
+        }, 0);
+
+    commands_.register_command(
+        {"overlay.scene.view.output.bind", "Bind a scene View to an Output", 0},
+        [this](const std::string& arguments) {
+            const auto value = json::parse(arguments);
+            const ovl_id view = value.at("view").get<ovl_id>();
+            const ovl_id output = value.at("output").get<ovl_id>();
+            if (!scene_.bind_view_output(view, output))
+                return CommandResult{OVL_NOT_FOUND, {}, "View or Output not found"};
+            return CommandResult{OVL_OK, json{{"view", view}, {"output", output}}.dump(), {}};
         }, 0);
 
     commands_.register_command(
@@ -835,6 +809,16 @@ ControlPlane::ControlPlane()
                 value.value("nearPlane", 0.01f), value.value("farPlane", 1000.0f));
             if (!updated) return invalid("camera update failed");
             return CommandResult{OVL_OK, "{}", {}};
+        }, 0);
+
+    commands_.register_command(
+        {"overlay.scene.outputs.list", "List scene Outputs and their dimensions", 0},
+        [this](const std::string&) {
+            json result = json::array();
+            for (const auto& output : scene_.snapshot().outputs)
+                result.push_back({{"id", output.id}, {"kind", output.kind},
+                    {"width", output.width}, {"height", output.height}});
+            return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
 
     commands_.register_command(
@@ -958,6 +942,7 @@ std::unordered_map<ovl_id, std::string> ControlPlane::scene_entity_owners() cons
 
 bool ControlPlane::cleanup_script_resources(const std::string& owner, std::string* error) {
     const auto cleanup = [this, owner] {
+        hotkeys_.remove_defaults(owner);
         std::vector<ovl_id> pages;
         std::vector<ovl_id> entities;
         {
@@ -1033,9 +1018,15 @@ ControlPlane::FrameStatus ControlPlane::frame_status() const {
 }
 
 void ControlPlane::bind_main_thread() {
-    std::lock_guard lock(main_thread_mutex_);
-    main_thread_id_ = std::this_thread::get_id();
-    main_thread_bound_ = true;
+    {
+        std::lock_guard lock(main_thread_mutex_);
+        main_thread_id_ = std::this_thread::get_id();
+        main_thread_bound_ = true;
+    }
+    hotkeys_.set_async_execution(operations_,
+        [this](const std::string& name, const std::string& arguments, std::stop_token stop,
+               const std::string& caller) { return execute_on_main(name, arguments, stop, caller); },
+        [this] { return current_caller(); });
 }
 
 size_t ControlPlane::drain_main_thread_tasks(size_t maximum) {
@@ -1090,11 +1081,17 @@ CommandResult ControlPlane::invoke_on_main(std::function<CommandResult()> task, 
             if (stop.stop_requested() || shutdown_requested()) return CommandResult{OVL_BUSY, {}, "host is stopping"};
             return task();
         }, std::move(promise));
+        if (main_thread_wake_) main_thread_wake_();
     }
     while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
         if (stop.stop_requested() || shutdown_requested()) return {OVL_BUSY, {}, "host is stopping"};
     }
     return future.get();
+}
+
+void ControlPlane::set_main_thread_wake(std::function<void()> wake) {
+    std::lock_guard lock(main_thread_mutex_);
+    main_thread_wake_ = std::move(wake);
 }
 
 std::string ControlPlane::current_caller() const {

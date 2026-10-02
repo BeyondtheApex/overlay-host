@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
-const [pluginPath] = process.argv.slice(2);
+const [pluginPath, pluginId] = process.argv.slice(2);
 if (!pluginPath) throw new Error('plugin entry path is required');
 
 let nextId = 1;
@@ -27,13 +27,15 @@ function registerInput(type, options, handler) {
 }
 
 const overlay = Object.freeze({
+  plugin: Object.freeze({ id: pluginId }),
   host: Object.freeze({ call: hostCall }),
   commands: Object.freeze({
-    register(name, summary, handler) {
+    register(name, summary, handler, options = {}) {
       if (typeof name !== 'string' || typeof handler !== 'function') throw new TypeError('command name and handler are required');
       const token = `command-${nextId++}`;
       commands.set(token, handler);
-      send({ type: 'registerCommand', token, name, summary: String(summary ?? '') });
+      send({ type: 'registerCommand', token, name, summary: String(summary ?? ''),
+        flags: options.argumentType === 'boolean' ? 1 : 0 });
       return token;
     },
   }),
@@ -43,8 +45,7 @@ const overlay = Object.freeze({
       return registerInput('registerInput', options ?? {}, handler);
     },
     hotkey(options, handler) {
-      if (typeof handler !== 'function') throw new TypeError('hotkey handler is required');
-      return registerInput('registerHotkey', options ?? {}, handler);
+      throw new Error('Hotkeys are host-managed; register a command and a default binding.');
     },
   }),
 });

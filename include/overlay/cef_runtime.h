@@ -58,6 +58,7 @@ public:
         bool closing{};
         bool loading{};
         bool devtools{};
+        double zoom_level{};
         bool renderer_crashed{};
         std::string url;
     };
@@ -99,7 +100,9 @@ public:
                         bool key_up, uint32_t modifiers, uint32_t character = 0);
     bool send_ime_composition(int64_t page_id, const std::string& text,
                               int selection_start, int selection_end, bool commit);
+    bool paste_page(int64_t page_id);
     bool cancel_ime_composition(int64_t page_id);
+    bool set_page_zoom(int64_t page_id, double level);
     bool resize_page(int64_t page_id, uint32_t width, uint32_t height);
     bool set_page_visible(int64_t page_id, bool visible);
     bool navigate_page(int64_t page_id, const std::string& url);

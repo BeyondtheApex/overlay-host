@@ -2,6 +2,19 @@
 
 日期：2026-09-27 · 对应规范：`desktop-overlay-spec.md` v0.7；开发同时遵守 `ai-work-rules.md`。
 
+## 2026-10-02 View 切换器与菜单修复验收
+
+- 左右 Alt+S 首次触发显示非交互置顶缩略图条，保持 Alt 再按 S 切换，松开 Alt 提交隐藏；单按 Alt 不显示，系统 Alt+Tab 保留。外部焦点下也能打开并聚焦隐藏 View。快速按下/松开在插件串行队列内完成，不发生松开后迟到显示。
+- CEF popup 显式记录所属 View；点击菜单保持父 View 焦点。菜单渲染和拾取使用相同父级层叠排序，不再使用独立常数 order；父 View 隐藏、解绑或销毁后辅助层不可见且不可拾取。独立窗口菜单不再套用父文档的 passthrough 或标题栏动作区域。
+- 真实桌面测试覆盖高 order=20000 的 topmost 父 View、连续菜单选择，以及插件停止后的默认绑定/页面清理。回读测试覆盖静态页面、24 次取消、16 个未领取结果的超时回收；1 FPS 下命令泵保持响应。
+- `overlay_keyboard_capture_tests` 通过下游 hook 检查外部、原生和 Overlay 三种焦点域。显式 Alt+Tab 绑定仍可捕获完整配对；当前 Alt+S 默认只捕获 S，Alt 原事件放行，按输入顺序观察 Alt 释放。没有 Alt+Tab 绑定时系统切换的四个事件全部放行。
+- 新建 `about:blank` 原生测试页的合成 popup 首帧纹理问题尚未确认影响实际管理面板；管理面板选单按用户观察正常。按用户要求不继续扩展这项调查。合成探针需显式设置 `OVERLAY_TEST_SYNTHETIC_NATIVE_POPUP=1`，不将其作为管理面板故障或默认测试已通过的依据。
+- 构建命令：配置 VS 2026 x64 环境后 `cmake --build build --parallel 4`。回归命令：`ctest --test-dir build --output-on-failure` 和 `node tests/switcher_popup_runtime_test.mjs build/overlay_host.exe`。剪贴板测试在用户剪贴板非空时主动跳过。
+
+这里更新上述特定路径的验收状态；下文较早记录中的跨布局、复杂编辑器、系统 TSF 等范围不由这些回归代替。
+
+View 编辑器由 `plugins/view_editor` 独立拥有命令、建议快捷键和 UI；默认 Ctrl+Shift+R。拖动期间只实时更新遮罩，释放鼠标后提交一次目标变换，透明度和 Page zoom 修改不自动关闭遮罩。宿主提供矩阵／TRS 六自由度变换、Page zoom、辅助 View 归属与通用插件 Page 请求；当前遮罩 UI 处理正交输出的二维拖动和缩放，并保留目标的三维基向量。契约和验证入口见 `plugins/view_editor/README.md`。
+
 **当前状态：核心控制面、原生与 JS/TS 插件 ABI、CLI、单实例窗口、CEF OSR、CEF GPU Surface 桥接、Slang-RHI D3D12 合成和 DirectComposition 透明输出已在本机完成构建及运行验证；输入路由、iframe/ShadowRoot 区域合成、插件回调安全停用和主线程控制面调度已实现。多 pass、TSF/IME、GPU 恢复和跨后端能力仍未实现。** 清单按能力组织，不要求为了形式上的阶段边界反复拆分实现。
 
 ## 当前实现盘点

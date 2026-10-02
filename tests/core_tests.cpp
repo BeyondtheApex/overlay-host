@@ -223,6 +223,119 @@ int main() {
         }));
     }
     {
+        overlay::Scene scene;
+        const auto camera_node = scene.create_node(0);
+        const auto camera = scene.create_camera(camera_node, overlay::ProjectionKind::Orthographic, 1);
+        const auto page_node = scene.create_node(0);
+        const auto surface = scene.create_surface("popup-owner-test", 100, 100);
+        const auto page = scene.create_view(page_node, surface);
+        auto transform = overlay::Transform::identity(); transform.matrix[14] = 10;
+        assert(scene.update_node(page_node, transform, 20000, true));
+        assert(scene.update_view(page, 1, true, true, true));
+        const auto popup_node = scene.create_node(page_node);
+        const auto popup = scene.create_view(popup_node, surface);
+        assert(scene.update_view(popup, 1, true, true, true));
+        assert(scene.set_view_overlay_parent(popup, page));
+        assert(!scene.set_view_overlay_parent(page, popup));
+        const auto other = scene.create_view(camera_node, surface);
+        assert(scene.update_view(other, 1, false, false));
+        assert(!scene.set_view_overlay_parent(page, other));
+        assert(!scene.set_view_overlay_parent(other, popup));
+        assert(scene.set_view_overlay_parent(popup, 0));
+        assert(scene.set_view_overlay_parent(popup, page));
+        assert(scene.pick(camera, 50, 50, 100, 100, 0, 0, page)->view == popup);
+        assert(scene.update_view(page, 0, true, true));
+        assert(scene.pick(camera, 50, 50, 100, 100, 0, 0, page)->view == popup);
+        assert(scene.update_view(page, 1, true, false));
+        assert(!scene.pick(camera, 50, 50, 100, 100));
+        assert(scene.update_view(page, 1, true, true));
+        const auto output = scene.create_output("popup-test", 100, 100, true, camera);
+        assert(scene.bind_view_output(page, output));
+        assert(!scene.pick(camera, 50, 50, 100, 100, 0, page)); // stale popup on another output
+        assert(scene.bind_view_output(page, 0));
+        const overlay::View owner{page,page_node,surface,1,true,true,0,true};
+        const overlay::View child{popup,popup_node,surface,1,true,true,0,true,page};
+        assert(overlay::view_stack(child,&owner,0,20000,overlay::ProjectionKind::Orthographic,page) >
+               overlay::view_stack(owner,nullptr,20000,0,overlay::ProjectionKind::Orthographic,page));
+        assert(scene.update_view(popup, 1, true, false));
+        assert(scene.pick(camera, 50, 50, 100, 100, 0, 0, page)->view == page);
+    }
+    {
+        overlay::ControlPlane control;
+        control.bind_main_thread();
+        std::vector<std::string> calls;
+        control.commands().register_command({"switch.active", "", OVL_COMMAND_ARGUMENT_BOOL},
+            [&](const std::string& args) { calls.push_back(args); return overlay::CommandResult{OVL_OK,args,{}}; }, 0);
+        control.commands().register_command({"switch.next", "", 0},
+            [&](const std::string&) { calls.push_back("next"); return overlay::CommandResult{OVL_OK,"true",{}}; }, 0);
+        std::string error;
+        assert(control.hotkeys().register_default(nlohmann::json{{"id","switch.alt"},{"key",18},
+            {"mode","hold"},{"command","switch.active"},{"down",true},{"up",false}}, &error));
+        assert(control.hotkeys().register_default(nlohmann::json{{"id","switch.next"},{"key",9},{"modifiers",4},
+            {"mode","press"},{"steps",nlohmann::json::array({{{"command","switch.next"}}})}}, &error));
+        const auto global = control.hotkeys().global_bindings();
+        assert(std::find(global.begin(),global.end(),std::pair<uint32_t,uint32_t>{0xa4,0}) != global.end());
+        assert(std::find(global.begin(),global.end(),std::pair<uint32_t,uint32_t>{0xa5,0}) != global.end());
+        auto key = [&](uint32_t code, int scan, bool down) {
+            return control.input().dispatch({overlay::RoutedInputKind::Keyboard,0,code,scan,0,0,0,down}).consumed;
+        };
+        for (int scan : {0x38,0xe038}) {
+            assert(key(18,scan,true));
+            assert(key(9,0xf,true)); assert(key(9,0xf,false));
+            assert(key(9,0xf,true)); assert(key(9,0xf,false));
+            assert(key(18,scan,false));
+        }
+        assert((calls == std::vector<std::string>{"true","next","next","false","true","next","next","false"}));
+        assert(control.operations().list().empty());
+        calls.clear();
+        assert(key(18,0x38,true)); assert(key(18,0xe038,true));
+        assert(key(18,0x38,false));
+        assert((calls == std::vector<std::string>{"true"}));
+        assert(key(18,0xe038,false));
+        assert((calls == std::vector<std::string>{"true","false"}));
+        control.hotkeys().remove_defaults("switch");
+        assert(control.hotkeys().global_bindings().empty());
+        calls.clear();
+        assert(control.hotkeys().register_default(nlohmann::json{{"id","switch.chord"},{"key",83},{"modifiers",4},
+            {"holdModifiers",4},{"mode","hold"},{"command","switch.active"},{"down",true},{"up",false}}, &error));
+        assert(!control.hotkeys().register_default(nlohmann::json{{"id","switch.bad"},{"key",83},{"modifiers",4},
+            {"holdModifiers",2},{"mode","hold"},{"command","switch.active"},{"down",true},{"up",false}}, &error));
+        assert(!key(18,0x38,true));
+        assert(key(83,0x1f,true)); assert(key(83,0x1f,false));
+        assert((calls == std::vector<std::string>{"true"}));
+        assert(key(83,0x1f,true)); assert(key(83,0x1f,false));
+        assert(!key(18,0xe038,true)); assert(!key(18,0x38,false));
+        assert((calls == std::vector<std::string>{"true","true"}));
+        assert(!key(18,0xe038,false));
+        assert((calls == std::vector<std::string>{"true","true","false"}));
+        calls.clear();
+        assert(!key(18,0x38,true)); assert(key(83,0x1f,true));
+        assert(!key(18,0x38,false)); assert(key(83,0x1f,false));
+        assert((calls == std::vector<std::string>{"true","false"}));
+        // No stale cancellation may swallow the next invocation.
+        assert(!key(18,0x38,true)); assert(key(83,0x1f,true)); assert(key(83,0x1f,false));
+        assert(!key(18,0x38,false));
+        assert((calls == std::vector<std::string>{"true","false","true","false"}));
+        calls.clear();
+        // WM_KEY releases can precede the captured queue. Only its ordered
+        // observation may close a captured hold; raw-started holds use raw up.
+        const auto source_key = [&](uint32_t code, int scan, bool down, uint32_t flags, int modifiers) {
+            return control.input().dispatch({overlay::RoutedInputKind::Keyboard,flags,code,scan,modifiers,0,0,down}).consumed;
+        };
+        source_key(18,0x38,true,overlay::InputFlagUnorderedModifiers,0);
+        source_key(83,0x1f,true,overlay::InputFlagCaptured,4);
+        source_key(83,0x1f,false,overlay::InputFlagCaptured,4);
+        source_key(18,0x38,false,overlay::InputFlagUnorderedModifiers,0);
+        assert((calls == std::vector<std::string>{"true"}));
+        source_key(18,0x38,false,overlay::InputFlagObserved,0);
+        assert((calls == std::vector<std::string>{"true","false"}));
+        source_key(18,0x38,true,overlay::InputFlagUnorderedModifiers,0);
+        source_key(83,0x1f,true,overlay::InputFlagUnorderedModifiers,0);
+        source_key(83,0x1f,false,overlay::InputFlagUnorderedModifiers,0);
+        source_key(18,0x38,false,overlay::InputFlagUnorderedModifiers,0);
+        assert((calls == std::vector<std::string>{"true","false","true","false"}));
+    }
+    {
         overlay::ControlPlane tree;
         const auto root = tree.scene().create_node(0, "root");
         const auto child = tree.scene().create_node(root, "child");
@@ -289,6 +402,62 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         const auto canceled = operations.execute("overlay.operation.query", nlohmann::json{{"id", delayed_id}}.dump());
         assert(nlohmann::json::parse(canceled.json).at("state") == "canceled");
+    }
+    {
+        overlay::ControlPlane sequenced;
+        sequenced.bind_main_thread();
+        std::vector<int> calls;
+        sequenced.commands().register_command({"test.step", "Record a sequence step", 0},
+            [&calls](const std::string& arguments) {
+                const int value = nlohmann::json::parse(arguments).at("value").get<int>();
+                calls.push_back(value);
+                return overlay::CommandResult{OVL_OK, nlohmann::json{{"value", value}}.dump(), {}};
+            }, 0);
+        sequenced.commands().register_command({"test.nested", "Run a nested operation", 0},
+            [&sequenced](const std::string& arguments) {
+                const int delay = nlohmann::json::parse(arguments).value("delay", 20);
+                const auto id = sequenced.operations().schedule("nested", std::chrono::milliseconds(delay),
+                    [&sequenced](std::stop_token stop) {
+                        return sequenced.execute_on_main("test.step", R"({"value":2})", stop);
+                    });
+                return overlay::CommandResult{OVL_OK, nlohmann::json{{"operation", id}}.dump(), {}};
+            }, 0);
+        const auto await_operation = [&sequenced](uint64_t id) {
+            for (int attempt = 0; attempt < 400; ++attempt) {
+                sequenced.drain_main_thread_tasks();
+                const auto result = nlohmann::json::parse(sequenced.execute("overlay.operation.query",
+                    nlohmann::json{{"id", id}}.dump()).json);
+                if (result.at("state") != "pending" && result.at("state") != "running") return result;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            throw std::runtime_error("sequence operation did not finish");
+        };
+        const auto started = sequenced.execute("overlay.command.sequence.run", R"({"steps":[
+            {"command":"test.step","args":{"value":1},"saveAs":"first"},
+            {"command":"test.nested"},
+            {"command":"test.step","args":{"value":{"$result":"first.value"}}}]})");
+        assert(started.code == OVL_OK);
+        const auto finished = await_operation(nlohmann::json::parse(started.json).at("operation").get<uint64_t>());
+        assert(finished.at("state") == "succeeded");
+        assert(finished.at("progress").at("step") == 3);
+        assert(nlohmann::json::parse(finished.at("result").get<std::string>()).at("completed").size() == 3);
+        assert((calls == std::vector<int>{1, 2, 1}));
+        const auto cancelable = sequenced.execute("overlay.command.sequence.run", R"({"steps":[
+            {"command":"test.step","args":{"value":3}},
+            {"command":"test.nested","args":{"delay":1000}},
+            {"command":"test.step","args":{"value":4}}]})");
+        const auto id = nlohmann::json::parse(cancelable.json).at("operation").get<uint64_t>();
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            sequenced.drain_main_thread_tasks();
+            const auto result = nlohmann::json::parse(sequenced.execute("overlay.operation.query",
+                nlohmann::json{{"id", id}}.dump()).json);
+            if (result.at("progress").is_object() && result.at("progress").value("step", 0) == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(sequenced.execute("overlay.operation.cancel", nlohmann::json{{"id", id}}.dump()).code == OVL_OK);
+        const auto canceled = await_operation(id);
+        assert(canceled.at("state") == "canceled");
+        assert((calls == std::vector<int>{1, 2, 1, 3}));
     }
     {
         const auto root = std::filesystem::temp_directory_path() /
@@ -361,6 +530,8 @@ int main() {
         const std::filesystem::path plugin_path = OVERLAY_TEST_PLUGIN_PATH;
         std::string lifecycle_error;
         assert(lifecycle.plugins().load(plugin_path.parent_path(), "overlay_lifecycle_test_plugin", "1.0.0", &lifecycle_error));
+        assert(lifecycle.hotkeys().register_default(nlohmann::json{{"id","overlay_lifecycle_test_plugin.press"},
+            {"key",135},{"steps",nlohmann::json::array({{{"command","lifecycle.block"}}})}}, &lifecycle_error));
         const auto orphan_present = [&] {
             const auto snapshot = lifecycle.scene().snapshot();
             return std::any_of(snapshot.nodes.begin(), snapshot.nodes.end(), [](const auto& node) {
@@ -383,6 +554,7 @@ int main() {
         assert(stopping.get());
         assert(lifecycle.execute("lifecycle.block", "{}").code == OVL_NOT_FOUND);
         assert(!orphan_present());
+        assert(nlohmann::json::parse(lifecycle.execute("overlay.hotkey.list", "{}").json).at("bindings").empty());
     }
 #endif
 #if defined(_WIN32)
@@ -461,6 +633,179 @@ int main() {
         input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 0xa2, 0, 0, 5, 0, false});
         input.dispatch({overlay::RoutedInputKind::Keyboard, 0, 0xa0, 0, 0, 6, 0, false});
     }
+    {
+        overlay::ControlPlane hotkeys;
+        bool state = false;
+        int calls = 0;
+        hotkeys.commands().register_command({"test.bool.set", "Set test state", OVL_COMMAND_ARGUMENT_BOOL},
+            [&state, &calls](const std::string& args) {
+                state = nlohmann::json::parse(args).get<bool>();
+                ++calls;
+                return overlay::CommandResult{OVL_OK, nlohmann::json(state).dump(), {}};
+            }, 0);
+        hotkeys.commands().register_command({"test.bool.get", "Get test state", 0},
+            [&state](const std::string&) { return overlay::CommandResult{OVL_OK, nlohmann::json(state).dump(), {}}; }, 0);
+        hotkeys.commands().register_command({"test.increment", "Increment test count", 0},
+            [&calls](const std::string&) { return overlay::CommandResult{OVL_OK, nlohmann::json(++calls).dump(), {}}; }, 0);
+        std::string reason;
+        assert(hotkeys.hotkeys().register_default(nlohmann::json{{"id", "toggle"}, {"key", 'T'},
+            {"mode", "toggle"}, {"command", "test.bool.set"}, {"stateCommand", "test.bool.get"}}, &reason));
+        assert(hotkeys.hotkeys().register_default(nlohmann::json{{"id", "hold"}, {"key", 'H'},
+            {"mode", "hold"}, {"command", "test.bool.set"}, {"down", false}, {"up", true}}, &reason));
+        assert(nlohmann::json::parse(hotkeys.execute("overlay.hotkey.list", "{}").json).at("revision") == 1);
+        auto key = [&hotkeys](uint32_t code, bool down, uint64_t time) {
+            return hotkeys.input().dispatch({overlay::RoutedInputKind::Keyboard, 0, code, 0, 0, time, 0, down}).consumed;
+        };
+        assert(key('T', true, 1) && state);
+        assert(key('T', true, 2) && state && calls == 1);
+        assert(key('T', false, 3) && state && calls == 1);
+        assert(key('T', true, 4) && !state);
+        assert(key('T', false, 5));
+        assert(key('H', true, 6) && !state);
+        assert(key('H', false, 7) && state);
+        assert(calls == 4);
+        const auto sequence = hotkeys.execute("overlay.command.sequence.run",
+            R"({"steps":[{"command":"test.increment","saveAs":"first"},{"command":"test.increment","repeat":2}]})");
+        assert(sequence.code == OVL_OK);
+        assert(nlohmann::json::parse(sequence.json).at("completed").size() == 3);
+        assert(nlohmann::json::parse(sequence.json).at("results").at("first") == 5);
+        assert(hotkeys.execute("overlay.hotkey.validate",
+            R"({"id":"bad-ref","key":66,"mode":"press","steps":[{"command":"test.bool.set","args":{"$result":"missing"}}]})").code == OVL_INVALID_ARGUMENT);
+        assert(hotkeys.execute("overlay.hotkey.validate",
+            R"({"id":"good-ref","key":66,"mode":"press","steps":[{"command":"test.bool.get","saveAs":"actual"},{"command":"test.bool.set","args":{"$result":"actual"}}]})").code == OVL_OK);
+        assert(hotkeys.execute("overlay.command.sequence.run",
+            R"({"steps":[{"command":"test.bool.set","args":{}}]})").code == OVL_INVALID_ARGUMENT);
+        const auto failed_reference = hotkeys.execute("overlay.command.sequence.run",
+            R"({"steps":[{"command":"test.bool.get","saveAs":"actual"},{"command":"test.bool.get","args":{"$result":"actual.missing"}}]})");
+        assert(failed_reference.code == OVL_INVALID_ARGUMENT);
+        assert(nlohmann::json::parse(failed_reference.json).at("failedStep") == 1);
+        const auto conflict = hotkeys.execute("overlay.hotkey.validate",
+            R"({"id":"other","key":84,"mode":"press","steps":[{"command":"test.increment"}]})");
+        assert(conflict.code == OVL_ALREADY_EXISTS);
+        const auto snapshot = nlohmann::json::parse(hotkeys.execute("overlay.hotkey.list", "{}").json);
+        assert(snapshot.at("bindings").size() == 2);
+        const auto revision_before_capture_failure = snapshot.at("revision");
+        hotkeys.hotkeys().set_capture_error(5);
+        const auto unavailable = nlohmann::json::parse(hotkeys.execute("overlay.hotkey.list", "{}").json);
+        assert(unavailable.at("revision") == revision_before_capture_failure);
+        assert(!unavailable.at("bindings").at(0).at("effective").get<bool>());
+        assert(unavailable.at("bindings").at(0).at("captureAvailable") == false);
+        assert(hotkeys.execute("overlay.hotkey.capture.begin", "{}").code == OVL_BUSY);
+        hotkeys.hotkeys().set_capture_error(0);
+        assert(hotkeys.execute("overlay.hotkey.validate",
+            R"({"id":"reserved","key":46,"modifiers":6,"steps":[{"command":"test.increment"}]})").code == OVL_INVALID_ARGUMENT);
+        const auto configured = hotkeys.execute("overlay.hotkey.put", nlohmann::json{{"id", "user-increment"},
+            {"expectedRevision", snapshot.at("revision")}, {"binding", {{"key", 'J'}, {"mode", "press"},
+            {"steps", {{{"command", "test.increment"}}}}}}}.dump());
+        assert(configured.code == OVL_OK);
+        const auto saved = nlohmann::json::parse(configured.json);
+        assert(saved.at("revision") == snapshot.at("revision").get<uint64_t>() + 1);
+        const auto stale = hotkeys.execute("overlay.hotkey.put", nlohmann::json{{"id", "user-increment"},
+            {"expectedRevision", snapshot.at("revision")}, {"binding", {{"key", 'L'}, {"mode", "press"},
+            {"steps", {{{"command", "test.increment"}}}}}}}.dump());
+        assert(stale.code == OVL_BUSY);
+        const auto conflicting = hotkeys.execute("overlay.hotkey.put", nlohmann::json{{"id", "user-increment"},
+            {"binding", {{"key", 'T'}, {"mode", "press"}, {"steps", {{{"command", "test.increment"}}}}}}}.dump());
+        assert(conflicting.code == OVL_ALREADY_EXISTS);
+        const auto applied = hotkeys.execute("overlay.hotkey.apply", nlohmann::json{{"expectedRevision", saved.at("revision")},
+            {"changes", {{{"action", "enable"}, {"id", "toggle"}, {"enabled", false}},
+                {{"action", "put"}, {"id", "user-increment"}, {"binding", {{"key", 'T'},
+                    {"mode", "press"}, {"steps", {{{"command", "test.increment"}}}}}}}}}}.dump());
+        assert(applied.code == OVL_OK);
+        assert(key('T', true, 20));
+        key('T', false, 21);
+        assert(calls == 8);
+        const auto reset = hotkeys.execute("overlay.hotkey.reset", R"({"all":true})");
+        assert(reset.code == OVL_OK);
+        assert(nlohmann::json::parse(reset.json).at("bindings").size() == 2);
+        const auto invalid_import = hotkeys.execute("overlay.hotkey.import",
+            R"({"version":1,"overrides":{"bad":{"id":"bad","key":0}}})");
+        assert(invalid_import.code == OVL_INVALID_ARGUMENT);
+        assert(nlohmann::json::parse(hotkeys.execute("overlay.hotkey.list", "{}").json).at("revision") ==
+            nlohmann::json::parse(reset.json).at("revision"));
+        assert(hotkeys.hotkeys().register_default(nlohmann::json{{"id", "shift-alone"}, {"key", 0x10},
+            {"mode", "press"}, {"steps", {{{"command", "test.increment"}}}}}, &reason));
+        assert(!key(0x10, true, 22));
+        key('A', true, 23); key('A', false, 24);
+        assert(!key(0x10, false, 25));
+        assert(calls == 8);
+        assert(!key(0x10, true, 26));
+        assert(!key(0x10, false, 27));
+        assert(calls == 9);
+    }
+    {
+        // Raw/native/hook paths keep the generic key for IME text processing,
+        // but shortcuts distinguish the physical modifier side by scan code.
+        assert(overlay::physical_keyboard_key(0x10, 0x2a) == 0xa0);
+        assert(overlay::physical_keyboard_key(0x10, 0x36) == 0xa1);
+        assert(overlay::physical_keyboard_key(0x11, 0x1d) == 0xa2);
+        assert(overlay::physical_keyboard_key(0x11, 0xe01d) == 0xa3);
+        assert(overlay::physical_keyboard_key(0x12, 0x38) == 0xa4);
+        assert(overlay::physical_keyboard_key(0x12, 0xe038) == 0xa5);
+        overlay::ControlPlane hotkeys;
+        int left = 0, right = 0;
+        hotkeys.commands().register_command({"test.left", "Left Shift", 0},
+            [&left](const std::string&) { return overlay::CommandResult{OVL_OK, nlohmann::json(++left).dump(), {}}; }, 0);
+        hotkeys.commands().register_command({"test.right", "Right Shift", 0},
+            [&right](const std::string&) { return overlay::CommandResult{OVL_OK, nlohmann::json(++right).dump(), {}}; }, 0);
+        std::string reason;
+        assert(hotkeys.hotkeys().register_default(nlohmann::json{{"id", "left"}, {"key", 0xa0},
+            {"steps", {{{"command", "test.left"}}}}}, &reason));
+        assert(hotkeys.hotkeys().register_default(nlohmann::json{{"id", "right"}, {"key", 0xa1},
+            {"steps", {{{"command", "test.right"}}}}}, &reason));
+        auto key = [&hotkeys](uint32_t scan, bool down) {
+            return hotkeys.input().dispatch({overlay::RoutedInputKind::Keyboard, 0, 0x10,
+                static_cast<int32_t>(scan), 0, 0, 0, down}).consumed;
+        };
+        assert(!key(0x2a, true));
+        assert(!key(0x36, true));
+        assert(hotkeys.input().current_modifiers() == overlay::InputModifierShift);
+        assert(!key(0x2a, false));
+        assert(hotkeys.input().current_modifiers() == overlay::InputModifierShift);
+        assert(!key(0x36, false));
+        assert(left == 0 && right == 0);
+        assert(!key(0x36, true));
+        assert(!key(0x36, false));
+        assert(left == 0 && right == 1);
+        const auto begun = hotkeys.execute("overlay.hotkey.capture.begin", "{}");
+        assert(begun.code == OVL_OK);
+        const auto capture = nlohmann::json::parse(begun.json).at("capture").get<uint64_t>();
+        assert(key(0x2a, true));
+        assert(key(0x2a, false));
+        const auto captured = hotkeys.execute("overlay.hotkey.capture.get",
+            nlohmann::json{{"capture", capture}}.dump());
+        assert(captured.code == OVL_OK && nlohmann::json::parse(captured.json).at("key").at("key") == 0xa0);
+        assert(left == 0);
+        assert(hotkeys.execute("overlay.hotkey.capture.end", nlohmann::json{{"capture", capture}}.dump()).code == OVL_OK);
+        const auto begun_again = hotkeys.execute("overlay.hotkey.capture.begin", "{}");
+        const auto capture_again = nlohmann::json::parse(begun_again.json).at("capture").get<uint64_t>();
+        assert(hotkeys.input().dispatch({overlay::RoutedInputKind::Keyboard, 0, 'J', 0, 0, 0, 0, true}).consumed);
+        assert(hotkeys.execute("overlay.hotkey.capture.end",
+            nlohmann::json{{"capture", capture_again}}.dump()).code == OVL_OK);
+        assert(hotkeys.input().dispatch({overlay::RoutedInputKind::Keyboard, 0, 'J', 0, 0, 0, 0, false}).consumed);
+    }
+    {
+        overlay::ControlPlane held;
+        bool state = false;
+        int calls = 0;
+        held.commands().register_command({"test.hold.set", "Set held state", OVL_COMMAND_ARGUMENT_BOOL},
+            [&state, &calls](const std::string& args) {
+                state = nlohmann::json::parse(args).get<bool>();
+                ++calls;
+                return overlay::CommandResult{OVL_OK, nlohmann::json(state).dump(), {}};
+            }, 0);
+        std::string error;
+        assert(held.hotkeys().register_default({{"id", "focused-hold"}, {"key", 'Q'},
+            {"context", "focus"}, {"mode", "hold"}, {"command", "test.hold.set"},
+            {"down", true}, {"up", false}}, &error));
+        overlay::RoutedInputEvent event{overlay::RoutedInputKind::Keyboard, 0, 'Q', 0, 0, 0, 0,
+            true, 1, 42, 43, 1, {}};
+        assert(held.input().dispatch(event).consumed && state);
+        held.hotkeys().cancel_non_global();
+        assert(!state && calls == 2);
+        event.pressed = false;
+        assert(held.input().dispatch(event).consumed && calls == 2);
+    }
 #if defined(_WIN32) && defined(OVERLAY_SOURCE_DIR)
     {
         const auto root = std::filesystem::temp_directory_path() / "overlay_script_plugin_test";
@@ -471,10 +816,14 @@ int main() {
             std::ofstream manifest(root / "plugin.json");
             manifest << R"({"entry":"plugin.mts","backgroundService":true})";
             std::ofstream script(root / "plugin.mts");
-            script << R"JS(export function activate(overlay: any) {
+            script << R"JS(export async function activate(overlay: any) {
                 let hits = 0;
-                overlay.input.hotkey({virtualKey: 75, modifiers: 2, priority: 10, consume: true}, () => { hits += 1; return true; });
+                overlay.commands.register('script.test.increment', 'increment through host binding', () => ({hits: ++hits}));
                 overlay.commands.register('script.test.status', 'test script status', () => ({hits}));
+                await overlay.host.call('overlay.hotkey.default.register', {
+                    id: `${overlay.plugin.id}.increment`, key: 75, modifiers: 2, context: 'global', mode: 'press',
+                    steps: [{command: 'script.test.increment'}]
+                });
             })JS";
         }
         overlay::ControlPlane scripted;

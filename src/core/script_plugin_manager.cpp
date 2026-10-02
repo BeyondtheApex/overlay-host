@@ -127,12 +127,20 @@ CommandResult invoke(ScriptPluginManager::Instance& instance, const char* type, 
         return {OVL_INTERNAL_ERROR, {}, "failed to send request to script plugin"};
     }
     lock.lock();
-    if (!instance.response_cv.wait_for(lock, std::chrono::seconds(5), [&] {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!instance.stopped) {
         const auto it = instance.pending.find(id);
-        return instance.stopped || (it != instance.pending.end() && it->second.done);
-    })) {
-        instance.pending.erase(id);
-        return {OVL_BUSY, {}, "script plugin request timed out"};
+        if (it != instance.pending.end() && it->second.done) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            instance.pending.erase(id);
+            return {OVL_BUSY, {}, "script plugin request timed out"};
+        }
+        instance.response_cv.wait_for(lock, std::chrono::milliseconds(5));
+        lock.unlock();
+        // A script callback may call the host while the host waits here.
+        // Pump queued host work only on the bound main thread.
+        instance.manager->pump_while_waiting();
+        lock.lock();
     }
     const auto it = instance.pending.find(id);
     if (it == instance.pending.end()) return {OVL_BUSY, {}, "script plugin stopped"};
@@ -162,7 +170,7 @@ bool spawn_node(ScriptPluginManager::Instance& instance, const std::filesystem::
     startup.hStdOutput = child_stdout_write;
     startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION process{};
-    std::wstring command = L"node --experimental-transform-types \"" + runner.wstring() + L"\" \"" + entry.wstring() + L"\"";
+    std::wstring command = L"node --experimental-transform-types \"" + runner.wstring() + L"\" \"" + entry.wstring() + L"\" \"" + std::wstring(instance.id.begin(), instance.id.end()) + L"\"";
     const BOOL created = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW, nullptr, instance.package_root.wstring().c_str(), &startup, &process);
     CloseHandle(child_stdin_read);
@@ -394,6 +402,12 @@ bool ScriptPluginManager::stop(const std::string& id, std::string* error) {
     return cleaned;
 }
 
+std::filesystem::path ScriptPluginManager::package_root(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = instances_.find(id);
+    return found == instances_.end() ? std::filesystem::path{} : found->second->package_root;
+}
+
 std::vector<std::string> ScriptPluginManager::list() const {
     std::lock_guard lock(mutex_);
     std::vector<std::string> result;
@@ -437,7 +451,8 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
         const std::string name = message.value("name", "");
         std::lock_guard registration_lock(instance.mutex);
         if (!instance.callback_gate->is_accepting()) return false;
-        const auto registration = commands_.register_command({name, message.value("summary", ""), 0},
+        const auto registration = commands_.register_command({name, message.value("summary", ""),
+            message.value("flags", 0u) & OVL_COMMAND_ARGUMENT_BOOL, instance.id},
             [&instance, token, gate = instance.callback_gate](const std::string& arguments) {
                 CallbackLease lease(gate);
                 if (!lease) return CommandResult{OVL_BUSY, {}, "script plugin is stopping"};
@@ -448,6 +463,8 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
         return true;
     }
     if (type == "registerInput" || type == "registerHotkey") {
+        if (type == "registerHotkey" ||
+            (message.value("eventMask", 0u) & input_kind_mask(RoutedInputKind::Keyboard))) return false;
         if (!instance.callback_gate->is_accepting()) return false;
         const std::string token = message.value("token", "");
         const int priority = message.value("priority", 0);
@@ -463,12 +480,7 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
         std::lock_guard registration_lock(instance.mutex);
         if (!instance.callback_gate->is_accepting()) return false;
         InputRouter::RegistrationId registration = 0;
-        if (type == "registerInput") {
-            registration = input_.subscribe(message.value("eventMask", 0u), priority, consume, std::move(handler));
-        } else {
-            registration = input_.register_hotkey(message.value("virtualKey", 0u), message.value("modifiers", 0u),
-                                                 priority, consume, std::move(handler));
-        }
+        registration = input_.subscribe(message.value("eventMask", 0u), priority, consume, std::move(handler));
         if (!registration) return false;
         instance.inputs.push_back(registration);
         return true;

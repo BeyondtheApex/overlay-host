@@ -1,0 +1,111 @@
+#include <overlay/settings_commands.h>
+#include <nlohmann/json.hpp>
+namespace overlay {
+void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& runtime_settings, CefRuntime& cef, platform::OverlayWindow& window, platform::DirectCompositionOutput& output, RenderCore& renderer, NativeOutputManager& native_output_manager) {
+    const auto settings_json = [&runtime_settings] {
+        const auto settings = runtime_settings.snapshot();
+        return nlohmann::json{{"maxFrameRate", settings.max_frame_rate},
+                              {"excludeFromCapture", settings.exclude_from_capture},
+                              {"searchUrl", settings.search_url}, {"tabIdleMinutes", settings.tab_idle_minutes},
+                              {"tabArchiveDays", settings.tab_archive_days}, {"pluginIdleMinutes", settings.plugin_idle_minutes},
+                              {"clipboardRetentionDays", settings.clipboard_retention_days},
+                              {"downloadDirectory", settings.download_directory}}.dump();
+    };
+    control_plane.commands().register_command(
+        {"overlay.settings.get", "Get host runtime settings", 0},
+        [settings_json](const std::string&) { return overlay::CommandResult{OVL_OK, settings_json(), {}}; }, 0);
+    control_plane.commands().register_command(
+        {"overlay.settings.update", "Update host and CEF runtime settings", 0},
+        [&runtime_settings, &cef, &window, &output, &renderer, &native_output_manager,
+         settings_json](const std::string& arguments) {
+            const auto value = nlohmann::json::parse(arguments);
+            const auto previous = runtime_settings.snapshot();
+            auto desired = previous;
+            if (value.contains("maxFrameRate")) {
+                if (!value.at("maxFrameRate").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "maxFrameRate must be an integer"};
+                const auto frame_rate = value.at("maxFrameRate").get<uint64_t>();
+                if (frame_rate < 1 || frame_rate > 240)
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "maxFrameRate must be between 1 and 240"};
+                desired.max_frame_rate = static_cast<uint32_t>(frame_rate);
+            }
+            if (value.contains("searchUrl")) {
+                if (!value.at("searchUrl").is_string())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "searchUrl must be a string"};
+                desired.search_url = value.at("searchUrl").get<std::string>();
+                if (!overlay::RuntimeSettings::valid_search_url(desired.search_url))
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "searchUrl must use http or https and contain {query}"};
+            }
+            if (value.contains("tabIdleMinutes")) {
+                if (!value.at("tabIdleMinutes").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabIdleMinutes must be an integer"};
+                const auto minutes = value.at("tabIdleMinutes").get<uint64_t>();
+                if (minutes > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabIdleMinutes is too large"};
+                desired.tab_idle_minutes = static_cast<uint32_t>(minutes);
+            }
+            if (value.contains("tabArchiveDays")) {
+                if (!value.at("tabArchiveDays").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabArchiveDays must be an integer"};
+                const auto days = value.at("tabArchiveDays").get<uint64_t>();
+                if (days > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "tabArchiveDays is too large"};
+                desired.tab_archive_days = static_cast<uint32_t>(days);
+            }
+            if (value.contains("pluginIdleMinutes")) {
+                if (!value.at("pluginIdleMinutes").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "pluginIdleMinutes must be an integer"};
+                const auto minutes = value.at("pluginIdleMinutes").get<uint64_t>();
+                if (minutes > UINT32_MAX) return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "pluginIdleMinutes is too large"};
+                desired.plugin_idle_minutes = static_cast<uint32_t>(minutes);
+            }
+            if (value.contains("clipboardRetentionDays")) {
+                if (!value.at("clipboardRetentionDays").is_number_unsigned())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "clipboardRetentionDays must be an integer"};
+                const auto days = value.at("clipboardRetentionDays").get<uint64_t>();
+                if (days < 1 || days > 3650)
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "clipboardRetentionDays must be between 1 and 3650"};
+                desired.clipboard_retention_days = static_cast<uint32_t>(days);
+            }
+            if (value.contains("downloadDirectory")) {
+                if (!value.at("downloadDirectory").is_string())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "downloadDirectory must be a string"};
+                desired.download_directory = value.at("downloadDirectory").get<std::string>();
+            }
+            if (value.contains("excludeFromCapture")) {
+                if (!value.at("excludeFromCapture").is_boolean())
+                    return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "excludeFromCapture must be a boolean"};
+                desired.exclude_from_capture = value.at("excludeFromCapture").get<bool>();
+            }
+            if (!value.contains("maxFrameRate") && !value.contains("excludeFromCapture") && !value.contains("searchUrl") &&
+                !value.contains("tabIdleMinutes") && !value.contains("tabArchiveDays") && !value.contains("pluginIdleMinutes") &&
+                !value.contains("downloadDirectory") && !value.contains("clipboardRetentionDays"))
+                return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "no supported settings were provided"};
+            std::string settings_error;
+            auto restore_capture = [&] {
+                if (desired.exclude_from_capture == previous.exclude_from_capture) return;
+                native_output_manager.set_capture_protection(previous.exclude_from_capture, nullptr);
+                output.set_capture_protection(renderer, previous.exclude_from_capture, nullptr);
+                window.set_capture_protection(previous.exclude_from_capture, nullptr);
+                cef.set_capture_protection(previous.exclude_from_capture, nullptr);
+            };
+            if (desired.exclude_from_capture != previous.exclude_from_capture) {
+                if (!window.set_capture_protection(desired.exclude_from_capture, &settings_error) ||
+                    !output.set_capture_protection(renderer, desired.exclude_from_capture, &settings_error) ||
+                    !native_output_manager.set_capture_protection(desired.exclude_from_capture, &settings_error) ||
+                    !cef.set_capture_protection(desired.exclude_from_capture, &settings_error)) {
+                    restore_capture();
+                    return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, settings_error.empty() ?
+                        "failed to apply capture protection" : settings_error};
+                }
+            }
+            cef.set_windowless_frame_rate(desired.max_frame_rate);
+            cef.set_download_directory(std::filesystem::u8path(desired.download_directory));
+            if (!runtime_settings.update(desired, &settings_error)) {
+                cef.set_windowless_frame_rate(previous.max_frame_rate);
+                cef.set_download_directory(std::filesystem::u8path(previous.download_directory));
+                restore_capture();
+                return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, std::move(settings_error)};
+            }
+            return overlay::CommandResult{OVL_OK, settings_json(), {}};
+        }, 0);
+}
+}

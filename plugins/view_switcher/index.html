@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;background:rgba(20,23,28,.96);color:#eef2f7;font:12px Segoe UI,Arial;overflow:hidden}
+#strip{height:100%;display:flex;gap:8px;align-items:center;padding:10px 14px;overflow-x:auto}.item{flex:none;width:150px;height:132px;border:2px solid #596474;border-radius:4px;padding:4px;background:#2a3039}.item.hidden{border-color:#b47b44;opacity:.72}.item.selected{border-color:#63b3ff;box-shadow:0 0 0 1px #63b3ff}.item canvas{display:block;width:100%;height:98px;object-fit:cover;background:#15191f}.label{height:20px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+</style><div id="strip"></div><script>
+const strip=document.getElementById('strip');
+const frames=new Map();
+function paint(c,f){if(!f?.data)return;c.width=f.width;c.height=f.height;const b=atob(f.data),rgba=new Uint8ClampedArray(b.length);for(let j=0;j<b.length;j+=4){rgba[j]=b.charCodeAt(j+2);rgba[j+1]=b.charCodeAt(j+1);rgba[j+2]=b.charCodeAt(j);rgba[j+3]=b.charCodeAt(j+3)}c.getContext('2d').putImageData(new ImageData(rgba,f.width,f.height),0,0)}
+function render(p){for(const key of frames.keys())if(!(p.items||[]).some(x=>x.view===key))frames.delete(key);strip.replaceChildren();(p.items||[]).forEach((x,i)=>{const d=document.createElement('div');d.className='item '+(x.hidden?'hidden ':'')+(i===p.selected?'selected':'');d.dataset.view=x.view;const c=document.createElement('canvas');paint(c,frames.get(x.view));d.append(c);const l=document.createElement('div');l.className='label';l.textContent=x.title||('View '+x.view);d.append(l);strip.append(d)});strip.children[p.selected]?.scrollIntoView({block:'nearest',inline:'nearest'})}
+window.overlayHostBridge?.subscribe(e=>{if(e.method==='view-switcher.update')render(e.payload||{});if(e.method==='view-switcher.frame'){const p=e.payload||{};frames.set(p.view,p.frame);const item=[...strip.children].find(x=>x.dataset.view==p.view);if(item)paint(item.querySelector('canvas'),p.frame)}});
+</script>

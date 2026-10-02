@@ -115,7 +115,7 @@ u.SendMessageW(w,0x201,1,x|(y<<16));u.SendMessageW(w,0x202,0,x|(y<<16))
 `]);
    await eventually(async()=>{
     const s=await command('overlay.scene.query');
-    return s.views.some(v=>v.visible&&s.surfaces.some(x=>x.id===v.surface&&x.source==='cef.popup'&&
+    return s.views.some(v=>v.visible&&v.topmost&&s.surfaces.some(x=>x.id===v.surface&&x.source==='cef.popup'&&
      x.generation>(previous.surfaces.find(p=>p.id===x.id)?.generation||0)));
    });
    console.log('Paint',i+1);

@@ -7,11 +7,17 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace overlay {
 
 class RenderCore final {
 public:
+    struct SurfaceFrame {
+        uint32_t width{};
+        uint32_t height{};
+        std::vector<uint8_t> bgra;
+    };
     RenderCore();
     ~RenderCore();
 
@@ -28,6 +34,13 @@ public:
     bool copy_cef_shared_texture(ovl_id surface, void* shared_handle, uint32_t width,
                                  uint32_t height, std::string* error = nullptr);
     void release_surface(ovl_id surface);
+    uint64_t request_surface_frame(ovl_id surface, uint32_t max_width, uint32_t max_height,
+                                   std::string* error = nullptr);
+    bool poll_surface_frame(uint64_t request, SurfaceFrame& frame, bool& ready,
+                            std::string* error = nullptr);
+    bool has_pending_surface_frames() const;
+    void cancel_surface_frame(uint64_t request);
+    void collect_surface_frames();
     bool render(const SceneSnapshot& scene, ovl_id camera, ovl_id output = 0,
                 std::string* error = nullptr, ovl_id focused_view = 0);
     bool render(const SceneSnapshot& scene, ovl_id camera, std::string* error) {

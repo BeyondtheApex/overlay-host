@@ -43,12 +43,19 @@ bool register_class(HINSTANCE instance) {
 
 namespace overlay::platform {
 
-OverlayWindow::~OverlayWindow() { destroy(); }
+OverlayWindow::~OverlayWindow() {
+    destroy();
+#if defined(_WIN32)
+    if (wake_event_) CloseHandle(static_cast<HANDLE>(wake_event_));
+#endif
+}
 
 bool OverlayWindow::create(const wchar_t* title, int x, int y, int width, int height) {
 #if defined(_WIN32)
     HINSTANCE instance = GetModuleHandleW(nullptr);
     if (!register_class(instance)) return false;
+    if (!wake_event_) wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wake_event_) return false;
     HWND window = CreateWindowExW(
         // Do not set WS_EX_TRANSPARENT here.  That style makes the HWND
         // effectively skip hit testing before our per-DOM WM_NCHITTEST
@@ -126,6 +133,7 @@ bool OverlayWindow::enqueue_captured_key(const InputEvent& event) {
     if (next == captured_read_.load(std::memory_order_acquire)) return false;
     captured_keys_[write] = event;
     captured_write_.store(next, std::memory_order_release);
+    wake();
     return true;
 }
 
@@ -280,6 +288,20 @@ void OverlayWindow::pump_messages() {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+#endif
+}
+
+void OverlayWindow::wake() {
+#if defined(_WIN32)
+    if (wake_event_) SetEvent(static_cast<HANDLE>(wake_event_));
+#endif
+}
+
+void OverlayWindow::wait_for_work(uint32_t milliseconds) {
+#if defined(_WIN32)
+    const HANDLE event = static_cast<HANDLE>(wake_event_);
+    MsgWaitForMultipleObjectsEx(event ? 1 : 0, event ? &event : nullptr,
+        milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 #endif
 }
 

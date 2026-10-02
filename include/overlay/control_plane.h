@@ -3,6 +3,7 @@
 #include <overlay/command_registry.h>
 #include <overlay/event_bus.h>
 #include <overlay/input_router.h>
+#include <overlay/hotkey_manager.h>
 #include <overlay/plugin_manager.h>
 #include <overlay/operation_manager.h>
 #include <overlay/plugin_catalog.h>
@@ -47,6 +48,7 @@ public:
     EventBus& events() { return events_; }
     Scene& scene() { return scene_; }
     InputRouter& input() { return input_; }
+    HotkeyManager& hotkeys() { return hotkeys_; }
     PluginManager& plugins() { return plugins_; }
     ScriptPluginManager& script_plugins() { return script_plugins_; }
     PluginCatalog& plugin_catalog() { return plugin_catalog_; }
@@ -57,6 +59,7 @@ public:
     void set_page_backend(PageCreator creator, PageDestroyer destroyer, PageResizer resizer = {}, PageNavigator navigator = {});
     void destroy_all_pages();
     void bind_main_thread();
+    void set_main_thread_wake(std::function<void()> wake);
     size_t drain_main_thread_tasks(size_t maximum = 64);
     CommandResult execute_on_main(const std::string& name, const std::string& arguments_json,
                                   std::stop_token stop = {}, const std::string& caller = {}) const;
@@ -72,6 +75,7 @@ public:
     FrameStatus frame_status() const;
     void request_shutdown() { shutdown_requested_.store(true, std::memory_order_release); }
     bool shutdown_requested() const { return shutdown_requested_.load(std::memory_order_acquire); }
+    void set_input_status_provider(std::function<std::string()> provider) { input_status_provider_ = std::move(provider); }
 
     CommandResult execute(const std::string& name, const std::string& arguments_json) const;
     std::optional<std::pair<uint32_t, uint32_t>> page_overlay_size(ovl_id page) const;
@@ -86,6 +90,7 @@ private:
     EventBus events_;
     Scene scene_;
     InputRouter input_;
+    HotkeyManager hotkeys_;
     PluginManager plugins_;
     ScriptPluginManager script_plugins_;
     PluginCatalog plugin_catalog_;
@@ -106,10 +111,12 @@ private:
     mutable std::deque<std::pair<std::function<CommandResult()>, std::promise<CommandResult>>> main_thread_tasks_;
     std::thread::id main_thread_id_{};
     bool main_thread_bound_{};
+    std::function<void()> main_thread_wake_;
     mutable std::mutex frame_mutex_;
     FrameStatus frame_status_;
     FrameStatus completed_frame_status_;
     std::atomic<bool> shutdown_requested_{false};
+    std::function<std::string()> input_status_provider_;
 };
 
 }

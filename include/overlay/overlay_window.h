@@ -44,6 +44,8 @@ public:
     bool set_capture_protection(bool enabled, std::string* error = nullptr);
     bool capture_protected() const { return capture_protected_; }
     void pump_messages();
+    void wake();
+    void wait_for_work(uint32_t milliseconds);
     void update_mouse_passthrough();
     std::vector<InputEvent> drain_input_events();
     bool enqueue_input_event(const InputEvent& event);
@@ -59,6 +61,7 @@ public:
 
 private:
     void* window_{nullptr};
+    void* wake_event_{nullptr};
     bool should_close_{false};
     std::mutex input_mutex_;
     std::vector<InputEvent> input_events_;

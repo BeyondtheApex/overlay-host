@@ -17,13 +17,17 @@
     const [archive, setArchive] = useState([]);
     const [inventory, setInventory] = useState({pages: [], views: [], runtimes: []});
     const [profileForm, setProfileForm] = useState({id: '', name: ''});
-    const [panel, setPanel] = useState('browser');
+    const [panel, setPanelLocal] = useState('browser');
     const [selected, setSelected] = useState({workspace: 0, tab: 0});
     const [workspaceName, setWorkspaceName] = useState('');
     const [address, setAddress] = useState('');
     const [packageForm, setPackageForm] = useState({source: '', id: '', version: '', kind: 'script', scope: 'global'});
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
+    const setPanel = useCallback(next => {
+      setPanelLocal(next);
+      api.hostCall('overlay.manager.panel.set', {panel: next}).catch(error => setError(message(error)));
+    }, [api]);
 
     const refresh = useCallback(async () => {
       try {
@@ -41,8 +45,7 @@
         setSelected(current => {
           const workspace = next.workspaces.find(item => item.id === next.session.activeWorkspace) || next.workspaces[0];
           if (!workspace) return {workspace: 0, tab: 0};
-          const tab = current.workspace === workspace.id && (workspace.tabs || []).some(item => item.id === current.tab)
-            ? current.tab : (workspace.activeTab || (workspace.tabs || [])[0]?.id || 0);
+          const tab = workspace.activeTab || (workspace.tabs || [])[0]?.id || 0;
           return {workspace: workspace.id, tab};
         });
         setError('');
@@ -50,6 +53,19 @@
     }, [api]);
 
     useEffect(() => { refresh(); }, [refresh]);
+    useEffect(() => {
+      let active = true;
+      const sync = () => api.hostCall('overlay.manager.panel.get').then(result => {
+        if (active && result && result.panel) setPanelLocal(result.panel);
+      }).catch(() => {});
+      sync();
+      const unsubscribe = global.overlayHostBridge?.subscribe(event => {
+        if (!active || !['host.manager.changed', 'host.workspace.changed'].includes(event.method)) return;
+        if (event.payload?.panel) setPanelLocal(event.payload.panel);
+        refresh();
+      });
+      return () => { active = false; unsubscribe?.(); };
+    }, [api, refresh]);
     useEffect(() => {
       if (panel !== 'browser' && panel !== 'runtime' && panel !== 'scene') return undefined;
       let active = true;
@@ -222,6 +238,7 @@
       cancelDownload, disablePackage, openDownload, inventory, pinTab, restoreArchived, updatePlacement, updateView, updatePluginPage,
       stopRuntime, restartRuntime, closeIndependentPage, closePluginSettings, updateResourceTransform, updateResourceOpacity,
       setPanel, setSettings, togglePackage, updatePackage, workspaceName, workspaces, settings,
+      hostCall: api.hostCall,
       openPluginSettings, profiles, profileForm, setProfileForm, selectProfile, createProfile
     };
   }

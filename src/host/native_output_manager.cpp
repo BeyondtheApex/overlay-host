@@ -224,6 +224,9 @@ std::string NativeOutputManager::window_action_at(const NativeOutput& output, in
     std::lock_guard lock(dom_regions_mutex_);
     const auto page = page_for_view_locked(hit->view);
     if (!page) return {};
+    // CEF menus are separate input surfaces, not the owner's titlebar/DOM.
+    if (const auto popup = popup_surfaces_.find(*page);
+        popup != popup_surfaces_.end() && popup->second.view == hit->view) return {};
     const auto snapshot_it = dom_regions_.find(*page);
     if (snapshot_it == dom_regions_.end() || snapshot_it->second.width <= 0.0f || snapshot_it->second.height <= 0.0f)
         return {};
@@ -234,11 +237,6 @@ std::string NativeOutputManager::window_action_at(const NativeOutput& output, in
         std::abs(snapshot_it->second.height - page_height) > 0.5f) return {};
     float page_x = hit->u * page_width;
     float page_y = hit->v * page_height;
-    if (const auto popup = popup_surfaces_.find(*page);
-        popup != popup_surfaces_.end() && popup->second.view == hit->view) {
-        page_x = static_cast<float>(popup->second.x) + hit->u * static_cast<float>(popup->second.width);
-        page_y = static_cast<float>(popup->second.y) + hit->v * static_cast<float>(popup->second.height);
-    }
     std::string selected_action;
     int selected_order = -1;
     for (const auto& region : compose_dom_regions(snapshot_it->second)) {
@@ -342,7 +340,9 @@ void NativeOutputManager::handle_mouse(NativeOutput& output, uint32_t message, u
     const ovl_id picked_view = hit ? hit->view : 0;
     const ovl_id picked_page = page.value_or(0);
     const char* region_result = "no-snapshot";
-    if (!output.pointer_capture.page && hit && page) {
+    const auto popup_hit = page ? popup_surfaces_.find(*page) : popup_surfaces_.end();
+    const bool is_popup = hit && popup_hit != popup_surfaces_.end() && popup_hit->second.view == hit->view;
+    if (!output.pointer_capture.page && hit && page && !is_popup) {
         const auto regions = dom_regions_.find(*page);
         if (regions != dom_regions_.end() && regions->second.width > 0 && regions->second.height > 0) {
             const auto size = page_sizes_.find(*page);
@@ -434,8 +434,14 @@ void NativeOutputManager::handle_mouse(NativeOutput& output, uint32_t message, u
         const int button = event_button;
         const int click_count = released ? capture.click_count : (message == WM_LBUTTONDBLCLK ? 2 : 1);
         if (pressed && !capture.page) {
-            const InputTarget target{output.output, target_view, target_page, InputDomain::NativeWindow};
-            if (!control_plane_.plugins().is_input_method_page(target_page)) {
+            const auto popup = popup_surfaces_.find(target_page);
+            const auto focus_view = popup != popup_surfaces_.end() && popup->second.view == target_view ?
+                popup->second.owner_view : target_view;
+            const InputTarget target{output.output, focus_view, target_page, InputDomain::NativeWindow};
+            const auto scene = control_plane_.scene().snapshot();
+            const auto auxiliary = std::find_if(scene.views.begin(), scene.views.end(),
+                [focus_view](const View& v) { return v.id == focus_view && v.overlay_parent; });
+            if (auxiliary == scene.views.end() && !control_plane_.plugins().is_input_method_page(target_page)) {
                 output.input_target = target;
                 input_.activate_native(target);
             }
@@ -572,6 +578,15 @@ void NativeOutputManager::register_commands() {
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane_.commands().register_command(
+        {"overlay.window.hide", "Hide an existing native Output without closing its Page", 0},
+        [this](const std::string& arguments) {
+            const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
+            const auto found = outputs_.find(id);
+            if (found == outputs_.end()) return CommandResult{OVL_NOT_FOUND, {}, "window was not found"};
+            found->second->window.hide();
+            return CommandResult{OVL_OK, "{}", {}};
+        }, 0);
+    control_plane_.commands().register_command(
         {"overlay.window.close", "Close an independent native Output", 0},
         [this](const std::string& arguments) {
             const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
@@ -583,7 +598,14 @@ void NativeOutputManager::register_commands() {
             const auto value = nlohmann::json::parse(arguments);
             const auto found = outputs_.find(value.at("window").get<ovl_id>());
             if (found == outputs_.end()) return CommandResult{OVL_NOT_FOUND, {}, "window was not found"};
-            found->second->window.resize(value.value("x", 100), value.value("y", 100), value.at("width").get<int>(), value.at("height").get<int>());
+            RECT rect{};
+            if (!GetWindowRect(static_cast<HWND>(found->second->window.native_handle()), &rect))
+                return CommandResult{OVL_INTERNAL_ERROR, {}, "window geometry is unavailable"};
+            const int width = value.value("width", rect.right - rect.left);
+            const int height = value.value("height", rect.bottom - rect.top);
+            if (width < 1 || height < 1 || width > 8192 || height > 8192)
+                return CommandResult{OVL_INVALID_ARGUMENT, {}, "window dimensions must be between 1 and 8192"};
+            found->second->window.resize(value.value("x", rect.left), value.value("y", rect.top), width, height);
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
 }

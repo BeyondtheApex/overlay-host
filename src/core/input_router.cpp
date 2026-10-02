@@ -18,6 +18,16 @@ constexpr uint32_t kVkLwin = 0x5b;
 constexpr uint32_t kVkRwin = 0x5c;
 }
 
+uint32_t physical_keyboard_key(uint32_t virtual_key, uint32_t scan_code) {
+    if (virtual_key == kVkShift && (scan_code & 0xffu))
+        return (scan_code & 0xffu) == 0x36u ? kVkRShift : kVkLShift;
+    if (virtual_key == kVkControl && (scan_code & 0xffu))
+        return (scan_code & 0xff00u) == 0xe000u ? kVkRControl : kVkLControl;
+    if (virtual_key == kVkMenu && (scan_code & 0xffu))
+        return (scan_code & 0xff00u) == 0xe000u ? kVkRMenu : kVkLMenu;
+    return virtual_key;
+}
+
 InputRouter::RegistrationId InputRouter::subscribe(uint32_t kind_mask, int32_t priority, bool consume, Handler handler) {
     if (!kind_mask || !handler) return 0;
     std::lock_guard lock(mutex_);
@@ -68,10 +78,16 @@ uint32_t InputRouter::modifiers_locked() const {
 }
 
 void InputRouter::update_keyboard_locked(RoutedInputEvent& event) {
-    if (event.pressed && pressed_keys_.contains(event.code)) event.flags |= OVL_INPUT_FLAG_REPEAT;
-    if (event.pressed) pressed_keys_.insert(event.code);
-    else pressed_keys_.erase(event.code);
+    const auto key = physical_keyboard_key(event.code, static_cast<uint32_t>(event.value_x));
+    if (event.pressed && pressed_keys_.contains(key)) event.flags |= OVL_INPUT_FLAG_REPEAT;
+    if (event.pressed) pressed_keys_.insert(key);
+    else pressed_keys_.erase(key);
     event.modifiers = modifiers_locked();
+}
+
+void InputRouter::set_hotkey_handler(Handler handler) {
+    std::lock_guard lock(mutex_);
+    hotkey_handler_ = std::move(handler);
 }
 
 void InputRouter::observe_keyboard(RoutedInputEvent event) {
@@ -83,11 +99,17 @@ void InputRouter::observe_keyboard(RoutedInputEvent event) {
 InputDispatchResult InputRouter::dispatch(RoutedInputEvent event) {
     std::vector<Registration> matches;
     InputDispatchResult result;
+    Handler host_hotkey;
     {
         std::lock_guard lock(mutex_);
-        if (event.kind == RoutedInputKind::Keyboard) update_keyboard_locked(event);
+        if (event.kind == RoutedInputKind::Keyboard && !(event.flags & InputFlagObserved))
+            update_keyboard_locked(event);
+        if (event.flags & (InputFlagCaptured | InputFlagObserved))
+            event.modifiers = static_cast<uint32_t>(event.value_y);
+        host_hotkey = hotkey_handler_;
         const uint32_t mask = input_kind_mask(event.kind);
         for (const auto& [id, registration] : registrations_) {
+            if (event.flags & InputFlagObserved) break;
             (void)id;
             if (!(registration.kind_mask & mask)) continue;
             if (registration.hotkey && (!event.pressed || event.code != registration.virtual_key ||
@@ -95,6 +117,11 @@ InputDispatchResult InputRouter::dispatch(RoutedInputEvent event) {
             matches.push_back(registration);
         }
     }
+    if (event.kind == RoutedInputKind::Keyboard && host_hotkey && host_hotkey(event)) {
+        result.consumed = true;
+        return result;
+    }
+    if (event.flags & InputFlagObserved) return result;
     std::sort(matches.begin(), matches.end(), [](const Registration& left, const Registration& right) {
         if (left.priority != right.priority) return left.priority > right.priority;
         return left.id < right.id;

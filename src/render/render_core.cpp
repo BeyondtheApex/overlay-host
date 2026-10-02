@@ -5,12 +5,15 @@
 #include <array>
 #include <cstddef>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -39,6 +42,7 @@ struct DrawBatch {
     uint32_t first{};
     uint32_t count{6};
     uint32_t layer{};
+    std::array<int64_t, 4> stack{};
 };
 
 constexpr uint32_t kVertexBufferSlotCount = 6;
@@ -227,6 +231,30 @@ struct RenderCore::Impl {
     uint32_t height = 0;
     uint32_t vertex_capacity = 0;
     std::unordered_map<ovl_id, ComPtr<ITexture>> surface_textures;
+    struct Readback {
+        ovl_id surface{};
+        uint32_t width{};
+        uint32_t height{};
+        uint32_t source_width{};
+        uint32_t source_height{};
+        uint32_t max_width{};
+        uint32_t max_height{};
+        uint32_t row_pitch{};
+        bool bgra{};
+        ComPtr<IBuffer> buffer;
+        uint64_t fence_value{};
+        bool submitted{};
+        bool ready{};
+        bool canceled{};
+        std::string error;
+        std::vector<uint8_t> pixels;
+        std::chrono::steady_clock::time_point created{};
+    };
+    std::unordered_map<uint64_t, Readback> readbacks;
+    std::mutex readback_mutex;
+    ComPtr<IFence> readback_fence;
+    uint64_t next_readback_id{1};
+    uint64_t next_readback_fence{1};
     uint64_t cached_scene_generation{};
     ovl_id cached_camera{};
     ovl_id cached_output{};
@@ -287,6 +315,11 @@ bool RenderCore::initialize(uint32_t width, uint32_t height, std::string* error,
     impl_->vertex_fence = impl_->device->createFence(vertex_fence_desc);
     if (!impl_->vertex_fence) {
         if (error) *error = "failed to create vertex upload fence";
+        return false;
+    }
+    impl_->readback_fence = impl_->device->createFence(FenceDesc{});
+    if (!impl_->readback_fence) {
+        if (error) *error = "failed to create readback fence";
         return false;
     }
 #if defined(_WIN32)
@@ -606,12 +639,95 @@ bool RenderCore::copy_cef_shared_texture(ovl_id surface, void* shared_handle, ui
 #endif
 }
 
+bool RenderCore::has_pending_surface_frames() const {
+    if (!impl_) return false;
+    std::lock_guard lock(impl_->readback_mutex);
+    for (const auto& [id, request] : impl_->readbacks)
+        if (!request.ready && !request.canceled) return true;
+    return false;
+}
+
 void RenderCore::release_surface(ovl_id surface) {
     if (!impl_) return;
     impl_->surface_textures.erase(surface);
+    std::lock_guard lock(impl_->readback_mutex);
+    for (auto& [request, pending] : impl_->readbacks) {
+        (void)request;
+        if (pending.surface == surface && !pending.ready) {
+            pending.error = "surface was released before frame readback completed";
+            pending.ready = true;
+        }
+    }
 #if defined(_WIN32)
     impl_->cef_bridges.erase(surface);
 #endif
+}
+
+void RenderCore::cancel_surface_frame(uint64_t request) {
+    std::lock_guard lock(impl_->readback_mutex);
+    const auto found = impl_->readbacks.find(request);
+    if (found == impl_->readbacks.end()) return;
+    // A submitted buffer must stay alive until its fence completes.
+    found->second.canceled = true;
+}
+
+void RenderCore::collect_surface_frames() {
+    std::lock_guard lock(impl_->readback_mutex);
+    uint64_t completed{};
+    if (!impl_->readback_fence || SLANG_FAILED(impl_->readback_fence->getCurrentValue(&completed))) return;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = impl_->readbacks.begin(); it != impl_->readbacks.end();) {
+        auto& pending = it->second;
+        if ((pending.canceled || now - pending.created >= std::chrono::seconds(5)) &&
+            (!pending.submitted || completed >= pending.fence_value)) it = impl_->readbacks.erase(it);
+        else ++it;
+    }
+}
+
+uint64_t RenderCore::request_surface_frame(ovl_id surface, uint32_t max_width,
+                                           uint32_t max_height, std::string* error) {
+    if (!surface || !max_width || !max_height || max_width > 4096 || max_height > 4096) {
+        if (error) *error = "surface and maximum dimensions are required";
+        return 0;
+    }
+    collect_surface_frames();
+    std::lock_guard lock(impl_->readback_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (impl_->readbacks.size() >= 16) {
+        if (error) *error = "too many pending frame requests";
+        return 0;
+    }
+    const uint64_t request = impl_->next_readback_id++;
+    Impl::Readback pending{};
+    pending.surface = surface;
+    pending.max_width = max_width;
+    pending.max_height = max_height;
+    pending.created = now;
+    impl_->readbacks.emplace(request, std::move(pending));
+    return request;
+}
+
+bool RenderCore::poll_surface_frame(uint64_t request, SurfaceFrame& frame, bool& ready,
+                                    std::string* error) {
+    std::lock_guard lock(impl_->readback_mutex);
+    const auto found = impl_->readbacks.find(request);
+    if (found == impl_->readbacks.end()) {
+        if (error) *error = "frame request not found";
+        return false;
+    }
+    auto& pending = found->second;
+    ready = pending.ready;
+    if (!ready) return true;
+    if (!pending.error.empty()) {
+        if (error) *error = pending.error;
+        pending.canceled = true;
+        return false;
+    }
+    frame.width = pending.width;
+    frame.height = pending.height;
+    frame.bgra = std::move(pending.pixels);
+    impl_->readbacks.erase(found);
+    return true;
 }
 
 bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id output_id,
@@ -619,6 +735,56 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
     if (!impl_->color || !impl_->pipeline) {
         if (error) *error = "renderer is not initialized";
         return false;
+    }
+    // Readback completion is checked on the render thread. A control command
+    // never maps a GPU resource and therefore cannot block on the graphics queue.
+    {
+        std::lock_guard lock(impl_->readback_mutex);
+        uint64_t completed = 0;
+        if (SLANG_SUCCEEDED(impl_->readback_fence->getCurrentValue(&completed))) {
+            for (auto& [request, pending] : impl_->readbacks) {
+                (void)request;
+                if (!pending.submitted || pending.ready || pending.canceled || completed < pending.fence_value) continue;
+                void* mapped = nullptr;
+                if (SLANG_FAILED(impl_->device->mapBuffer(pending.buffer, CpuAccessMode::Read, &mapped))) {
+                    pending.error = "failed to map completed frame readback";
+                    pending.ready = true;
+                    continue;
+                }
+                const uint32_t source_width = pending.source_width;
+                const uint32_t source_height = pending.source_height;
+                const float scale = std::min(1.0f, std::min(
+                    static_cast<float>(pending.max_width) / source_width,
+                    static_cast<float>(pending.max_height) / source_height));
+                pending.width = std::max<uint32_t>(1, static_cast<uint32_t>(source_width * scale));
+                pending.height = std::max<uint32_t>(1, static_cast<uint32_t>(source_height * scale));
+                const size_t row_bytes = static_cast<size_t>(pending.width) * 4;
+                pending.pixels.resize(row_bytes * pending.height);
+                const auto* source = static_cast<const uint8_t*>(mapped);
+                for (uint32_t y = 0; y < pending.height; ++y) {
+                    const uint32_t source_y = std::min(source_height - 1,
+                        static_cast<uint32_t>((static_cast<uint64_t>(y) * source_height) / pending.height));
+                    const auto* row = source + static_cast<size_t>(source_y) * pending.row_pitch;
+                    auto* destination = pending.pixels.data() + static_cast<size_t>(y) * row_bytes;
+                    for (uint32_t x = 0; x < pending.width; ++x) {
+                        const uint32_t source_x = std::min(source_width - 1,
+                            static_cast<uint32_t>((static_cast<uint64_t>(x) * source_width) / pending.width));
+                        const auto* pixel = row + source_x * 4;
+                        if (pending.bgra) {
+                            std::memcpy(destination + x * 4, pixel, 4);
+                        } else {
+                            destination[x * 4 + 0] = pixel[2];
+                            destination[x * 4 + 1] = pixel[1];
+                            destination[x * 4 + 2] = pixel[0];
+                            destination[x * 4 + 3] = pixel[3];
+                        }
+                    }
+                }
+                impl_->device->unmapBuffer(pending.buffer);
+                pending.buffer = nullptr;
+                pending.ready = true;
+            }
+        }
     }
     const bool rebuild_geometry = impl_->cached_scene_generation != scene.generation ||
         impl_->cached_camera != camera_id || impl_->cached_output != output_id ||
@@ -665,6 +831,8 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
       impl_->cached_batches.clear();
       impl_->cached_vertices.clear();
       impl_->cached_vertices.reserve(scene.views.size() * 6);
+      std::unordered_map<ovl_id, const View*> view_lookup;
+      for (const auto& item : scene.views) view_lookup.emplace(item.id, &item);
       std::vector<const View*> ordered_views;
       ordered_views.reserve(scene.views.size());
       for (const View& view : scene.views) ordered_views.push_back(&view);
@@ -680,6 +848,10 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
         if (output_id != 0 && view.output != output_id) continue;
         const auto node_it = nodes.find(view.node);
         if (node_it == nodes.end() || !node_visible(view.node, 0) || !view.visible || view.opacity <= 0.0f) continue;
+        const auto owner_it = view_lookup.find(view.overlay_parent);
+        const View* owner = owner_it == view_lookup.end() ? nullptr : owner_it->second;
+        if (view.overlay_parent && (!owner || !owner->visible ||
+            owner->output != view.output || !node_visible(owner->node, 0))) continue;
         Matrix model_view_projection = multiply(view_projection, world_matrix(view.node, 0));
         const float corners[4][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f},
                                      {0.5f, 0.5f}, {-0.5f, 0.5f}};
@@ -698,9 +870,13 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
         }
         if (!valid) continue;
         constexpr int indices[] = {0, 1, 2, 0, 2, 3};
+        const auto owner_node = owner ? nodes.find(owner->node) : nodes.end();
+        const auto stack = view_stack(view, owner,
+            node_it->second->order, owner_node == nodes.end() ? 0 : owner_node->second->order,
+            camera_it->projection, focused_view);
         impl_->cached_batches.push_back({view.id, view.surface,
             static_cast<uint32_t>(impl_->cached_vertices.size()), 6,
-            view_layer(view, camera_it->projection, focused_view)});
+            static_cast<uint32_t>(stack[0]), stack});
         for (int index : indices) impl_->cached_vertices.push_back(projected[index]);
         if (view.id == focused_view) {
           std::vector<Vertex> outline = focus_outline(scene, camera_id, output_id, focused_view,
@@ -709,13 +885,13 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
             const auto layer = view_layer(view, camera_it->projection, focused_view);
             impl_->cached_batches.push_back({focused_view, 0,
                 static_cast<uint32_t>(impl_->cached_vertices.size()),
-                static_cast<uint32_t>(outline.size()), layer});
+                static_cast<uint32_t>(outline.size()), layer, stack});
             impl_->cached_vertices.insert(impl_->cached_vertices.end(), outline.begin(), outline.end());
           }
         }
       }
       std::stable_sort(impl_->cached_batches.begin(), impl_->cached_batches.end(),
-          [](const DrawBatch& left, const DrawBatch& right) { return left.layer < right.layer; });
+          [](const DrawBatch& left, const DrawBatch& right) { return left.stack < right.stack; });
       impl_->cached_focused_view = focused_view;
       impl_->cached_scene_generation = scene.generation;
       impl_->cached_camera = camera_id;
@@ -815,8 +991,66 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
         pass->draw(DrawArguments{batch.count});
     }
     pass->end();
+
+    std::vector<uint64_t> submitted_readbacks;
+    std::vector<uint64_t> submitted_readback_values;
+    {
+        std::lock_guard lock(impl_->readback_mutex);
+        for (auto& [request, pending] : impl_->readbacks) {
+            if (pending.submitted || pending.ready || pending.canceled) continue;
+            const auto source = impl_->surface_textures.find(pending.surface);
+            if (source == impl_->surface_textures.end() || !source->second) continue;
+            const auto source_desc = source->second->getDesc();
+            const uint32_t source_width = source_desc.size.width;
+            const uint32_t source_height = source_desc.size.height;
+            if (!source_width || !source_height ||
+                (source_desc.format != Format::BGRA8Unorm && source_desc.format != Format::BGRA8UnormSrgb &&
+                 source_desc.format != Format::RGBA8Unorm && source_desc.format != Format::RGBA8UnormSrgb)) {
+                pending.error = "surface has no readable texture";
+                pending.ready = true;
+                continue;
+            }
+            // Copy at native pitch; once the fence completes, CPU sampling bounds
+            // the returned BGRA image to the caller's requested dimensions.
+            pending.source_width = source_width;
+            pending.source_height = source_height;
+            pending.row_pitch = ((source_width * 4u + 255u) / 256u) * 256u;
+            BufferDesc buffer_desc{};
+            buffer_desc.size = static_cast<uint64_t>(pending.row_pitch) * source_height;
+            buffer_desc.memoryType = MemoryType::ReadBack;
+            buffer_desc.usage = BufferUsage::CopyDestination;
+            buffer_desc.defaultState = ResourceState::CopyDestination;
+            buffer_desc.label = "CEF surface asynchronous readback";
+            pending.buffer = impl_->device->createBuffer(buffer_desc);
+            if (!pending.buffer) {
+                pending.error = "failed to allocate frame readback buffer";
+                pending.ready = true;
+                continue;
+            }
+            pending.bgra = source_desc.format == Format::BGRA8Unorm ||
+                source_desc.format == Format::BGRA8UnormSrgb;
+            encoder->copyTextureToBuffer(pending.buffer, 0, buffer_desc.size,
+                pending.row_pitch, source->second, 0, 0, {0, 0, 0},
+                {source_width, source_height, 1});
+            pending.submitted = true;
+            submitted_readbacks.push_back(request);
+        }
+        if (!submitted_readbacks.empty()) {
+            const uint64_t fence_value = impl_->next_readback_fence++;
+            for (const uint64_t request : submitted_readbacks) {
+                auto found = impl_->readbacks.find(request);
+                if (found != impl_->readbacks.end()) found->second.fence_value = fence_value;
+            }
+            submitted_readback_values.push_back(fence_value);
+        }
+    }
     ComPtr<ICommandBuffer> command_buffer = encoder->finish();
     if (!command_buffer) {
+        std::lock_guard lock(impl_->readback_mutex);
+        for (auto id : submitted_readbacks) {
+            auto& pending = impl_->readbacks.at(id);
+            pending.submitted = false; pending.fence_value = 0; pending.buffer = nullptr;
+        }
         if (error) *error = "failed to finish scene command buffer";
         return false;
     }
@@ -825,14 +1059,33 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
     submit.commandBuffers = command_buffers;
     submit.commandBufferCount = 1;
     uint64_t fence_value = 0;
-    IFence* signal_fences[] = {impl_->vertex_fence};
+    IFence* signal_fences[2]{};
+    uint64_t signal_values[2]{};
+    uint32_t signal_count = 0;
     if (vertex_buffer) {
         fence_value = impl_->next_vertex_fence_value++;
-        submit.signalFences = signal_fences;
-        submit.signalFenceValues = &fence_value;
-        submit.signalFenceCount = 1;
+        signal_fences[signal_count] = impl_->vertex_fence;
+        signal_values[signal_count++] = fence_value;
     }
+    for (size_t index = 0; index < submitted_readbacks.size(); ++index) {
+        signal_fences[signal_count] = impl_->readback_fence;
+        signal_values[signal_count++] = submitted_readback_values[index];
+        // A single fence signal covers every readback copied in this command.
+        break;
+    }
+    submit.signalFences = signal_fences;
+    submit.signalFenceValues = signal_values;
+    submit.signalFenceCount = signal_count;
     if (SLANG_FAILED(impl_->queue->submit(submit))) {
+        std::lock_guard lock(impl_->readback_mutex);
+        for (const uint64_t request : submitted_readbacks) {
+            auto found = impl_->readbacks.find(request);
+            if (found != impl_->readbacks.end()) {
+                found->second.submitted = false;
+                found->second.fence_value = 0;
+                found->second.buffer = nullptr;
+            }
+        }
         if (error) *error = "failed to submit scene command buffer";
         return false;
     }

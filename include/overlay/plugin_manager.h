@@ -48,6 +48,8 @@ public:
     using PageNavigator = std::function<ovl_result(const ovl_page_navigate_request*)>;
     using ResourceRegistrar = std::function<void(const std::string&, const std::filesystem::path&)>;
     void set_resource_registrar(ResourceRegistrar registrar) { resource_registrar_ = std::move(registrar); }
+    using RegistrationCleanup = std::function<void(const std::string&)>;
+    void set_registration_cleanup(RegistrationCleanup cleanup) { registration_cleanup_ = std::move(cleanup); }
     void set_page_creator(PageCreator creator);
     void set_page_destroyer(PageDestroyer destroyer);
     void set_page_resizer(PageResizer resizer);
@@ -69,6 +71,8 @@ public:
     bool is_input_method_page(ovl_id page) const;
     bool set_input_method_page_ready(ovl_id page, bool ready);
     std::vector<ovl_id> input_method_pages() const;
+    ovl_id active_input_method_page() const { return active_input_method_page_.load(std::memory_order_acquire); }
+    bool select_input_method_page(ovl_id page);
     // Catalog-managed packages store mutable state outside immutable package files.
     void set_storage_root(std::filesystem::path root);
     using CommandExecutor = std::function<CommandResult(const std::string&, const std::string&, const std::string&, std::stop_token)>;
@@ -104,12 +108,14 @@ private:
     static void free_string(const ovl_host_api*, ovl_string);
 
     CommandRegistry& commands_;
+    std::atomic<ovl_id> active_input_method_page_{};
     EventBus& events_;
     Scene& scene_;
     InputRouter& input_;
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::unique_ptr<Instance>> instances_;
     ResourceRegistrar resource_registrar_;
+    RegistrationCleanup registration_cleanup_;
     PageCreator page_creator_;
     PageDestroyer page_destroyer_;
     PageResizer page_resizer_;

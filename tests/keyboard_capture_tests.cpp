@@ -1,5 +1,6 @@
 #include <overlay/input_coordinator.h>
 #include <overlay/keyboard_capture_hook.h>
+#include <overlay/hotkey_manager.h>
 #include <overlay/overlay_window.h>
 
 #include <chrono>
@@ -10,8 +11,18 @@
 
 namespace {
 int downstream_f24{};
+int downstream_alt_tab{};
+int downstream_s{};
+bool block_system_chord{};
 LRESULT CALLBACK observer(int code, WPARAM message, LPARAM data) {
-    if (code == HC_ACTION && reinterpret_cast<KBDLLHOOKSTRUCT*>(data)->vkCode == VK_F24) ++downstream_f24;
+    if (code == HC_ACTION) {
+        const auto vk = reinterpret_cast<KBDLLHOOKSTRUCT*>(data)->vkCode;
+        if (vk == VK_F24) ++downstream_f24;
+        if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_TAB) ++downstream_alt_tab;
+        if (vk == 'S') ++downstream_s;
+        // Observe production pass-through without switching the user's apps.
+        if (block_system_chord && (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_TAB || vk == 'S')) return 1;
+    }
     return CallNextHookEx(nullptr, code, message, data);
 }
 void require(bool value, const char* message) {
@@ -23,6 +34,7 @@ INPUT key(WORD vk, bool pressed = true) {
     event.ki.wVk = vk;
     event.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
     event.ki.dwFlags = pressed ? 0 : KEYEVENTF_KEYUP;
+    if (vk == VK_RMENU) event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     return event;
 }
 void send(std::initializer_list<INPUT> events) {
@@ -50,10 +62,11 @@ int main() {
         require(capture.install([&](const auto& event) {
             if (!accept) return false;
             if (!window.enqueue_captured_key(event)) return false;
-            ++captured;
+            if (event.flags & overlay::InputFlagCaptured) ++captured;
             return true;
         }, &error), error.c_str());
         input.set_desktop_focus_handler([&](bool enabled) { capture.set_enabled(enabled); });
+        input.set_modifier_observation([&] { return capture.observes_modifiers(); });
         const overlay::InputTarget desktop{1, 2, 3, overlay::InputDomain::DesktopOverlay};
         const overlay::InputTarget native{4, 5, 6, overlay::InputDomain::NativeWindow};
         std::vector<overlay::RoutedInputEvent> routed;
@@ -68,15 +81,25 @@ int main() {
                     event.value_x, event.value_y, event.timestamp, 0, !(event.flags & RI_KEY_BREAK)});
             }
         };
-        auto reset = [&] { routed.clear(); captured = 0; downstream_f24 = 0; };
+        auto reset = [&] { routed.clear(); captured = 0; downstream_f24 = 0; downstream_alt_tab = 0; downstream_s = 0; };
 
         send({key(VK_F24), key(VK_F24, false)}); pump();
+        if (routed.size() != 2 || captured != 0 || downstream_f24 != 2)
+            std::cerr << "unfocused diagnostics: routed=" << routed.size() << " captured=" << captured
+                      << " downstream=" << downstream_f24 << '\n';
         require(routed.size() == 2 && captured == 0 && downstream_f24 == 2, "unfocused Raw Input must pass through exactly once");
         require(routed.front().page == 0, "unfocused events must have no view destination");
         std::cout << "PASS unfocused: 2 raw events, 0 captured, 2 downstream\n";
 
         reset(); input.activate_overlay(desktop);
         send({key(VK_F24), key(VK_F24, false)}); pump();
+        if (routed.size() != 2 || captured != 2 || downstream_f24 != 0)
+        {
+            std::cerr << "capture diagnostics: routed=" << routed.size() << " captured=" << captured
+                      << " downstream=" << downstream_f24 << " enabled=" << capture.enabled()
+                      << " hook_error=" << capture.last_error() << '\n';
+            for (const auto& event : routed) std::cerr << "key=" << event.code << " pressed=" << event.pressed << '\n';
+        }
         require(routed.size() == 2 && captured == 2 && downstream_f24 == 0, "captured keys must reach the router once and never leak downstream");
         require(routed.front().page == desktop.page && !(routed.front().flags & OVL_INPUT_FLAG_TEXT_TARGET), "view focus must not imply text focus");
         std::cout << "PASS view: 2 queued events, 0 downstream, no IME text flag\n";
@@ -137,6 +160,9 @@ int main() {
         require(routed.size() == 3 && captured == 3 && downstream_f24 == 0, "held captured key repeats/release must remain suppressed across blur");
         reset(); send({key(VK_F24)}); pump(); input.activate_overlay(desktop);
         send({key(VK_F24), key(VK_F24, false)}); pump();
+        if (routed.size() != 3 || captured != 0 || downstream_f24 != 3)
+            std::cerr << "pass-through diagnostics: routed=" << routed.size() << " captured=" << captured
+                      << " downstream=" << downstream_f24 << " enabled=" << capture.enabled() << '\n';
         require(routed.size() == 3 && captured == 0 && downstream_f24 == 3, "held pass-through key repeats/release must not be stolen on focus");
         std::cout << "PASS blur and held-key pairing across focus changes\n";
 
@@ -145,6 +171,64 @@ int main() {
         send({key(VK_LCONTROL, false)}); pump();
         require(router.current_modifiers() == 0, "captured Ctrl release after native focus must not leave modifiers stuck");
         input.native_window_lost_focus(native.output);
+
+        capture.set_global_bindings({{VK_LMENU,0},{VK_RMENU,0},{VK_TAB,4}});
+        for (int focus = 0; focus < 3; ++focus) {
+            if (focus == 1) input.activate_native(native);
+            if (focus == 2) { input.native_window_lost_focus(native.output); input.activate_overlay(desktop); }
+            for (const auto alt : {VK_LMENU, VK_RMENU}) {
+                reset();
+                send({key(alt),key(VK_TAB),key(VK_TAB,false),key(alt,false)}); pump();
+                require(captured == 4 && routed.size() == 4 && downstream_alt_tab == 0,
+                    "first left/right Alt-Tab must capture all four events without a system leak in every focus domain");
+                require(routed[1].modifiers == overlay::InputModifierAlt && router.current_modifiers() == 0,
+                    "Alt-Tab must arrive in order and release modifiers");
+            }
+        }
+        input.clear_overlay();
+        capture.set_global_bindings({}); input.native_window_lost_focus(native.output);
+        std::cout << "PASS first left/right Alt-Tab, zero downstream leakage, outside/native/overlay focus\n";
+
+        {
+            overlay::CommandRegistry commands;
+            overlay::HotkeyManager hotkeys(commands, router);
+            std::vector<std::string> actions;
+            commands.register_command({"test.switch", "", OVL_COMMAND_ARGUMENT_BOOL},
+                [&](const std::string& args) { actions.push_back(args); return overlay::CommandResult{OVL_OK,args,{}}; }, 0);
+            require(hotkeys.register_default(nlohmann::json{{"id","test.switch"},{"key",83},{"modifiers",4},
+                {"holdModifiers",4},{"mode","hold"},{"command","test.switch"},{"down",true},{"up",false}}, &error), error.c_str());
+            capture.set_global_bindings(hotkeys.global_bindings());
+            block_system_chord = true;
+            for (int focus = 0; focus < 3; ++focus) {
+                if (focus == 1) input.activate_native(native);
+                if (focus == 2) { input.native_window_lost_focus(native.output); input.activate_overlay(desktop); }
+                for (const auto alt : {VK_LMENU, VK_RMENU}) {
+                    reset(); actions.clear();
+                    send({key(alt), key('S'), key('S',false)}); pump();
+                    require(actions == std::vector<std::string>{"true"}, "S release must keep the Alt hold active");
+                    send({key('S'), key('S',false), key(alt,false)}); pump();
+                    require(actions == std::vector<std::string>{"true","true","false"}, "repeat S then Alt release must execute in order");
+                    require(captured == 4 && downstream_s == 0 && downstream_alt_tab == 2,
+                        "capture only S pairs and forward the original Alt pair");
+                    reset(); actions.clear();
+                    send({key(alt), key(VK_TAB), key(VK_TAB,false), key(alt,false)}); pump();
+                    require(captured == 0 && downstream_alt_tab == 4 && actions.empty(),
+                        "system Alt+Tab must pass through in every focus domain");
+                }
+            }
+            input.clear_overlay(); input.native_window_lost_focus(native.output);
+            capture.set_global_bindings({});
+            block_system_chord = false;
+        }
+        std::cout << "PASS Alt+S hold/repeat/release and system Alt+Tab pass-through in all focus domains\n";
+
+        input.activate_overlay(desktop);
+        input.dispatch_raw({overlay::RoutedInputKind::Keyboard,0,VK_MENU,0x38,0,0,0,true});
+        input.dispatch_raw({overlay::RoutedInputKind::Keyboard,0,VK_TAB,0x0f,0,0,0,true});
+        require(!input.active_target() && !capture.enabled(), "system Alt+Tab must relinquish exclusive Overlay focus");
+        input.dispatch_raw({overlay::RoutedInputKind::Keyboard,RI_KEY_BREAK,VK_TAB,0x0f,0,0,0,false});
+        input.dispatch_raw({overlay::RoutedInputKind::Keyboard,RI_KEY_BREAK,VK_MENU,0x38,0,0,0,false});
+        std::cout << "PASS system window switch releases exclusive logical focus\n";
 
         reset(); input.activate_overlay(desktop); accept = false;
         send({key(VK_F24), key(VK_F24, false)}); pump();

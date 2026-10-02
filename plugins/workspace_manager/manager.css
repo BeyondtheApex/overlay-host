@@ -54,3 +54,24 @@ input, select { background: #101215; padding: 0 8px; }
 @media (max-width: 700px) { .page { padding: 20px 16px; }.setting-row { align-items: flex-start; flex-direction: column; gap: 12px; }.profile-control { justify-content: flex-start; width: 100%; }.profile-control input { flex: 1 1 128px; } }
 @media (max-width: 700px) { .install-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }.install-fields input:first-child { grid-column: 1 / -1; }.install-fields input, .install-fields select { width: 100%; min-width: 0; } }
 .resize-edge { position: fixed; z-index: 20; pointer-events: auto; }.resize-n, .resize-s { left: 12px; right: 12px; height: 8px; }.resize-n { top: 0; cursor: ns-resize; }.resize-s { bottom: 0; cursor: ns-resize; }.resize-e, .resize-w { top: 12px; bottom: 12px; width: 8px; }.resize-e { right: 0; cursor: ew-resize; }.resize-w { left: 0; cursor: ew-resize; }.resize-ne, .resize-se, .resize-sw, .resize-nw { width: 12px; height: 12px; }.resize-ne { top: 0; right: 0; cursor: nesw-resize; }.resize-se { right: 0; bottom: 0; cursor: nwse-resize; }.resize-sw { left: 0; bottom: 0; cursor: nwse-resize; }.resize-nw { left: 0; top: 0; cursor: nwse-resize; }
+.shortcuts-page { overflow: auto; padding-bottom: 48px; }
+.shortcuts-page > input { width: min(100%, 420px); margin: 12px 0; }
+.shortcut-layout { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(340px, 2fr); gap: 18px; align-items: start; }
+.shortcut-list, .shortcut-editor { display: grid; gap: 10px; min-width: 0; }
+.shortcut-item { display: grid; gap: 4px; padding: 10px; border: 1px solid #555; border-radius: 6px; }
+.shortcut-item.active { border-color: #75aaff; }
+.shortcut-item button:first-child { text-align: left; }
+.shortcut-item small { opacity: .8; }
+.shortcut-editor { padding: 14px; border: 1px solid #555; border-radius: 6px; }
+.shortcut-editor label { display: grid; gap: 4px; }
+.shortcut-editor input, .shortcut-editor select, .shortcut-editor textarea { width: 100%; min-width: 0; }
+.shortcut-editor textarea { min-height: 70px; font-family: monospace; }
+.shortcut-steps { display: grid; gap: 12px; }
+.shortcut-step { display: grid; gap: 8px; padding: 10px; border: 1px solid #555; border-radius: 6px; }
+.shortcut-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.shortcut-status { margin-top: 12px; overflow-wrap: anywhere; }
+.shortcut-transfer { display: block; width: 100%; min-height: 150px; margin: 10px 0; font-family: monospace; }
+.shortcut-command-list { display: grid; gap: 5px; max-height: 280px; overflow: auto; margin: 10px 0; }
+.shortcut-command-list button { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.shortcut-editor [role="alert"] { color: #ffb870; overflow-wrap: anywhere; }
+@media (max-width: 850px) { .shortcut-layout { grid-template-columns: 1fr; } }

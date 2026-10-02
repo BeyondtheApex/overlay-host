@@ -74,6 +74,7 @@ bool DesktopInputBridge::page_has_browser(ovl_id page) const {
 }
 
 bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
+    if (!enabled_) return false;
     if (capture_.page && !capture_is_live()) {
         capture_ = {};
         if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
@@ -96,16 +97,17 @@ bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
     const float page_width = found->second.width;
     const float page_height = found->second.height;
     const float px = hit->u * page_width, py = hit->v * page_height;
-    const DomRegion* selected = nullptr;
+    std::optional<std::pair<int, bool>> selected;
     for (const auto& region : compose_dom_regions(found->second)) {
         if (!region.input_declared) continue;
         if (px >= region.x && py >= region.y && px <= region.x + region.width &&
-            py <= region.y + region.height && (!selected || region.order >= selected->order)) selected = &region;
+            py <= region.y + region.height && (!selected || region.order >= selected->first)) selected = {region.order, region.capture};
     }
-    return !selected || selected->capture;
+    return !selected || selected->second;
 }
 
 void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lparam) {
+    if (!enabled_ && message != WM_CAPTURECHANGED) return;
     if (message == WM_CAPTURECHANGED) {
         if (capture_.page) cef_.send_mouse_click(capture_.page, capture_.page_x, capture_.page_y, capture_.button, true, 1);
         capture_ = {};
@@ -122,6 +124,8 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
     std::lock_guard lock(dom_regions_mutex_);
     ovl_id page = capture_.page;
     std::optional<PickResult> selected_hit = hit;
+    // Drag/release belongs to the press target, even across another View.
+    if (capture_.page && selected_hit && selected_hit->view != capture_.view) selected_hit.reset();
     if (selected_hit) {
         const auto view_page = page_for_view_locked(selected_hit->view);
         if (!view_page) return;
@@ -159,8 +163,15 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
         const int click_count = up ? (capture_.page ? capture_.click_count : 1) : (double_click ? 2 : 1);
         const int held_button = capture_.page ? capture_.button : (up ? -1 : button);
         if (!up) {
-            if (!control_plane_.plugins().is_input_method_page(page))
-                input_.activate_overlay({output_, selected_hit ? selected_hit->view : 0, page, InputDomain::DesktopOverlay});
+            const auto popup = popup_surfaces_.find(page);
+            const ovl_id focus_view = selected_hit && popup != popup_surfaces_.end() &&
+                popup->second.view == selected_hit->view ? popup->second.owner_view :
+                selected_hit ? selected_hit->view : 0;
+            const auto scene = control_plane_.scene().snapshot();
+            const auto auxiliary = std::find_if(scene.views.begin(), scene.views.end(),
+                [focus_view](const View& v) { return v.id == focus_view && v.overlay_parent; });
+            if (auxiliary == scene.views.end() && !control_plane_.plugins().is_input_method_page(page))
+                input_.activate_overlay({output_, focus_view, page, InputDomain::DesktopOverlay});
             capture_ = {page, selected_hit ? selected_hit->view : 0, page_x, page_y, x, y, button, click_count};
             SetCapture(static_cast<HWND>(window_.native_handle()));
         } else if (capture_.page && capture_.button == button) {
@@ -179,6 +190,7 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
 }
 
 void DesktopInputBridge::raw_mouse_button(uint32_t flags, int screen_x, int screen_y) {
+    if (!enabled_) return;
     constexpr uint32_t kButtonDown = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
         RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN;
     if (!(flags & kButtonDown)) return;
@@ -196,6 +208,17 @@ void DesktopInputBridge::raw_mouse_button(uint32_t flags, int screen_x, int scre
 void DesktopInputBridge::install() {
     window_.set_hit_test_callback([this](int x, int y) { return hit_test(x, y); });
     window_.set_mouse_callback([this](uint32_t message, uintptr_t wparam, intptr_t lparam) { mouse(message, wparam, lparam); });
+}
+
+void DesktopInputBridge::set_enabled(bool enabled) {
+    if (enabled_ == enabled) return;
+    enabled_ = enabled;
+    if (!enabled) {
+        if (capture_.page) cef_.send_mouse_click(capture_.page, capture_.page_x, capture_.page_y,
+                                                  capture_.button, true, 1);
+        capture_ = {};
+        if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
+    }
 }
 
 } // namespace overlay

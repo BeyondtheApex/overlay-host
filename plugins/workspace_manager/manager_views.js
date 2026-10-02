@@ -5,7 +5,7 @@
     return h('header', {'data-ovl-input': 'capture', className: 'window-bar'},
       h('div', {'data-window-action': 'move', className: 'window-drag'}),
       h('nav', {className: 'main-nav'},
-        ['browser', 'runtime', 'scene', 'plugins', 'settings', 'history', 'downloads', 'archive'].map(panel => h('button', {
+        ['browser', 'runtime', 'scene', 'plugins', 'shortcuts', 'settings', 'history', 'downloads', 'archive'].map(panel => h('button', {
           key: panel, type: 'button', className: controller.panel === panel ? 'active' : '',
           onClick: () => controller.setPanel(panel)
         }, panel[0].toUpperCase() + panel.slice(1)))),
@@ -222,7 +222,8 @@
   function AppView({controller}) {
     return h('div', {'data-ovl-input': 'passthrough', className: 'chrome'},
       h(WindowBar, {controller}), h(BrowserPage, {controller}), h(global.OverlayManagerResources.RuntimePage, {controller}), h(global.OverlayManagerResources.ScenePage, {controller}), h(HistoryPage, {controller}), h(DownloadsPage, {controller}), h(ArchivePage, {controller}),
-      h(PluginsPage, {controller}), h(SettingsPage, {controller}), h(ResizeHandles));
+      h(PluginsPage, {controller}), h(global.OverlayManagerHotkeys.ShortcutsPage, {controller}),
+      h(SettingsPage, {controller}), h(ResizeHandles));
   }
 
   global.OverlayManagerViews = {AppView};
