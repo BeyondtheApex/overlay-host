@@ -73,7 +73,7 @@ try {
  assert.equal(await ui.evaluate('window.commits'),0);
  const preview=await ui.evaluate('document.querySelector("#mask").getAttribute("points")');assert(preview);
  await ui.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:start.x+40,y:start.y+25,button:'left',buttons:0,clickCount:1});
- await eventually(async()=>await ui.evaluate('window.commits===1')&&(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix[12]!==initial[12],'single move commit');
+ await eventually(async()=>await ui.evaluate('window.commits===1')&&(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix[12]!==initial[12],'single move commit').catch(async e=>{console.log(JSON.stringify({status:await command('view-editor.status'),ui:await ui.evaluate('({commits:window.commits,error:document.querySelector("#error").textContent})')}));throw e;});
  const moved=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
  assert(Math.abs(moved[12]-initial[12]-40)<1);assert(Math.abs(moved[13]-initial[13]+25)<1);
  assert.equal((await command('view-editor.status')).target,target.id,'editor remains open');
@@ -103,6 +103,47 @@ try {
  await ui.evaluate(`void overlay.host.call('view-editor.close'); true`);
  await eventually(async()=>!(await command('view-editor.status')).page,'explicit close');
  assert(!(await command('overlay.runtime.inventory')).pages.some(p=>p.owner==='view-editor'));
+ // Ctrl hold selects the actual hovered View without requiring focus.
+ await command('overlay.view.transform',{view:target.id,position:[-200,100,100],rotation:[0,0,0],scale:[600,350,1]});
+ const out=(await command('overlay.scene.query')).outputs.find(o=>o.id===target.output);
+ const hover={x:out.width/2-200,y:out.height/2-100};
+ mouse(hover.x,hover.y,false);
+ await eventually(async()=>(await command('overlay.hotkey.list')).bindings.some(b=>b.id==='view-editor.quick'&&b.effective),'Ctrl default ready');
+ await inject([[162,false]]);
+ await eventually(async()=>{const s=await command('view-editor.status');return s.active&&s.target===target.id;},'physical Ctrl hover');
+ const quickUi=await eventually(()=>connect('ovl-plugin://view-editor/index.html'),'quick editor CDP');connections.push(quickUi);
+ await eventually(()=>quickUi.evaluate('document.querySelector("#mask").getAttribute("points")'),'quick mask');
+ assert.equal(await quickUi.evaluate('document.querySelector("#toolbar").hidden'),true);
+ await quickUi.evaluate(`window.commits=0;const original=overlay.host.call;overlay.host.call=(name,args)=>{if(name==='view-editor.apply'&&args.matrix)window.commits++;return original(name,args)};`);
+ const quickBefore=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
+ const maskBefore=await quickUi.evaluate('document.querySelector("#mask").getAttribute("points")');
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mousePressed',...hover,button:'left',buttons:1,clickCount:1});
+ await eventually(async()=>(await command('view-editor.status')).dragging,'quick drag locked');
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:hover.x+35,y:hover.y+22,button:'left',buttons:1});
+ assert.notEqual(await quickUi.evaluate('document.querySelector("#mask").getAttribute("points")'),maskBefore);
+ assert.deepEqual((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,quickBefore);
+ assert.equal(await quickUi.evaluate('window.commits'),0);
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:hover.x+35,y:hover.y+22,button:'left',buttons:0,clickCount:1});
+ await eventually(async()=>Math.abs((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix[12]-quickBefore[12]-35)<1,'quick single commit').catch(async e=>{console.log(JSON.stringify({status:await command('view-editor.status'),before:quickBefore,after:(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,ui:await quickUi.evaluate('({commits:window.commits,error:document.querySelector("#error").textContent})')}));throw e;});
+ assert.equal(await quickUi.evaluate('window.commits'),1);
+ await eventually(async()=>!(await command('view-editor.status')).dragging,'move unlock');
+ const quickMoved=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
+ const quickCorner=await quickUi.evaluate(`(()=>{const r=document.querySelector('[data-handle="se"]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mousePressed',...quickCorner,button:'left',buttons:1,clickCount:1});
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:quickCorner.x+42,y:quickCorner.y+24,button:'left',buttons:1});
+ assert.deepEqual((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,quickMoved);
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:quickCorner.x+42,y:quickCorner.y+24,button:'left',buttons:0,clickCount:1});
+ await eventually(async()=>(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix[0]>quickMoved[0]+41,'quick resize commit');
+ assert.equal(await quickUi.evaluate('window.commits'),2);
+ await eventually(async()=>!(await command('view-editor.status')).dragging,'resize unlock');
+ // Releasing Ctrl in the middle of a drag cancels its uncommitted preview.
+ const cancelBefore=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mousePressed',...hover,button:'left',buttons:1,clickCount:1});
+ await quickUi.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:hover.x+90,y:hover.y+60,button:'left',buttons:1});
+ await inject([[162,true]]);
+ await eventually(async()=>{const s=await command('view-editor.status');return !s.active&&!s.page;},'physical Ctrl release');
+ assert.deepEqual((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,cancelBefore);
+ console.log('PASS physical Ctrl hold/release, mask-body drag/resize, live preview, one commit and cancellation');
  const manager=await connect('ovl-plugin://workspace-manager/index.html');connections.push(manager);
  const engine=await manager.evaluate("overlay.host.call('fyde_rhythm.engine.status')");
  assert.equal(engine.loaded,true);assert.equal(typeof (await manager.evaluate("overlay.host.call('fyde_rhythm.mode.get')")),'boolean');
@@ -117,6 +158,21 @@ try {
  await command('view-editor.apply',{view:nativePage.view,opacity:.4});
  assert.equal((await command('overlay.scene.query')).views.find(v=>v.id===nativePage.view).output,native.output);
  assert.equal(nativeSnapshot.geometry.output.id,native.output);
+ await command('view-editor.close');
+ await command('overlay.window.show',{window:native.window});
+ mouse(220,180,false,'View Editor Regression');
+ await inject([[163,false]]);
+ await eventually(async()=>{mouse(220,180,false,'View Editor Regression');const s=await command('view-editor.status');return s.active&&s.target===nativePage.view;},'right Ctrl native hover').catch(async e=>{console.log(JSON.stringify({status:await command('view-editor.status'),pointer:await command('overlay.input.pointer'),nativePage}));throw e;});
+ const nativeQuickPage=(await command('view-editor.status')).page;
+ mouse(hover.x,hover.y,false);
+ await eventually(async()=>(await command('view-editor.status')).target===target.id,'hover switches to desktop');
+ assert.equal((await command('view-editor.status')).page,nativeQuickPage,'reuse Page across Outputs');
+ mouse(220,180,false,'View Editor Regression');
+ await eventually(async()=>(await command('view-editor.status')).target===nativePage.view,'hover switches back to native');
+ await inject([[163,true]]);
+ await eventually(async()=>!(await command('view-editor.status')).page,'right Ctrl release');
+ await command('view-editor.open',{view:nativePage.view});
+ await eventually(async()=>(await command('view-editor.status')).target===nativePage.view,'reopen native editor');
  await command('overlay.window.close',{window:native.window});
  // Closing a native Output already destroys its attached Pages, including the editor.
  await eventually(async()=>!(await command('view-editor.status')).page,'native window editor cleanup');
@@ -126,7 +182,7 @@ try {
  assert(!(await command('overlay.hotkey.list')).bindings.some(b=>b.id==='view-editor.open'));
  console.log('PASS editor command/default, bridge, live preview, single move/resize commits, persistent mask, opacity, zoom, 6DOF, stale edit rejection and cleanup');
 } finally {
- await inject([[9,true],[164,true],[165,true]]);
+ await inject([[9,true],[162,true],[163,true],[164,true],[165,true]]);
  execFileSync('python',['-c',pointerSetup+`u.mouse_event(4,0,0,0,0)\nu.SetCursorPos(${pointer[0]},${pointer[1]})`]);
  for(const c of connections)c.close();
  await writeFile(join(root,'host.stderr.log'),stderr);

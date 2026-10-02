@@ -68,6 +68,31 @@ std::optional<ovl_id> NativeOutputManager::page_for_view_locked(ovl_id view_id) 
     return std::nullopt;
 }
 
+ovl_id NativeOutputManager::output_at(POINT& point, void* desktop_window) const {
+    HWND hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    // WindowFromPoint can report the full-screen composition HWND even over
+    // its transparent pixels. Resolve the actual window beneath that layer.
+    if (hit == static_cast<HWND>(desktop_window)) {
+        for (hit = GetWindow(hit, GW_HWNDNEXT); hit; hit = GetWindow(hit, GW_HWNDNEXT)) {
+            RECT rect{};
+            if (IsWindowVisible(hit) && !IsIconic(hit) &&
+                !(GetWindowLongPtrW(hit, GWL_EXSTYLE) & WS_EX_TRANSPARENT) &&
+                GetWindowRect(hit, &rect) && PtInRect(&rect, point)) break;
+        }
+    }
+    for (const auto& [id, item] : outputs_) {
+        const HWND hwnd = static_cast<HWND>(item->window.native_handle());
+        if (item->closed || hwnd != hit || !IsWindowVisible(hwnd) || IsIconic(hwnd)) continue;
+        POINT client = point;
+        RECT rect{};
+        if (ScreenToClient(hwnd, &client) && GetClientRect(hwnd, &rect) && PtInRect(&rect, client)) {
+            point = client;
+            return item->output;
+        }
+    }
+    return 0;
+}
+
 NativeOutputManager::~NativeOutputManager() {
     std::vector<ovl_id> ids;
     ids.reserve(outputs_.size());

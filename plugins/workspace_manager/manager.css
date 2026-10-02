@@ -50,6 +50,15 @@ input, select { background: #101215; padding: 0 8px; }
 .profile-control { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }.profile-control input { width: 128px; min-width: 0; }.profile-control select { min-width: 160px; max-width: 100%; }.profile-control button { flex: none; }
 .settings-actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }.settings-actions input.search-url { width: min(420px, 55vw); }
 .settings-actions input.download-directory { width: min(420px, 55vw); }
+.desktop-bounds { flex-direction: column; align-items: stretch; gap: 18px; padding-bottom: 24px; }
+.bounds-controls { display: grid; gap: 18px; }.bounds-controls > button { justify-self: start; }
+.bounds-label, .bounds-scale { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+.bounds-label output { color: #a9caff; font-variant-numeric: tabular-nums; }.bounds-scale { color: #8f98a6; font-size: 11px; }
+.bounds-range { position: relative; height: 36px; margin: 4px 10px; }
+.bounds-track { position: absolute; inset: 15px 0; border-radius: 5px; background: linear-gradient(to right, #343a44 0 var(--start), #75aaff var(--start) var(--end), #343a44 var(--end) 100%); }
+.bounds-range input[type=range] { position: absolute; inset: 0; width: 100%; height: 36px; margin: 0; padding: 0; border: 0; background: transparent; appearance: none; pointer-events: none; }
+.bounds-range input[type=range]::-webkit-slider-thumb { appearance: none; width: 18px; height: 24px; border: 2px solid #17243a; border-radius: 6px; background: #a9caff; cursor: ew-resize; pointer-events: auto; }
+.bounds-range input[type=range]:focus-visible { outline: 2px solid #75aaff; outline-offset: 4px; border-radius: 4px; }
 .setting-unit { align-self: center; color: #8f98a6; font-size: 12px; }
 @media (max-width: 700px) { .page { padding: 20px 16px; }.setting-row { align-items: flex-start; flex-direction: column; gap: 12px; }.profile-control { justify-content: flex-start; width: 100%; }.profile-control input { flex: 1 1 128px; } }
 @media (max-width: 700px) { .install-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }.install-fields input:first-child { grid-column: 1 / -1; }.install-fields input, .install-fields select { width: 100%; min-width: 0; } }

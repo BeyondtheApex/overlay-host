@@ -13,6 +13,30 @@ function resources() {
   return context.window.OverlayManagerResources;
 }
 
+test('desktop bounds has two paired sliders, clamps crossing, and commits separately', () => {
+  const context = {window: {OverlayManagerResources: {}, OverlayManagerHotkeys: {}}, React: {createElement: h}};
+  vm.runInNewContext(script('manager_views.js'), context);
+  let settings = {desktopViewBounds: [.1, .2, .9, .8]};
+  const commits = [];
+  const controller = {panel: 'settings', settings, profiles: {profiles: []}, profileForm: {},
+    setSettings: next => { settings = next; }, saveDesktopBounds: b => commits.push(b)};
+  const app = context.window.OverlayManagerViews.AppView({controller});
+  const pageNode = app.children.find(v => v.type?.name === 'SettingsPage');
+  const page = pageNode.type(pageNode.props);
+  const boundsNode = page.children.find(v => v.type?.name === 'DesktopBounds');
+  const bounds = boundsNode.type(boundsNode.props);
+  const all = node => [node, ...node.children.flatMap(v => typeof v === 'object' ? all(v) : [])];
+  const sliders = all(bounds).filter(v => v.type === 'input' && v.props.type === 'range');
+  assert.equal(sliders.length, 4);
+  sliders[0].props.onChange({target: {value: 99}});
+  assert.equal(settings.desktopViewBounds[0], .89);
+  assert.equal(commits.length, 0);
+  sliders[3].props.onPointerUp({currentTarget: {value: 65}});
+  assert.equal(commits[0][3], .65);
+  all(bounds).find(v => v.props?.id === 'desktop-bounds-reset').props.onClick();
+  assert.equal(JSON.stringify(commits.at(-1)), '[0,0,1,1]');
+});
+
 test('Runtime groups multiple live Pages under one owner and retains zero-Page services', () => {
   const controller = {panel: 'runtime', error: '', inventory: {
     pages: [

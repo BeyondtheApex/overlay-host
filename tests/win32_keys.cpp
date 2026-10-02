@@ -11,7 +11,7 @@ int main(int argc, char** argv) {
         key.ki.wVk = static_cast<WORD>(std::atoi(argv[i]));
         key.ki.wScan = static_cast<WORD>(MapVirtualKeyW(key.ki.wVk, MAPVK_VK_TO_VSC));
         key.ki.dwFlags = std::atoi(argv[i + 1]) ? KEYEVENTF_KEYUP : 0;
-        if (key.ki.wVk == VK_RMENU) key.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        if (key.ki.wVk == VK_RMENU || key.ki.wVk == VK_RCONTROL) key.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         keys.push_back(key);
     }
     MSG message{};

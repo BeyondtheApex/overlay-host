@@ -73,37 +73,61 @@ bool DesktopInputBridge::page_has_browser(ovl_id page) const {
     return page != 0 && cef_.query_page(static_cast<int64_t>(page), &status) && status.browser_created;
 }
 
+std::optional<PickResult> DesktopInputBridge::pick_input(int x, int y) {
+    const auto focus = input_.active_target();
+    std::vector<ovl_id> excluded;
+    for (;;) {
+        const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y),
+            width_, height_, output_, 0, focus && focus->domain == InputDomain::DesktopOverlay ? focus->view : 0, excluded);
+        if (!hit) return std::nullopt;
+        std::lock_guard lock(dom_regions_mutex_);
+        const auto page = page_for_view_locked(hit->view);
+        if (!page || !page_has_browser(*page) || !view_has_frame(hit->view)) {
+            excluded.push_back(hit->view);
+            continue;
+        }
+        if (const auto popup = popup_surfaces_.find(*page); popup != popup_surfaces_.end() && popup->second.view == hit->view) return hit;
+        const auto found = dom_regions_.find(*page);
+        if (found == dom_regions_.end() || found->second.width <= 0.0f || found->second.height <= 0.0f) return hit;
+        const float page_width = found->second.width;
+        const float page_height = found->second.height;
+        const float px = hit->u * page_width, py = hit->v * page_height;
+        std::optional<std::pair<int, bool>> selected;
+        for (const auto& region : compose_dom_regions(found->second)) {
+            if (!region.input_declared) continue;
+            if (px >= region.x && py >= region.y && px <= region.x + region.width &&
+                py <= region.y + region.height && (!selected || region.order >= selected->first)) selected = {region.order, region.capture};
+        }
+        if (!selected || selected->second) return hit;
+        const auto scene = control_plane_.scene().snapshot();
+        const auto view = std::find_if(scene.views.begin(), scene.views.end(), [&](const View& v) { return v.id == hit->view; });
+        // Auxiliary chrome passes through to scene content; a regular Page's
+        // explicit passthrough region still passes through to the desktop.
+        if (view == scene.views.end() || !view->overlay_parent) return std::nullopt;
+        excluded.push_back(hit->view);
+    }
+}
+
 bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
     if (!enabled_) return false;
+    const int x = screen_x - origin_x_, y = screen_y - origin_y_;
+    if (!control_plane_.scene().output_contains(output_, static_cast<float>(x), static_cast<float>(y))) {
+        if (capture_.page) {
+            // Leaving the allowed rectangle must also end a drag. Otherwise
+            // Win32 capture keeps the transparent margin blocking the desktop.
+            cef_.send_mouse_move(capture_.page, -1, -1, true);
+            cef_.send_mouse_click(capture_.page, -1, -1, capture_.button, true, capture_.click_count);
+            capture_ = {};
+            if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
+        }
+        return false;
+    }
     if (capture_.page && !capture_is_live()) {
         capture_ = {};
         if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
     }
     if (capture_.page) return true;
-    const int x = screen_x - origin_x_, y = screen_y - origin_y_;
-    if (x < 0 || y < 0 || x >= static_cast<int>(width_) || y >= static_cast<int>(height_)) return false;
-    const auto focus = input_.active_target();
-    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y),
-        width_, height_, output_, 0, focus && focus->domain == InputDomain::DesktopOverlay ? focus->view : 0);
-    if (!hit) return false;
-    std::lock_guard lock(dom_regions_mutex_);
-    const auto page = page_for_view_locked(hit->view);
-    if (!page) return false;
-    if (!page_has_browser(*page)) return false;
-    if (!view_has_frame(hit->view)) return false;
-    if (const auto popup = popup_surfaces_.find(*page); popup != popup_surfaces_.end() && popup->second.view == hit->view) return true;
-    const auto found = dom_regions_.find(*page);
-    if (found == dom_regions_.end() || found->second.width <= 0.0f || found->second.height <= 0.0f) return true;
-    const float page_width = found->second.width;
-    const float page_height = found->second.height;
-    const float px = hit->u * page_width, py = hit->v * page_height;
-    std::optional<std::pair<int, bool>> selected;
-    for (const auto& region : compose_dom_regions(found->second)) {
-        if (!region.input_declared) continue;
-        if (px >= region.x && py >= region.y && px <= region.x + region.width &&
-            py <= region.y + region.height && (!selected || region.order >= selected->first)) selected = {region.order, region.capture};
-    }
-    return !selected || selected->second;
+    return pick_input(x, y).has_value();
 }
 
 void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lparam) {
@@ -117,9 +141,11 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
     if (message == WM_MOUSEWHEEL) GetCursorPos(&point);
     else { point.x += origin_x_; point.y += origin_y_; }
     const int x = point.x - origin_x_, y = point.y - origin_y_;
-    const auto focus = input_.active_target();
-    const auto hit = control_plane_.scene().pick(camera_, static_cast<float>(x), static_cast<float>(y),
-        width_, height_, output_, 0, focus && focus->domain == InputDomain::DesktopOverlay ? focus->view : 0);
+    if (!control_plane_.scene().output_contains(output_, static_cast<float>(x), static_cast<float>(y))) {
+        hit_test(point.x, point.y);
+        return;
+    }
+    const auto hit = pick_input(x, y);
     if (!hit && !capture_.page) return;
     std::lock_guard lock(dom_regions_mutex_);
     ovl_id page = capture_.page;
@@ -172,6 +198,12 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
                 [focus_view](const View& v) { return v.id == focus_view && v.overlay_parent; });
             if (auxiliary == scene.views.end() && !control_plane_.plugins().is_input_method_page(page))
                 input_.activate_overlay({output_, focus_view, page, InputDomain::DesktopOverlay});
+            else if (auxiliary != scene.views.end() && !control_plane_.plugins().is_input_method_page(page)) {
+                const auto owner_page = page_for_view_locked(auxiliary->overlay_parent);
+                if (owner_page) input_.note_auxiliary_pointer(
+                    {output_, focus_view, page, InputDomain::DesktopOverlay},
+                    {output_, auxiliary->overlay_parent, *owner_page, InputDomain::DesktopOverlay});
+            }
             capture_ = {page, selected_hit ? selected_hit->view : 0, page_x, page_y, x, y, button, click_count};
             SetCapture(static_cast<HWND>(window_.native_handle()));
         } else if (capture_.page && capture_.button == button) {

@@ -963,6 +963,11 @@ bool RenderCore::render(const SceneSnapshot& scene, ovl_id camera_id, ovl_id out
     state.viewports[0] = Viewport::fromSize(static_cast<float>(impl_->width), static_cast<float>(impl_->height));
     state.viewportCount = 1;
     state.scissorRects[0] = ScissorRect::fromSize(impl_->width, impl_->height);
+    if (const auto destination = std::find_if(scene.outputs.begin(), scene.outputs.end(),
+            [output_id](const Output& item) { return item.id == output_id; }); destination != scene.outputs.end()) {
+        const auto bounds = destination->clip.pixels(impl_->width, impl_->height);
+        state.scissorRects[0] = {bounds[0], bounds[1], std::max(bounds[0], bounds[2]), std::max(bounds[1], bounds[3])};
+    }
     state.scissorRectCount = 1;
     if (!vertices.empty()) {
         state.vertexBuffers[0].buffer = vertex_buffer->buffer;

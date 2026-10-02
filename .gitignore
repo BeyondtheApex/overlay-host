@@ -19,3 +19,5 @@ build_cef_release/
 
 # FydeRhythm is maintained as an external fork/repository.
 /plugins/fyde_rhythm/
+/plugins/markdown_container/node_modules/
+/plugins/.tmp-markdown-node_modules/

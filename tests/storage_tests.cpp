@@ -252,10 +252,17 @@ int main() {
         assert(settings.load(&error) && settings.snapshot().max_frame_rate == 120);
         auto configured = settings.snapshot();
         configured.clipboard_retention_days = 14;
+        assert(configured.desktop_view_bounds == overlay::OutputClip{});
+        configured.desktop_view_bounds.bounds = {.1f, .2f, .9f, .8f};
         assert(settings.update(configured, &error));
         overlay::RuntimeSettings restored;
         restored.set_path(path);
         assert(restored.load(&error) && restored.snapshot().clipboard_retention_days == 14);
+        assert(restored.snapshot().desktop_view_bounds == configured.desktop_view_bounds);
+        auto invalid_bounds = configured;
+        invalid_bounds.desktop_view_bounds.bounds[0] = 1;
+        assert(!restored.update(invalid_bounds, &error));
+        assert(restored.snapshot().desktop_view_bounds == configured.desktop_view_bounds);
         write(path, {{"maxFrameRate", 120}, {"excludeFromCapture", true}});
         assert(!settings.load(&error));
         assert(!settings.update_max_frame_rate(60, &error));

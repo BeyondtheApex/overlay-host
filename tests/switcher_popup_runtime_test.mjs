@@ -53,6 +53,19 @@ try {
   assert.equal((await command('overlay.runtime.inventory')).views.find(v=>v.id===ready.view).interactive,false);
   await eventually(()=>ui.evaluate('document.querySelectorAll(".item").length>0'),'switcher items');
   await eventually(()=>ui.evaluate('[...document.querySelectorAll("canvas")].some(c=>c.width!==300)'), 'thumbnail readback');
+  // Read the switcher's own compositor Surface. Populated DOM canvases alone
+  // do not prove that Chromium submitted a frame to the desktop host.
+  await eventually(async()=>{
+   const scene=await command('overlay.scene.query'),surface=scene.views.find(v=>v.id===ready.view)?.surface;
+   if(!scene.surfaces.find(s=>s.id===surface)?.generation)return false;
+   const {request}=await command('overlay.view.frame.request',{view:ready.view,maxWidth:950,maxHeight:160});
+   try {
+    const frame=await eventually(async()=>{const f=await command('overlay.view.frame.poll',{request});return f.ready&&f;},'switcher Surface readback');
+    const pixels=Buffer.from(frame.data,'base64'),colors=new Set();
+    for(let i=0;i<pixels.length;i+=4)colors.add(pixels.readUInt32LE(i));
+    return colors.size>100;
+   }finally{await command('overlay.view.frame.cancel',{request}).catch(()=>{});}
+  },'switcher compositor must contain cards and labels, not a solid background');
   await inject([[83,false],[83,true]]);
   await delay(80);
   const expected=await ui.evaluate('Number(document.querySelector(".selected")?.dataset.view)');assert(expected);
@@ -101,7 +114,7 @@ try {
  const sy=desktop.height/2-n.matrix[13]-n.matrix[5]/2+rect.y*n.matrix[5]/rect.h;
  for(let i=0;i<3;i++) {
   mouse(sx,sy,true);mouse(sx,sy,false);
-  const popup=await eventually(async()=>{const s=await command('overlay.scene.query');const v=s.views.find(v=>v.visible&&s.surfaces.some(f=>f.id===v.surface&&f.source==='cef.popup'));return v&&{v,node:s.nodes.find(n=>n.id===v.node)};},'popup shown').catch(async error=>{
+  const popup=await eventually(async()=>{const s=await command('overlay.scene.query');const v=s.views.find(v=>v.visible&&s.surfaces.some(f=>f.id===v.surface&&f.source==='cef.popup'&&f.generation>0));return v&&{v,node:s.nodes.find(n=>n.id===v.node)};},'popup painted').catch(async error=>{
    console.error('Menu diagnostics',JSON.stringify({iteration:i,sx,sy,rect,node:n,focus:await command('overlay.focus.get'),pick:await command('overlay.scene.pick',{camera:desktop.camera,x:sx,y:sy,width:desktop.width,height:desktop.height,output:desktop.id}),events:await sampleUi.evaluate('window.mouseTrace')}));throw error;
   });
   const p=popup.node.matrix;

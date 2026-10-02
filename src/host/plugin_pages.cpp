@@ -81,7 +81,7 @@ void PluginPages::present(ovl_id page, bool requested) {
     if (found == states.end()) return;
     auto& state = found->second;
     state.requested = requested;
-    const auto target = input_coordinator.active_target();
+    const auto target = input_coordinator.keyboard_target();
     const bool visible = state.policy != "hidden" && requested && target && target->domain == InputDomain::DesktopOverlay &&
         input_coordinator.text_focused(target->page);
     if (!state.background) return;
@@ -208,7 +208,7 @@ std::string PluginPages::ime_call(ovl_id page, const std::string& command, const
     if (command == "ime.placement.write" || command == "ime.connect") return "{}";
     if (control_plane.plugins().active_input_method_page() != page)
         throw std::runtime_error("input method is not selected");
-    const auto focused = input_coordinator.active_target();
+    const auto focused = input_coordinator.keyboard_target();
     const auto destination = [&]() {
         if (!focused || focused->domain != InputDomain::DesktopOverlay || !input_coordinator.text_focused(focused->page))
             throw std::runtime_error("no focused overlay text field");
@@ -265,7 +265,7 @@ void PluginPages::tick() {
         if (!running || !window_exists) stale_settings.push_back(owner);
     }
     for (const auto& owner : stale_settings) close_settings(owner);
-    auto target = input_coordinator.active_target();
+    auto target = input_coordinator.keyboard_target();
     if (target && target->domain != InputDomain::DesktopOverlay) target.reset();
     const auto active_ime = control_plane.plugins().active_input_method_page();
     for (const auto page : control_plane.plugins().input_method_pages()) {
@@ -285,7 +285,7 @@ void PluginPages::tick() {
 }
 
 void PluginPages::position() {
-        const auto target = input_coordinator.input_focus().active;
+        const auto target = input_coordinator.keyboard_target();
         if (!target || target->domain != InputDomain::DesktopOverlay) return;
         RECT caret{};
         {
@@ -463,7 +463,7 @@ void PluginPages::bind() {
             if (method.empty() || !payload.is_object())
                 return CommandResult{OVL_INVALID_ARGUMENT, {}, "method and object payload are required"};
             if (request.value("requireTextFocus", false)) {
-                const auto target = input_coordinator.active_target();
+                const auto target = input_coordinator.keyboard_target();
                 if (!target || target->domain != InputDomain::DesktopOverlay || !input_coordinator.text_focused(target->page))
                     return CommandResult{OVL_NOT_FOUND, {}, "no focused overlay text field"};
                 payload["targetPage"] = target->page;
@@ -481,7 +481,7 @@ void PluginPages::bind() {
         return ovl_result{OVL_OK, {nullptr, 0}};
     });
     control_plane.plugins().set_input_text_handler([this](const ovl_input_text_request* request) {
-        const auto target = input_coordinator.active_target();
+        const auto target = input_coordinator.keyboard_target();
         if (!request || !request->page || !request->text.data || !target || target->domain != InputDomain::DesktopOverlay ||
             target->output != request->output || target->view != request->view || target->page != request->page)
             return ovl_result{OVL_INVALID_ARGUMENT, {"text target is incomplete", 26}};
@@ -491,7 +491,7 @@ void PluginPages::bind() {
             : ovl_result{OVL_NOT_FOUND, {"input page was not found", 24}};
     });
     control_plane.plugins().set_input_composition_handler([this](const ovl_input_composition_request* request) {
-        const auto target = input_coordinator.active_target();
+        const auto target = input_coordinator.keyboard_target();
         if (!request || !request->page || !target || target->domain != InputDomain::DesktopOverlay || target->output != request->output ||
             target->view != request->view || target->page != request->page)
             return ovl_result{OVL_INVALID_ARGUMENT, {"composition target is incomplete", 33}};
@@ -503,7 +503,7 @@ void PluginPages::bind() {
     });
     control_plane.plugins().set_input_candidate_handler([this](const ovl_input_candidate_request* request, ovl_id ime_page) {
         if (!request || !request->candidates_json.data) return ovl_result{OVL_INVALID_ARGUMENT, {nullptr, 0}};
-        const auto target = input_coordinator.active_target();
+        const auto target = input_coordinator.keyboard_target();
         if (!target || target->domain != InputDomain::DesktopOverlay || target->page != request->page || target->view != request->view || target->output != request->output)
             return ovl_result{OVL_NOT_FOUND, {nullptr, 0}};
         try {
@@ -687,7 +687,7 @@ CommandResult PluginPages::update(const json& value) {
                     !control_plane.scene().bind_view_output(view, 0) ||
                     !control_plane.scene().update_view(view, opacity, interactive, false, value.contains("topmost") ? std::optional<bool>(value.at("topmost").get<bool>()) : std::nullopt))
                     return overlay::CommandResult{OVL_INTERNAL_ERROR, {}, "plugin page view could not be hidden"};
-                return overlay::CommandResult{OVL_OK, "{}", {}};
+                return control_plane.execute("overlay.view.state.save", json{{"view", view}}.dump());
             }
             const ovl_id destination = state.output ? state.output : desktop_output_id;
             const auto output = std::find_if(snapshot.outputs.begin(), snapshot.outputs.end(),
@@ -704,7 +704,7 @@ CommandResult PluginPages::update(const json& value) {
             const auto resized = control_plane.execute("overlay.page.resize",
                 json{{"page", page}, {"width", width}, {"height", height}}.dump());
             if (resized.code != OVL_OK) return resized;
-            return overlay::CommandResult{OVL_OK, "{}", {}};
+            return control_plane.execute("overlay.view.state.save", json{{"view", view}}.dump());
 
 }
 nlohmann::json PluginPages::list() const {

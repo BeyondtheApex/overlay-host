@@ -18,6 +18,10 @@ std::thread start_builtin_script_plugins(ControlPlane& control_plane,
         if (!control_plane.script_plugins().load(executable_directory / "view_editor",
                 "view-editor", "0.1.0", &error))
             std::cerr << "view editor plugin not loaded: " << error << '\n';
+        error.clear();
+        if (!control_plane.script_plugins().load(executable_directory / "markdown_container",
+                "markdown-container", "0.1.0", &error))
+            std::cerr << "markdown container plugin not loaded: " << error << '\n';
     });
 }
 }

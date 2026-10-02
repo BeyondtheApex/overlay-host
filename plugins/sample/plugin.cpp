@@ -3,7 +3,6 @@
 #include <cstring>
 #include <cstddef>
 #include <string>
-#include <string>
 
 namespace {
 
@@ -38,7 +37,15 @@ ovl_result create_page(const ovl_plugin_context* context) {
         {url.data(), static_cast<uint32_t>(url.size())}, 1280, 720, 0,
         0.0f, 0.0f, 100.0f, 1280.0f, 720.0f, 1.0f};
     ovl_page_create_response response{sizeof(ovl_page_create_response), OVL_ABI_VERSION, 0, 0, 0, 0};
-    return context->host->create_page(context->host, &request, &response);
+    const auto created = context->host->create_page(context->host, &request, &response);
+    if (created.code != OVL_OK) return created;
+    const std::string args = "{\"view\":" + std::to_string(response.view) + ",\"key\":\"main\"}";
+    constexpr char bind[] = "overlay.view.state.bind";
+    ovl_string result{};
+    const auto restored = context->host->query_json(context->host, {bind, sizeof(bind) - 1},
+        {args.data(), static_cast<uint32_t>(args.size())}, &result);
+    if (result.data) context->host->free_string(context->host, result);
+    return restored;
 }
 
 void stop(void*) {}

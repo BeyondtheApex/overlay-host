@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <overlay/output_clip.h>
 
 namespace overlay {
 
@@ -20,6 +21,7 @@ public:
         uint32_t plugin_idle_minutes{30};
         uint32_t clipboard_retention_days{7};
         std::string download_directory;
+        OutputClip desktop_view_bounds;
     };
 
     void set_path(std::filesystem::path path);

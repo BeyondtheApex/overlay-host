@@ -1112,7 +1112,7 @@ std::optional<std::pair<uint32_t, uint32_t>> ControlPlane::page_overlay_size(ovl
     const auto snapshot = scene_.snapshot();
     const View* selected = nullptr;
     for (const auto& view : snapshot.views) {
-        if (view.surface != surface || !view.output) continue;
+        if (view.surface != surface || !view.output || view.overlay_parent) continue;
         const auto output = std::find_if(snapshot.outputs.begin(), snapshot.outputs.end(),
             [id = view.output](const auto& item) { return item.id == id && item.kind == "desktop.overlay"; });
         if (output == snapshot.outputs.end()) continue;

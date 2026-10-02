@@ -94,7 +94,9 @@ void register_view_commands(ControlPlane& control, InputCoordinator& input,
                         {"opacity", request.value("opacity", view.value("opacity", 1.0))},
                         {"interactive", request.value("interactive", view.value("interactive", true))},
                         {"topmost", request.value("topmost", view.value("topmost", false))}};
-            return control.execute("overlay.scene.view.update", update.dump());
+            const auto result = control.execute("overlay.scene.view.update", update.dump());
+            if (result.code != OVL_OK) return result;
+            return control.execute("overlay.view.state.save", json{{"view", view_id}}.dump());
         }, 0);
     control.commands().register_command({"overlay.view.close", "Close the resource for a user-adjustable View", 0},
         [&control, target, &tab_pages](const std::string& args) {

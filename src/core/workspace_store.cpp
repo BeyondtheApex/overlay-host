@@ -35,6 +35,7 @@ TabRecord read_tab(sqlite3_stmt* stmt) {
     tab.pinned = sqlite3_column_int(stmt, 5) != 0;
     tab.archived = sqlite3_column_int(stmt, 6) != 0;
     tab.last_used = sqlite3_column_int64(stmt, 7);
+    tab.home_url = column_text(stmt, 9);
     const void* matrix = sqlite3_column_blob(stmt, 8);
     const int bytes = sqlite3_column_bytes(stmt, 8);
     if (matrix && bytes == static_cast<int>(sizeof(float) * tab.transform.size()))
@@ -42,7 +43,7 @@ TabRecord read_tab(sqlite3_stmt* stmt) {
     return tab;
 }
 
-constexpr const char* kTabColumns = "id, workspace, url, title, sort_order, pinned, archived, last_used, transform";
+constexpr const char* kTabColumns = "id, workspace, url, title, sort_order, pinned, archived, last_used, transform, home_url";
 
 bool normalize_tabs(sqlite3* db, uint64_t workspace, std::string* error) {
     overlay::SqliteStatement query(db, "SELECT id FROM tabs WHERE workspace=? AND archived=0 ORDER BY sort_order, id");
@@ -190,14 +191,17 @@ std::optional<TabRecord> WorkspaceStore::create_tab(uint64_t workspace, std::str
     std::lock_guard lock(mutex_); Transaction transaction(db_.get(), error); if (!transaction.active()) return std::nullopt;
     SqliteStatement valid(db_.get(), "SELECT 1 FROM workspaces WHERE id=?"); sqlite3_bind_int64(valid.get(), 1, static_cast<sqlite3_int64>(workspace));
     if (!valid.valid() || sqlite3_step(valid.get()) != SQLITE_ROW) { if (error) *error = "workspace was not found"; return std::nullopt; }
-    SqliteStatement stmt(db_.get(), "INSERT INTO tabs(workspace,url,title,sort_order,pinned,archived,last_used,transform) VALUES(?,?,?,(SELECT COALESCE(MAX(sort_order)+1,0) FROM tabs WHERE workspace=?),0,0,0,?)");
+    SqliteStatement stmt(db_.get(), "INSERT INTO tabs(workspace,url,title,sort_order,pinned,archived,last_used,transform,home_url) VALUES(?,?,?,(SELECT COALESCE(MAX(sort_order)+1,0) FROM tabs WHERE workspace=?),0,0,0,?,?)");
     const std::array<float,16> identity{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
     sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(workspace)); bind_text(stmt.get(), 2, url); bind_text(stmt.get(), 3, title); sqlite3_bind_int64(stmt.get(), 4, static_cast<sqlite3_int64>(workspace)); sqlite3_bind_blob(stmt.get(), 5, identity.data(), sizeof(identity), SQLITE_TRANSIENT);
+    bind_text(stmt.get(), 6, url);
     if (!step_done(db_.get(), stmt.get(), error)) return std::nullopt;
     const auto id = static_cast<uint64_t>(sqlite3_last_insert_rowid(db_.get()));
     SqliteStatement update(db_.get(), "UPDATE workspaces SET active_tab=? WHERE id=?"); sqlite3_bind_int64(update.get(), 1, static_cast<sqlite3_int64>(id)); sqlite3_bind_int64(update.get(), 2, static_cast<sqlite3_int64>(workspace));
     if (!step_done(db_.get(), update.get(), error) || !transaction.commit(error)) return std::nullopt;
-    return TabRecord{id, workspace, std::move(url), std::move(title)};
+    TabRecord result{id, workspace, url, std::move(title)};
+    result.home_url = std::move(url);
+    return result;
 }
 
 bool WorkspaceStore::update_tab(uint64_t id, std::string url, std::string title, bool) {

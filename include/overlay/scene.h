@@ -1,11 +1,13 @@
 #pragma once
 
 #include <overlay/abi.h>
+#include <overlay/output_clip.h>
 
 #include <array>
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -90,6 +92,7 @@ struct Output {
     uint32_t width{};
     uint32_t height{};
     bool transparent{true};
+    OutputClip clip;
 };
 
 struct SceneSnapshot {
@@ -144,6 +147,8 @@ public:
                        float near_plane, float far_plane);
     bool bind_output_camera(ovl_id output, ovl_id camera);
     bool resize_output(ovl_id output, uint32_t width, uint32_t height);
+    bool set_output_clip(ovl_id output, OutputClip clip);
+    bool output_contains(ovl_id output, float x, float y) const;
     bool bind_view_output(ovl_id view, ovl_id output);
     bool bind_view(ovl_id view, ovl_id node, ovl_id surface);
     bool destroy(ovl_id id);
@@ -152,7 +157,7 @@ public:
     std::optional<PickResult> pick(ovl_id camera, float x, float y,
                                    uint32_t viewport_width, uint32_t viewport_height,
                                    ovl_id output = 0, ovl_id skip_view = 0,
-                                   ovl_id preferred_view = 0) const;
+                                   ovl_id preferred_view = 0, std::span<const ovl_id> excluded = {}) const;
     std::string to_json() const;
 
 private:

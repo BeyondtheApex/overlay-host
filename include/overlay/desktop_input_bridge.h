@@ -44,6 +44,7 @@ private:
     };
 
     bool hit_test(int screen_x, int screen_y);
+    std::optional<PickResult> pick_input(int x, int y);
     bool capture_is_live() const;
     bool page_has_browser(ovl_id page) const;
     bool view_has_frame(ovl_id view) const;

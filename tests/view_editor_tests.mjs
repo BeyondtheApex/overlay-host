@@ -16,14 +16,16 @@ const rotated=[Math.cos(.2)*600,0,-Math.sin(.2)*600,0,0,350,0,0,Math.sin(.2),0,M
 const rotatedG={...g,matrix:rotated};const transformed=dragMatrix(rotatedG,[100,100],[130,140],'move');
 assert.deepEqual(transformed.slice(0,12),rotated.slice(0,12),'drag preserves all 3D basis columns');
 assert(multiply(rotated,inverse(rotated)).every((v,i)=>Math.abs(v-identity()[i])<1e-6));
-const commands=new Map(),bindings=[],writes=[];
+const commands=new Map(),bindings=[],writes=[],metadata=new Map();
+let pointer={view:0,leftDown:false},creates=0;
 const inventory={pages:[{id:8},{id:10}],views:[{id:3,page:8,canTransform:true,canSetOpacity:true,bound:true}]};
-await activate({commands:{register:(name,_,fn)=>commands.set(name,fn)},host:{call:async(name,args)=>{
+await activate({commands:{register:(name,_,fn,meta)=>{commands.set(name,fn);metadata.set(name,meta);}},host:{call:async(name,args)=>{
  if(name==='overlay.hotkey.default.register'){bindings.push(args);return {};}
  if(name==='overlay.scene.query')return scene;
  if(name==='overlay.runtime.inventory')return inventory;
  if(name==='overlay.focus.get')return {view:3};
- if(name==='overlay.page.create')return {page:10,view:11};
+ if(name==='overlay.input.pointer'){assert(!args.exclude.includes(3),'never exclude the target');return pointer;}
+ if(name==='overlay.page.create'){creates++;if(!inventory.pages.some(p=>p.id===10))inventory.pages.push({id:10});return {page:10,view:11};}
  if(name==='overlay.page.scene')return {node:12};
  if(name==='overlay.page.status')return {zoomLevel:0};
  if(name==='overlay.view.transform'){writes.push(args);scene.nodes[1].matrix=args.matrix;}
@@ -42,3 +44,40 @@ assert.equal((await commands.get('view-editor.status')()).page,0);
 await commands.get('view-editor.close')();
 assert.equal((await commands.get('view-editor.status')()).page,0);
 console.log('PASS 2D projection, all resize handles, 3D basis preservation, one commit, stale edits, plugin default and lifecycle');
+const quick=bindings.find(b=>b.id==='view-editor.quick');
+assert.equal(metadata.get('view-editor.active').argumentType,'boolean');
+assert.deepEqual([quick.key,quick.modifiers,quick.mode,quick.context,quick.command,quick.down,quick.up],
+ [17,0,'hold','global','view-editor.active',true,false]);
+const waitFor=async predicate=>{for(let i=0;i<40;i++){if(await predicate())return;await new Promise(r=>setTimeout(r,10));}assert.fail('quick editor timed out');};
+const status=()=>commands.get('view-editor.status')();
+pointer={view:3,leftDown:false};
+commands.get('view-editor.active')(true);
+await waitFor(async()=>(await status()).target===3);
+assert.equal((await commands.get('view-editor.snapshot')()).quick,true);
+const created=creates;
+const edge=corners((await commands.get('view-editor.snapshot')()).geometry)[2];
+pointer={view:0,leftDown:false,output:4,x:edge[0]+4,y:edge[1]+4};
+await new Promise(r=>setTimeout(r,80));
+assert.equal((await status()).target,3,'outside half of resize handle remains reachable');
+commands.get('view-editor.active')(true);
+await commands.get('view-editor.drag')({view:3,active:true});
+pointer={view:0,leftDown:false};
+await new Promise(r=>setTimeout(r,80));
+assert.equal((await status()).target,3,'drag lock survives leaving target and physical release');
+await commands.get('view-editor.drag')({view:3,active:false});
+await waitFor(async()=>(await status()).target===0);
+assert.equal((await status()).page,10,'reuse mask Page between hover targets');
+pointer={view:3,leftDown:false};
+await waitFor(async()=>(await status()).target===3);
+assert.equal(creates,created);
+pointer={view:999,leftDown:false};
+await waitFor(async()=>(await status()).target===0);
+commands.get('view-editor.active')(false);
+assert.equal((await status()).page,0);
+assert.equal((await status()).active,false);
+commands.get('view-editor.active')(true);
+commands.get('view-editor.active')(false);
+await new Promise(r=>setTimeout(r,80));
+assert.equal((await status()).page,0,'rapid Ctrl release must not reopen the mask');
+assert.equal(writes.length,1,'hover and cancellation never write the target');
+console.log('PASS bool Ctrl hold, direct hover, drag lock, mask reuse, unsupported target and rapid release');

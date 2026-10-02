@@ -1,9 +1,9 @@
-import {geometry} from './geometry.mjs';
+import {geometry, corners} from './geometry.mjs';
 
 export async function activate(overlay) {
   const call = (name, args = {}) => overlay.host.call(name, args);
-  let page = 0, view = 0, target = 0;
-  let outputSize = '', lastError = '', work = Promise.resolve();
+  let page = 0, view = 0, target = 0, quick = false, quickTimer = 0, epoch = 0, dragging = false;
+  let outputSize = '', lastError = '', work = Promise.resolve(), ready = false, targetGeometry;
 
   const serial = fn => {
     const result = work.then(fn);
@@ -13,6 +13,9 @@ export async function activate(overlay) {
   const reset = () => {
     page = view = target = 0;
     outputSize = '';
+    dragging = false;
+    ready = false;
+    targetGeometry = null;
   };
   const close = async (inventory) => {
     if (page) {
@@ -28,7 +31,9 @@ export async function activate(overlay) {
     if (!page) return null;
     const inventory = await call('overlay.runtime.inventory');
     if (!inventory.pages.some(item => item.id === page)) reset();
-    else if (!inventory.views.some(item => item.id === target)) await close(inventory);
+    else if (target && !inventory.views.some(item => item.id === target)) {
+      if (quick) await clearTarget(); else await close(inventory);
+    }
     return inventory;
   };
   const snapshot = async () => {
@@ -41,8 +46,9 @@ export async function activate(overlay) {
     // editing session so showing the target again restores its controls.
     if (!targetView.output) return null;
     const g = geometry(scene, target);
+    targetGeometry = g;
     const size = JSON.stringify([
-      g.output.id, g.output.width, g.output.height,
+      target, g.output.id, g.output.width, g.output.height,
       g.camera.id, g.camera.orthographicHeight, g.camera.aspectRatio,
     ]);
     if (size !== outputSize) {
@@ -63,43 +69,102 @@ export async function activate(overlay) {
     const item = inventory.views.find(item => item.id === target);
     const status = await call('overlay.page.status', {page: item.page});
     return {
-      target, page: item.page, geometry: g, opacity: targetView.opacity,
+      target, quick, page: item.page, geometry: g, opacity: targetView.opacity,
       zoomLevel: status.zoomLevel, canSetOpacity: item.canSetOpacity,
     };
   };
 
+  const stopQuick = () => {
+    quick = false; ++epoch;
+    clearTimeout(quickTimer); quickTimer = 0;
+  };
+  const publish = state => page && ready && call('overlay.page.event', {page, method: 'view-editor.update', payload: {state}});
+  const clearTarget = async () => {
+    target = 0; dragging = false; outputSize = ''; targetGeometry = null;
+    if (page) {
+      await call('overlay.scene.view.update', {id: view, visible: false, topmost: true});
+      await call('overlay.scene.view.overlay', {view, parent: 0});
+      await publish(null);
+    }
+  };
+  const quickPoll = generation => {
+    if (!quick || generation !== epoch) return;
+    void serial(async () => {
+      if (!quick || generation !== epoch || dragging) return;
+      const pointer = await call('overlay.input.pointer', {exclude: view ? [view] : []});
+      // Physical press protects the target before CEF's pointerdown arrives;
+      // the explicit drag lock then covers release through the final commit.
+      if (!quick || generation !== epoch || dragging || (pointer.leftDown && target)) return;
+      const id = pointer.view || 0;
+      if (id === target) return;
+      // Half of each resize handle lies outside the target's projected quad.
+      // Keep those controls reachable without expanding the whole hover area.
+      if (targetGeometry && pointer.output === targetGeometry.output.id) {
+        const points = corners(targetGeometry);
+        if (points.some((a, i) => {
+          const b = points[(i + 1) % 4], dx = b[0]-a[0], dy = b[1]-a[1];
+          const t = Math.max(0, Math.min(1, ((pointer.x-a[0])*dx+(pointer.y-a[1])*dy)/(dx*dx+dy*dy)));
+          return Math.hypot(pointer.x-a[0]-t*dx, pointer.y-a[1]-t*dy) <= 8;
+        })) return;
+      }
+      if (!id || !await open(id)) await clearTarget();
+    }).catch(() => {}).finally(() => {
+      if (quick && generation === epoch) quickTimer = setTimeout(() => quickPoll(generation), 32);
+    });
+  };
+  const open = async id => {
+    await reconcile();
+    const inventory = await call('overlay.runtime.inventory');
+    const item = inventory.views.find(item => item.id === id);
+    if (!item?.canTransform || !item.bound) return false;
+    const g = geometry(await call('overlay.scene.query'), id);
+    if (g.camera.projection !== 'orthographic') return false;
+    if (!page) {
+      const created = await call('overlay.page.create', {
+        url: 'ovl-plugin://view-editor/index.html', width: g.output.width, height: g.output.height, topmost: true,
+      });
+      page = created.page; view = created.view;
+    }
+    target = id; dragging = false; lastError = '';
+    const state = await snapshot();
+    await call('overlay.scene.view.update', {id: view, visible: true, topmost: true});
+    await publish(state);
+    return true;
+  };
+
   overlay.commands.register('view-editor.open', '编辑指定或当前焦点 View', args => {
+    stopQuick();
     // Keyboard dispatch must not wait for CEF page initialization.
     void serial(async () => {
       await reconcile();
       const id = args.view || (await call('overlay.focus.get'))?.view;
-      const inventory = await call('overlay.runtime.inventory');
-      const item = inventory.views.find(item => item.id === id);
-      if (!item?.canTransform || !item.bound) throw Error('当前 View 不支持编辑位置');
-      const g = geometry(await call('overlay.scene.query'), id);
-      if (g.camera.projection !== 'orthographic')
-        throw Error('二维编辑遮罩目前需要正交相机；完整三维变换可通过 overlay.view.transform 设置');
-      if (target !== id) await close(inventory);
-      if (!page) {
-        const created = await call('overlay.page.create', {
-          url: 'ovl-plugin://view-editor/index.html',
-          width: g.output.width, height: g.output.height, topmost: true,
-        });
-        page = created.page;
-        view = created.view;
-      }
-      target = id;
-      lastError = '';
-      await snapshot();
+      if (!await open(id)) throw Error('当前 View 不支持编辑位置');
     }).catch(() => {});
     return true;
   });
-  overlay.commands.register('view-editor.close', '关闭 View 编辑遮罩', () => serial(() => close()));
+  overlay.commands.register('view-editor.active', '按住 Ctrl 快速编辑鼠标下的 View', value => {
+    if (Boolean(value) === quick) return quick;
+    stopQuick();
+    quick = Boolean(value);
+    void serial(() => close()).catch(() => {});
+    if (quick) quickPoll(epoch);
+    return quick;
+  }, {argumentType:'boolean'});
+  overlay.commands.register('view-editor.close', '关闭 View 编辑遮罩', () => {
+    stopQuick(); return serial(() => close());
+  });
+  overlay.commands.register('view-editor.drag', '锁定或释放拖动目标', args => serial(() => {
+    if (args.view !== target) throw Error('编辑目标已更换');
+    dragging = Boolean(args.active); return dragging;
+  }));
   overlay.commands.register('view-editor.status', '查询 View 编辑器状态', () => serial(async () => {
     await reconcile();
-    return {page, view, target, error: lastError};
+    return {page, view, target, active: quick, dragging, error: lastError};
   }));
   overlay.commands.register('view-editor.snapshot', '读取编辑目标和投影', () => serial(snapshot));
+  overlay.commands.register('view-editor.ready', '初始化编辑遮罩', () => serial(() => {
+    ready = true; return snapshot();
+  }));
   overlay.commands.register('view-editor.apply', '提交一次编辑并保持遮罩打开', args => serial(async () => {
     if (!target || args.view !== target) throw Error('编辑目标已更换');
     const before = await snapshot();
@@ -117,5 +182,10 @@ export async function activate(overlay) {
   await call('overlay.hotkey.default.register', {
     id: 'view-editor.open', name: '编辑当前 View', key: 82, modifiers: 3,
     context: 'focus', mode: 'press', steps: [{command: 'view-editor.open'}],
+  });
+  await call('overlay.hotkey.default.register', {
+    id: 'view-editor.quick', name: '按住 Ctrl 快速调整鼠标下的 View', key: 17, modifiers: 0,
+    context: 'global', mode: 'hold',
+    command: 'view-editor.active', down: true, up: false,
   });
 }

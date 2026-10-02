@@ -12,6 +12,7 @@
 - 示例页面位于 `plugins/sample/page.html`，由示例插件在入口中传给宿主；宿主源码不包含页面 URL 或 DOM。页面停止时由插件所有权记录触发 CEF page、Surface 纹理和场景实体回收。
 - 已补齐：3D Node 树支持命名父子节点、递归可见性、重挂载、变换/旋转/缩放/矩阵更新、层级排序、递归销毁；View 支持独立隐藏、透明度、交互开关和 Surface 重新绑定；控制面、CLI 和原生插件 ABI 均使用同一套对象状态；Scene 提供基于 Camera 逆投影的 3D 面片拾取。
 - 覆盖层输出尺寸不再写死为 1280x720：Windows 启动时读取虚拟桌面边界，窗口、DirectComposition swapchain、RenderCore 和正交 Camera 使用同一尺寸。Page/Surface 的 viewport 和场景中的面片尺寸仍由插件请求独立决定，1280x720 面片在 2560x1440 输出中占据半宽半高是正常布局，不是输出裁剪。
+- 桌面 View 可见区域：Settings 中两个双端区间滑块分别控制左右和上下留白，以整个虚拟桌面输出为百分比基准，松开或键盘调整后保存。`overlay.settings.update` 接受 `desktopViewBounds: [left, top, right, bottom]`，取值 0–1，默认 `[0,0,1,1]`；要求 left < right、top < bottom。边界持久保存在全应用 settings.json，启动即应用。该设置更新桌面 Output 的 clip，保持 Camera 投影、View 位置和大小不变；GPU 全帧透明清屏后统一 scissor，覆盖普通、焦点、topmost、工具栏、popup、IME 等所有桌面层。Scene 拾取和 Win32 鼠标穿透共用同一向内取整的像素矩形，拖出边界立即释放 capture。独立原生管理窗口保留完整区域，始终可以调整设置；不按显示器分别配置。
 - 输入策略：覆盖层 HWND 保持 `WS_EX_NOACTIVATE`，按 DOM 命中切换鼠标穿透。未聚焦桌面 View 时由 `RIDEV_INPUTSINK` 接收 Raw Input，不阻止系统投递；聚焦桌面 View 后，`WH_KEYBOARD_LL` 在回调内先将按键复制到 `OverlayWindow` 的固定容量 SPSC 队列，再返回非零拦截。钩子在专用消息线程安装、运行和卸载，捕获开关为原子变量；回调不分配队列存储、不获取 UI 队列锁，也不执行插件、CEF 或文本编辑，因此下层软件的放行不等待宿主渲染和帧率休眠。被拦截的键不会产生可依赖的 `WM_INPUT` 副本，不能等待 Raw Input 或 IME 异步处理后才决定拦截。队列拒绝新按键时保留系统路径；按键重复和释放跟随首次按下的捕获状态，避免焦点切换时给下层窗口留下半个按键序列。
 - 输入合并：Raw Input 仍在主线程收集；主循环将其与专用线程捕获的按键按系统输入时间稳定合并，再进入原有路由。时间来自 `GetMessageTime` / `KBDLLHOOKSTRUCT.time`，避免将处理时刻误作发生时刻。插件和 CEF 仍在主线程消费，专用线程降低的是钩子放行/入队延迟，不承诺文本上屏不受 UI 帧耗时影响。
 - 同时输入命令：`overlay.input.shared.set` 的完整参数是 JSON 布尔值 `true` 或 `false`（不是 `{"enabled": true}`），默认 `false`，重复设置相同值不切换。`true` 时桌面 View 与 DOM 输入框保持逻辑焦点，关闭新按键捕获；Raw Input 仍投递到 Overlay，Windows 同时向当前前台应用正常投递键盘输入。点击下层应用不清除 View／文本焦点，点击 Overlay 不夺走下层应用的 OS 焦点。`false` 恢复独占捕获；如果最近一次点击在 View 外，同时清除旧焦点。`overlay.input.shared.get` 无参数，返回当前布尔值；set 也返回最终布尔值。页面销毁仍按既有生命周期清理焦点。
@@ -157,7 +158,7 @@ CEF renderer／GPU 等必要子进程
 - 只支持当前存储布局：Profile 元数据使用 schema v2，工作区使用 schema v2。旧的根目录 CEF 数据、v1 Profile/工作区文件不自动识别或迁移；旧文件不会被覆盖。
 - 默认数据根为当前用户 LocalAppData 下的 OverlayHost。`--data-dir <绝对路径>` 指定数据根；只有显式 `--portable` 才使用可执行文件旁 `data/`；`--profile <id>` 可指定已有 Profile 启动。单实例与 CEF root 锁阻止并发写同一数据根。
 - 持久化分为全应用 `settings.json`、`plugins/` 和 registry、每 Profile 的工作区选中项与标签清单、CEF 自己管理的 Chromium 数据库。配置 JSON 具有版本号，同目录临时文件提交并保留上份 `.bak`；读取错误或未知 schema 阻止写入并使启动失败，不静默覆盖用户数据。备份恢复是显式操作，不自动猜测。
-- 导航通知更新内存中的页面状态，每 500ms 批量落盘，正常退出再 flush。窗口、命令、Scene、GPU 与输入状态仍是运行态，不声称跨重启恢复。当前不承诺完整 Chrome 功能：持久前进/后退栈、书签、下载、站点权限 UI 等仍需独立实现和验收。
+- 导航通知更新内存中的页面状态，每 500ms 批量落盘，正常退出再 flush。用户管理的主 View 设置由宿主保存到每 Profile 的 `views.json`：插件在完成初始 attachment 后用 `overlay.view.state.bind` 绑定 owner-local 稳定键；提交变换、透明度、显示、交互、置顶和缩放时保存，重新绑定时恢复。内置 sample 和 Markdown 容器已接入；网页标签的变换和 pin 仍以 WorkspaceStore 为准，额外显示设置使用 `tab:<id>`。辅助工具栏、Switcher、View Edit、IME 不独立保存布局。MD 文档与 Tab 会话由插件自己保存。窗口、命令、Scene ID、GPU 与焦点仍是运行态。当前不承诺完整 Chrome 功能：持久前进/后退栈、书签、下载、站点权限 UI 等仍需独立实现和验收。
 
 以上是语义与所有权划分，不要求逐项创建类、管理器或接口层。空间组织与合成树共用 Scene／Node 的层级和绘制关系，渲染图单独表达 pass 与资源依赖。
 
@@ -562,6 +563,25 @@ overlay events --jsonl
 - 产品定位由“CEF 桌面覆盖宿主”调整为可编程桌面场景合成宿主；Web 页面降为可选 Surface 来源，不再作为插件运行边界。
 - 明确 JS／TS 插件运行在宿主级脚本环境，可调用系统与核心 ABI；网络服务、CEF 页面和原生 DLL 都是可组合的插件能力。
 - 将插件 ABI 定为核心控制面 API 的第一等入口；CLI、管理页、SDK、IPC 和其他客户端通过适配器复用同一语义，CLI 不再是唯一自动化接口。
+
+### 2026-10-02 Markdown 容器与辅助 View
+
+- Markdown 渲染、多文档 Tab、滚动与导航工具栏由 `markdown-container` 脚本插件实现；宿主不包含 Markdown 布局或业务逻辑。
+- 正文采用可聚焦 Page；工具栏使用 `overlay.scene.view.overlay` 关联正文，并通过场景子节点继承移动、缩放和旋转。辅助工具栏不成为独立焦点目标或 Switcher 候选。
+- 外链在正文 Page 导航，工具栏继续显示；`overlay.page.back` / `overlay.page.forward` 供拥有该 Page 的插件调用。回到正文时页面重新请求当前文档状态。
+- CEF Page 恢复显示时，除 `WasHidden(false)` 外调用 `NotifyScreenInfoChanged()` 同步 OSR visual properties，即使视口尺寸未改变。初始化时直接遵循可见性，不在首帧回调中延迟隐藏；此前延迟隐藏只能得到底色帧，不能证明合成器已恢复。
+- 主 Frame 从 BackForwardCache 重新附着时，在 `OnFrameAttached(..., reattached=true)` 重新应用 Page 的可见状态，并为可见 Page 同步 OSR visual properties；Page／View 本身不重建，历史缓存中的表单和页面状态保留。
+- 桌面辅助 View 的透明输入区向下寻找可交互场景 View，无首帧 View 同样跳过；普通 Page 显式声明的桌面穿透语义保持不变。命中测试和鼠标投递复用同一选择逻辑。
+- 图片采用浏览器原生图片请求，保留原始 URL，不使用宿主网络代理改写图片地址。
+- Switcher 打开期间按 Surface generation 刷新缩略图：每轮检查间隔 250 ms，只回读有变化的纹理，优先当前选中 View；尚无首帧的 Surface 不阻塞其他候选。图像请求在插件 stdio 通道顺序执行，关闭后停止刷新并取消未完成请求。
+
+### 2026-10-02 网页 View 工具栏
+
+- `workspace-manager/webpage_toolbars.mjs` 管理已固定到桌面的浏览器 Tab 工具栏；主页、后退、前进、刷新和地址输入／Enter 复用 `overlay.tab.*`。关闭按钮取消固定正文 View，保留浏览器 Tab 和 Page，之后可重新固定。工具栏是正文场景子节点上的辅助 View，不成为 Switcher 候选或独立逻辑焦点。
+- 原生工作区存储新增 `home_url`，记录创建 Tab 时解析后的地址，导航不修改；数据库升级将旧 Tab 当前保存的地址作为主页，不能恢复升级前已经丢失的初始地址。
+- 工具栏输入框借用键盘目的地，逻辑焦点仍为所属正文。DOM 退出文本编辑后归还键盘；文本插入、输入法候选及输入法提交使用实际键盘目的地。点击其他 View、销毁 Page 或清除焦点会清理借用状态。
+- 辅助 View 的局部矩阵是相对比例，不能当作浏览器像素尺寸。其所属插件显式设置 viewport；普通桌面正文继续按宿主布局同步尺寸。
+- 工作区现有事件不覆盖固定／取消固定、外部变换和导航，因此插件以 750 ms 的串行查询同步工具栏生命周期和地址；移动和旋转直接继承场景变换，不等待查询。取消固定或关闭正文 View 时仅销毁工具栏的附属 Page 和节点。
 
 ### RHI 调研依据（能力记录需按实际构建版本更新）
 

@@ -132,6 +132,7 @@ if(OVERLAY_BUILD_HOST)
         src/host/input_coordinator.cpp
         src/host/focus_commands.cpp
         src/host/view_commands.cpp
+        src/host/view_state.cpp
         src/host/host_defaults.cpp
         src/host/view_frames.cpp
         src/host/host_loop.cpp
@@ -180,6 +181,18 @@ if(OVERLAY_BUILD_HOST)
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/workspace_manager" "$<TARGET_FILE_DIR:overlay_host>/workspace_manager"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/view_switcher" "$<TARGET_FILE_DIR:overlay_host>/view_switcher"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/view_editor" "$<TARGET_FILE_DIR:overlay_host>/view_editor"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:overlay_host>/markdown_container"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/plugin.json"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/plugin.mjs"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/index.html"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/app.js"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/app.css"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/toolbar.html"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/toolbar.js"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/toolbar.css"
+                "$<TARGET_FILE_DIR:overlay_host>/markdown_container"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/markdown_container/assets" "$<TARGET_FILE_DIR:overlay_host>/markdown_container/assets"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/libcef.dll" "$<TARGET_FILE_DIR:overlay_host>/libcef.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/chrome_elf.dll" "$<TARGET_FILE_DIR:overlay_host>/chrome_elf.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CEF_RESOURCE_DIR}/icudtl.dat" "$<TARGET_FILE_DIR:overlay_host>/icudtl.dat"
@@ -297,6 +310,7 @@ if(OVERLAY_BUILD_TESTS)
     if(OVERLAY_NODE_EXECUTABLE)
         add_test(NAME overlay_view_editor_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/view_editor_tests.mjs")
         add_test(NAME overlay_view_switcher_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/view_switcher_tests.mjs")
+        add_test(NAME overlay_markdown_container_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/markdown_container_tests.mjs")
         add_test(NAME overlay_dom_bridge_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/dom_bridge_tests.cjs")
         add_test(NAME overlay_manager_ui_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/manager_ui_tests.cjs")
         set_tests_properties(overlay_manager_ui_tests PROPERTIES TIMEOUT 30)

@@ -48,7 +48,8 @@ export async function activate(overlay) {
     }
   };
   const capture = async state => {
-    for (const item of state.items) {
+    const captured = new Map();
+    const captureItem = async ({item, stamp}) => {
       if (session !== state) return;
       let request;
       try {
@@ -57,7 +58,10 @@ export async function activate(overlay) {
           const frame = await call('overlay.view.frame.poll', {request});
           if (frame.ready) {
             request = undefined;
-            if (session===state) await send('view-switcher.frame', {view:item.view,frame});
+            if (session===state) {
+              await send('view-switcher.frame', {view:item.view,frame});
+              captured.set(item.view, stamp);
+            }
             break;
           }
           await delay(16);
@@ -70,6 +74,29 @@ export async function activate(overlay) {
           lastError = String(error?.message || error);
         });
       }
+    };
+    // A document can paint or change after the first capture. Refresh only
+    // changed producer frames while open; an unpainted View must not hold up
+    // the other thumbnails. Closing the session cancels outstanding requests.
+    while (session === state) {
+      try {
+        const scene = await call('overlay.scene.query');
+        const views = new Map(scene.views.map(v => [v.id, v]));
+        const surfaces = new Map(scene.surfaces.map(s => [s.id, s]));
+        const pending = state.items.flatMap(item => {
+          const surface = surfaces.get(views.get(item.view)?.surface);
+          if (!surface?.generation) return [];
+          const stamp = `${surface.id}:${surface.generation}`;
+          return captured.get(item.view) === stamp ? [] : [{item, stamp}];
+        });
+        const selected = state.items[state.selected]?.view;
+        pending.sort((a, b) => Number(b.item.view === selected) - Number(a.item.view === selected));
+        // Keep large frame responses sequential on the plugin's stdio channel.
+        for (const candidate of pending) await captureItem(candidate);
+      } catch (error) {
+        lastError = String(error?.message || error);
+      }
+      if (session === state) await delay(250);
     }
   };
   overlay.commands.register('view-switcher.active', 'Show or commit the Alt View switcher', value => {

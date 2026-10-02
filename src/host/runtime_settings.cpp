@@ -36,6 +36,15 @@ bool RuntimeSettings::load(std::string* error) {
             throw std::runtime_error("invalid maxFrameRate");
         const uint32_t frame_rate = value.value("maxFrameRate", settings_.max_frame_rate);
         const bool exclude_from_capture = value.value("excludeFromCapture", settings_.exclude_from_capture);
+        OutputClip desktop_view_bounds;
+        if (value.contains("desktopViewBounds")) {
+            const auto& bounds = value.at("desktopViewBounds");
+            if (!bounds.is_array() || bounds.size() != 4 ||
+                !std::all_of(bounds.begin(), bounds.end(), [](const auto& v) { return v.is_number(); }))
+                throw std::runtime_error("desktopViewBounds requires four numbers");
+            desktop_view_bounds.bounds = bounds.get<std::array<float, 4>>();
+        }
+        if (!desktop_view_bounds.valid()) throw std::runtime_error("invalid desktopViewBounds");
         const std::string search_url = value.value("searchUrl", settings_.search_url);
         if (!valid_search_url(search_url)) throw std::runtime_error("invalid searchUrl");
         const uint32_t idle_minutes = value.value("tabIdleMinutes", settings_.tab_idle_minutes);
@@ -56,6 +65,7 @@ bool RuntimeSettings::load(std::string* error) {
         }
         settings_.max_frame_rate = frame_rate;
         settings_.exclude_from_capture = exclude_from_capture;
+        settings_.desktop_view_bounds = desktop_view_bounds;
         settings_.search_url = search_url;
         settings_.tab_idle_minutes = idle_minutes;
         settings_.tab_archive_days = archive_days;
@@ -101,6 +111,10 @@ bool RuntimeSettings::update_exclude_from_capture(bool enabled, std::string* err
 }
 
 bool RuntimeSettings::update(Snapshot settings, std::string* error) {
+    if (!settings.desktop_view_bounds.valid()) {
+        if (error) *error = "desktopViewBounds must be ordered left/top/right/bottom values between 0 and 1";
+        return false;
+    }
     if (settings.max_frame_rate < kMinimumFrameRate || settings.max_frame_rate > kMaximumFrameRate) {
         if (error) *error = "maxFrameRate must be between 1 and 240";
         return false;
@@ -108,6 +122,7 @@ bool RuntimeSettings::update(Snapshot settings, std::string* error) {
     std::lock_guard lock(mutex_);
     if (settings_.max_frame_rate == settings.max_frame_rate &&
         settings_.exclude_from_capture == settings.exclude_from_capture &&
+        settings_.desktop_view_bounds == settings.desktop_view_bounds &&
         settings_.search_url == settings.search_url &&
         settings_.tab_idle_minutes == settings.tab_idle_minutes &&
         settings_.tab_archive_days == settings.tab_archive_days &&
@@ -153,6 +168,7 @@ bool RuntimeSettings::save_locked(std::string* error) const {
     }
     return write_json_file(path_, json{{"version", 2}, {"maxFrameRate", settings_.max_frame_rate},
         {"excludeFromCapture", settings_.exclude_from_capture}, {"searchUrl", settings_.search_url},
+        {"desktopViewBounds", settings_.desktop_view_bounds.bounds},
         {"tabIdleMinutes", settings_.tab_idle_minutes}, {"tabArchiveDays", settings_.tab_archive_days},
         {"pluginIdleMinutes", settings_.plugin_idle_minutes},
         {"clipboardRetentionDays", settings_.clipboard_retention_days},

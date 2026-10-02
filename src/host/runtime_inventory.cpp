@@ -224,6 +224,8 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
             const auto resized = control.execute("overlay.page.resize",
                 json{{"page", page}, {"width", width}, {"height", height}}.dump());
             if (resized.code != OVL_OK) return resized;
+            const auto saved = control.execute("overlay.view.state.save", json{{"view", id}}.dump());
+            if (saved.code != OVL_OK) return saved;
             return CommandResult{OVL_OK, json{{"generation", control.scene().generation()}}.dump(), {}};
         }, 0);
 }

@@ -33,7 +33,7 @@ bool SqliteStore::open(const std::filesystem::path& path, std::string* error) {
     }
     const int version = sqlite3_step(version_stmt) == SQLITE_ROW ? sqlite3_column_int(version_stmt, 0) : -1;
     sqlite3_finalize(version_stmt);
-    if (version != 0 && version != 1) { if (error) *error = "unsupported browser database schema version"; close(); return false; }
+    if (version < 0 || version > 2) { if (error) *error = "unsupported browser database schema version"; close(); return false; }
     if (!exec("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);"
              "CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL, active_tab INTEGER NOT NULL DEFAULT 0);"
              "CREATE TABLE IF NOT EXISTS tabs (id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, url TEXT NOT NULL, title TEXT NOT NULL, sort_order INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, last_used INTEGER NOT NULL DEFAULT 0, transform BLOB NOT NULL);"
@@ -47,7 +47,12 @@ bool SqliteStore::open(const std::filesystem::path& path, std::string* error) {
              "CREATE INDEX IF NOT EXISTS downloads_active ON downloads(state,page);", error)) {
         close(); return false;
     }
-    if (version == 0 && !exec("PRAGMA user_version=1", error)) { close(); return false; }
+    // Existing tabs no longer retain their original URL; use their saved URL
+    // once during migration. Later navigation never changes home_url.
+    if (version < 2 && !exec("BEGIN IMMEDIATE;"
+        "ALTER TABLE tabs ADD COLUMN home_url TEXT NOT NULL DEFAULT '';"
+        "UPDATE tabs SET home_url=url;"
+        "PRAGMA user_version=2; COMMIT;", error)) { close(); return false; }
     return true;
 }
 

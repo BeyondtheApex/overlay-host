@@ -6,6 +6,7 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
         const auto settings = runtime_settings.snapshot();
         return nlohmann::json{{"maxFrameRate", settings.max_frame_rate},
                               {"excludeFromCapture", settings.exclude_from_capture},
+                              {"desktopViewBounds", settings.desktop_view_bounds.bounds},
                               {"searchUrl", settings.search_url}, {"tabIdleMinutes", settings.tab_idle_minutes},
                               {"tabArchiveDays", settings.tab_archive_days}, {"pluginIdleMinutes", settings.plugin_idle_minutes},
                               {"clipboardRetentionDays", settings.clipboard_retention_days},
@@ -16,11 +17,20 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
         [settings_json](const std::string&) { return overlay::CommandResult{OVL_OK, settings_json(), {}}; }, 0);
     control_plane.commands().register_command(
         {"overlay.settings.update", "Update host and CEF runtime settings", 0},
-        [&runtime_settings, &cef, &window, &output, &renderer, &native_output_manager,
+        [&control_plane, &runtime_settings, &cef, &window, &output, &renderer, &native_output_manager,
          settings_json](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             const auto previous = runtime_settings.snapshot();
             auto desired = previous;
+            if (value.contains("desktopViewBounds")) {
+                const auto& bounds = value.at("desktopViewBounds");
+                if (!bounds.is_array() || bounds.size() != 4 ||
+                    !std::all_of(bounds.begin(), bounds.end(), [](const auto& v) { return v.is_number(); }))
+                    return CommandResult{OVL_INVALID_ARGUMENT, {}, "desktopViewBounds requires four numbers: left, top, right, bottom"};
+                desired.desktop_view_bounds.bounds = bounds.get<std::array<float, 4>>();
+                if (!desired.desktop_view_bounds.valid())
+                    return CommandResult{OVL_INVALID_ARGUMENT, {}, "desktopViewBounds must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1"};
+            }
             if (value.contains("maxFrameRate")) {
                 if (!value.at("maxFrameRate").is_number_unsigned())
                     return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "maxFrameRate must be an integer"};
@@ -77,7 +87,7 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
             }
             if (!value.contains("maxFrameRate") && !value.contains("excludeFromCapture") && !value.contains("searchUrl") &&
                 !value.contains("tabIdleMinutes") && !value.contains("tabArchiveDays") && !value.contains("pluginIdleMinutes") &&
-                !value.contains("downloadDirectory") && !value.contains("clipboardRetentionDays"))
+                !value.contains("downloadDirectory") && !value.contains("clipboardRetentionDays") && !value.contains("desktopViewBounds"))
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "no supported settings were provided"};
             std::string settings_error;
             auto restore_capture = [&] {
@@ -105,6 +115,10 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
                 restore_capture();
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, std::move(settings_error)};
             }
+            if (desired.desktop_view_bounds != previous.desktop_view_bounds)
+                for (const auto& destination : control_plane.scene().snapshot().outputs)
+                    if (destination.kind == "desktop.overlay")
+                        control_plane.scene().set_output_clip(destination.id, desired.desktop_view_bounds);
             return overlay::CommandResult{OVL_OK, settings_json(), {}};
         }, 0);
 }

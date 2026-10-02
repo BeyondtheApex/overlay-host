@@ -2,6 +2,22 @@
 
 日期：2026-09-27 · 对应规范：`desktop-overlay-spec.md` v0.7；开发同时遵守 `ai-work-rules.md`。
 
+## 2026-10-02 桌面 View 显示范围
+
+- 设置页提供横向与纵向两个双端区间滑块，显示左/右/上/下偏移百分比，松开、键盘调整自动保存，并提供恢复全屏按钮。范围不重排、不缩放现有 View。
+- `node tests/desktop_bounds_runtime_test.mjs build/overlay_host.exe` 在隔离数据目录启动真实宿主：底层 Win32 窗口与满屏 CEF View 使用不同纯色，实际屏幕像素证明只有中间区域渲染，四边显示底层窗口。
+- 四边真实鼠标点击都到达底层窗口；中心点击到达 CEF；从中心拖出范围后，capture 释放，边缘继续可点击。topmost 辅助 View 同样遵守边界。
+- CDP 原生指针事件拖动设置滑块验证自动落盘；重启验证设置与桌面 Output clip 相同；独立管理窗口保持完整范围，错误/交叉/零面积输入拒绝写入。Core 测试覆盖小数边界取整、输出 resize、辅助层与恢复全屏；Storage 测试覆盖旧配置默认全屏、保存恢复和非法值。
+- 截图：`build/desktop-bounds-desktop.png`、`build/desktop-bounds-settings.png`；构建日志 `build/desktop-bounds-build.log`。CTest 8 项通过、剪贴板环境测试跳过。
+
+## 2026-10-02 View 设置持久化
+
+- `node tests/view_persistence_runtime_test.mjs build/overlay_host.exe` 使用隔离 Profile，经过正常退出、强制终止和多次真实重启，验证 MD、native sample、固定网页的非居中位置和尺寸保持一致。
+- View Editor 提交的 MD 变换、透明度和页面缩放重启后恢复；交互、置顶、隐藏状态以及网页额外显示设置均验证。辅助 toolbar 的四角随恢复后的主 View 对齐。
+- MD 内容、独立 Tab、当前选中项和滚动设置重启恢复；显式 destroy 不自动重开，之后 show 保留内容和位置。不同 Profile 相互隔离，Switcher / View Edit / IME / toolbar 没有独立持久布局记录。
+- 记录：`build/view-persistence-result.json`、`build/view-persistence-build.log`。现有 `markdown_container_runtime_test.mjs` 与 `webpage_toolbar_runtime_test.mjs` 通过真实输入、导航、缩略图及工具栏回归。
+- 边界：插件须为用户管理的主 View 绑定稳定键，当前内置 sample 与 MD 已接入。已有但未写入磁盘的旧位置不可自动推断；低层 Scene 操作与临时 View 不视为用户提交。持久文件使用当前 Profile，原始 Page/View/Output ID 不落盘。
+
 ## 2026-10-02 View 切换器与菜单修复验收
 
 - 左右 Alt+S 首次触发显示非交互置顶缩略图条，保持 Alt 再按 S 切换，松开 Alt 提交隐藏；单按 Alt 不显示，系统 Alt+Tab 保留。外部焦点下也能打开并聚焦隐藏 View。快速按下/松开在插件串行队列内完成，不发生松开后迟到显示。
@@ -252,6 +268,25 @@ WM_NCHITTEST
 - [ ] **G05** 可选内置 AI 或 Rust agent SDK，不改变既有 CLI 和插件边界。
 
 ## H. 单项验收记录模板
+
+### 2026-10-02 Markdown 与辅助 UI 回归
+
+- `tests/markdown_container_runtime_test.mjs` 使用独立数据目录、真实 Win32 鼠标/快捷键与 CEF Page，验证 Markdown/GFM、Mermaid、KaTeX、图片、初始慢速滚动、首次交互暂停、手动恢复、底部循环、多 Tab 独立更新、工具栏随主 View 变换、链接导航及前进/后退/返回正文/刷新后的内容恢复。
+- 同一测试连续三次打开 View Editor 并检查实际 Surface 首帧，验证鼠标能穿过辅助编辑遮罩落到正文，以及 Alt+S 保持正文焦点。退出或失败都会关闭测试宿主并释放按键、恢复鼠标位置。
+- 缩略图回归检查 Markdown 对应 canvas 的真实像素，而非仅检查 Switcher 自身首帧；保持 Alt+S 打开，验证空白文档后更新内容、切换 Tab、自动滚动均更新缩略图。`view_switcher_tests.mjs` 同时检查延迟首帧、未变化 Surface 不重复回读、关闭停止回读与取消请求。
+- 纠正上述验收范围：DOM canvas 有像素、Surface generation 非零仍不足以证明整个 Switcher 显示正常。`switcher_popup_runtime_test.mjs` 现回读 Switcher 自身的合成 Surface 并检查卡片／标题的像素变化；左右 Alt 首次打开和再次打开均通过。2026-10-02 同时用实际桌面截图确认顶部视口显示三张缩略图、标题及选中边框；修复前该 Surface 仅一个底色，动画帧不触发。
+- 既有 `view_editor_runtime_test.mjs` 与 `switcher_popup_runtime_test.mjs` 实测通过，包括拖动/缩放、透明度、页面缩放、原生 Output、左右 Alt+S、弹出菜单、低帧率和插件停止清理。
+- CTest：8 项通过，剪贴板环境测试返回跳过。没有将跳过项计为实测通过。
+- 远程 HTTPS 图片实测可选开启 `OVERLAY_TEST_NETWORK_IMAGE=1`；默认验收使用本地图片和本地链接，不依赖外部服务。
+- 历史导航回归使用 `127.0.0.1` 与 `localhost` 两个不同站点，明确检查 `pageshow.persisted` 以覆盖 BackForwardCache。反复点击工具栏后退／前进，验证 RAF 恢复、真实按钮点击、输入框聚焦，以及正文 Surface 的背景像素确实属于目标页；随后验证退回 Markdown、再次前进、返回正文和刷新。
+
+### 2026-10-02 网页工具栏验收
+
+- `node tests/webpage_toolbar_runtime_test.mjs build/overlay_host.exe`：实际 Win32 点击、地址栏键盘输入与 Enter、提交按钮、编辑期间保留草稿、Escape 恢复、输入返回正文、主页、刷新、跨站点 BFCache 前后导航后的实际点击、移动／缩放、Switcher 排除工具栏、取消固定／重新固定、关闭资源回收通过。测试使用独立数据目录；ASCII 输入通过实际输入法的英文模式验证。
+- `OVERLAY_TEST_CAPTURE=1` 额外保存实际桌面截图 `build/webpage-toolbar-desktop.png`；检查工具栏和正文的显示。
+- 核心测试覆盖初始主页经导航、数据库重开后不变，以及 v1 数据库迁移。CTest 8 项通过，剪贴板环境测试跳过；真实键盘测试与其他鼠标／键盘测试必须串行运行。
+- Markdown 容器和 View Edit 的现有实机回归通过；Switcher 左右 Alt+S、实际 Surface 卡片像素和缩略图通过。
+- 待解决：在现有 CEF 配置中额外创建 Page 后，示例页 `<select>` 弹层可能收到显示／尺寸回调但没有绘制帧。禁用网页工具栏、只额外创建普通 `about:blank` Page 仍复现。`switcher_popup_runtime_test.mjs` 现等待弹层实际 Surface 首帧，当前该多 Page 场景未通过，不能将整个脚本标记为通过；本次未保留针对 CEF 弹层的试验性改动。
 
 ```text
 验收 ID：

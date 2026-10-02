@@ -1,5 +1,6 @@
-
+import { startWebpageToolbars } from './webpage_toolbars.mjs';
 export async function activate(overlay: any) {
+  startWebpageToolbars(overlay);
   const existing = await overlay.host.call('overlay.workspace.list');
   if (!existing || existing.length === 0) {
     const created = await overlay.host.call('overlay.workspace.create', { name: 'Default' });

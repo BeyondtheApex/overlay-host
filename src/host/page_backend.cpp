@@ -14,8 +14,25 @@ void PageBackend::bind() {
                 return CommandResult{OVL_INVALID_ARGUMENT, {}, "zoom level must be between -10 and 10"};
             if (!cef.set_page_zoom(value.at("page").get<ovl_id>(), level))
                 return CommandResult{OVL_NOT_FOUND, {}, "Page browser is unavailable"};
+            const auto saved = control_plane.execute("overlay.view.state.save", nlohmann::json{{"page", value.at("page")}, {"zoomLevel", level}}.dump());
+            if (saved.code != OVL_OK) return saved;
             return CommandResult{OVL_OK, "true", {}};
         }, 0);
+    const auto page_navigation = [this](const std::string& arguments, int direction) {
+        const auto value = nlohmann::json::parse(arguments);
+        const auto page = value.at("page").get<ovl_id>();
+        const auto owner = control_plane.current_caller();
+        if (owner.empty() || !page_owners.contains(page) || page_owners.at(page) != owner)
+            return CommandResult{OVL_NOT_FOUND, {}, "owned Page not found"};
+        const bool ok = direction < 0 ? cef.go_back(page) : direction > 0 ? cef.go_forward(page) :
+            cef.reload_page(page, value.value("ignoreCache", false));
+        return ok ? CommandResult{OVL_OK, nlohmann::json{{"page", page}}.dump(), {}} :
+            CommandResult{OVL_NOT_FOUND, {}, "Page browser is unavailable"};
+    };
+    control_plane.commands().register_command({"overlay.page.back", "Go back in a managed Page", 0},
+        [page_navigation](const std::string& arguments) { return page_navigation(arguments, -1); }, 0);
+    control_plane.commands().register_command({"overlay.page.forward", "Go forward in a managed Page", 0},
+        [page_navigation](const std::string& arguments) { return page_navigation(arguments, 1); }, 0);
     control_plane.commands().register_command({"overlay.page.event", "Send an event to an owned Page", 0},
         [this](const std::string& arguments) {
             const auto request = nlohmann::json::parse(arguments);
@@ -326,7 +343,9 @@ void PageBackend::bind() {
             const auto scene = control_plane.scene().snapshot();
             const overlay::View* overlay_view = nullptr;
             for (const auto& view : scene.views) {
-                if (view.surface != surface || !view.output) continue;
+                // Auxiliary children use normalized local transforms; their
+                // owner supplies an explicit viewport in pixels.
+                if (view.surface != surface || !view.output || view.overlay_parent) continue;
                 const auto output = std::find_if(scene.outputs.begin(), scene.outputs.end(),
                     [id = view.output](const auto& item) { return item.id == id && item.kind == "desktop.overlay"; });
                 if (output == scene.outputs.end()) continue;

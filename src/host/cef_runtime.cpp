@@ -25,6 +25,7 @@
 #include <mutex>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <iostream>
 #include <thread>
 #include <unordered_map>
@@ -657,6 +658,7 @@ public:
         browser_ = browser;
         browser_id_ = browser->GetIdentifier();
         browser_->GetHost()->WasHidden(!visible_);
+        if (requested_zoom_) browser_->GetHost()->SetZoomLevel(*requested_zoom_);
         if (close_requested_) browser_->GetHost()->CloseBrowser(true);
     }
 
@@ -673,6 +675,17 @@ public:
             {"frameId", frame->GetIdentifier().ToString()},
             {"detached", true}
         }.dump());
+    }
+
+    void OnFrameAttached(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                         bool reattached) override {
+        if (!browser || !frame || !frame->IsMain() || !reattached) return;
+        // CEF can restore a cross-origin history entry from the BackForward
+        // Cache without changing the browser or scene View. Re-apply the OSR
+        // visibility state so the restored renderer resumes producing frames.
+        auto host = browser->GetHost();
+        host->WasHidden(!visible_);
+        if (visible_) host->NotifyScreenInfoChanged();
     }
 
     void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
@@ -732,11 +745,22 @@ public:
     void set_visible(bool visible) {
         if (visible_ == visible) return;
         visible_ = visible;
-        if (browser_) browser_->GetHost()->WasHidden(!visible);
+        if (browser_) {
+            auto host = browser_->GetHost();
+            host->WasHidden(!visible);
+            // A shown OSR widget needs its visual properties synchronized even
+            // when its bounds have not changed. Otherwise an early-hidden Page
+            // can stay on its initial background with no compositor frames.
+            if (visible) host->NotifyScreenInfoChanged();
+        }
     }
     void request_close() {
         close_requested_ = true;
         if (browser_) browser_->GetHost()->CloseBrowser(true);
+    }
+    void set_zoom(double level) {
+        requested_zoom_ = level;
+        if (browser_) browser_->GetHost()->SetZoomLevel(level);
     }
 
     CefRefPtr<CefBrowser> browser() const { return browser_; }
@@ -770,6 +794,7 @@ private:
     CefHostCallCallback host_call_;
     bool visible_{true};
     bool close_requested_{};
+    std::optional<double> requested_zoom_;
     CefHostApiPolicy host_api_policy_;
     CefNavigationCallback navigation_callback_;
     CefRuntime* runtime_{};
@@ -1220,8 +1245,8 @@ bool CefRuntime::cancel_ime_composition(int64_t page_id) {
 
 bool CefRuntime::set_page_zoom(int64_t page_id, double level) {
     if (!std::isfinite(level) || level < -10 || level > 10) return false;
-    for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
-        client->browser()->GetHost()->SetZoomLevel(level);
+    for (const auto& client : clients_) if (client && client->page_id() == page_id && !client->close_requested()) {
+        client->set_zoom(level);
         return true;
     }
     return false;

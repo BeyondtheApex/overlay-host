@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Markdown Container Toolbar</title>
+  <link rel="stylesheet" href="toolbar.css">
+</head>
+<body>
+  <header class="toolbar" aria-label="Markdown toolbar">
+    <div class="actions">
+      <button data-action="back" title="后退" aria-label="后退">&#8592;</button>
+      <button data-action="forward" title="前进" aria-label="前进">&#8594;</button>
+      <button data-action="reload" title="刷新" aria-label="刷新">&#8635;</button>
+      <button data-action="home" title="返回 Markdown" aria-label="返回 Markdown">⌂</button>
+      <button data-action="resume" title="自动滚动" aria-label="自动滚动">&#9654;</button>
+    </div>
+    <nav class="tabs" aria-label="Markdown tabs"></nav>
+    <button class="close" data-action="hide" title="隐藏容器" aria-label="隐藏容器">&#10005;</button>
+    <span id="error" role="status"></span>
+  </header>
+  <script type="module" src="toolbar.js"></script>
+</body>
+</html>

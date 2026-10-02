@@ -44,6 +44,8 @@ public:
     void render(const SceneSnapshot& snapshot);
     bool set_capture_protection(bool enabled, std::string* error = nullptr);
     bool output_visible(ovl_id output) const;
+    // Resolve the native window under a screen point and convert to client pixels.
+    ovl_id output_at(POINT& point, void* desktop_window) const;
 
 private:
     struct NativeOutput {

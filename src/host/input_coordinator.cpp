@@ -66,13 +66,43 @@ void InputCoordinator::set_focus_transition_handler(std::function<void()> handle
     focus_transition_handler_ = std::move(handler);
 }
 
-void InputCoordinator::activate_native(InputTarget target) { focus_.activate_native(std::move(target)); }
+void InputCoordinator::activate_native(InputTarget target) { clear_auxiliary(); focus_.activate_native(std::move(target)); }
 void InputCoordinator::activate_overlay(InputTarget target) {
     if (!desktop_enabled_) return;
+    clear_auxiliary();
     outside_click_ = false;
     focus_.activate_overlay(std::move(target));
 }
-void InputCoordinator::clear_overlay() { focus_.clear_overlay(); }
+void InputCoordinator::clear_overlay() { clear_auxiliary(); focus_.clear_overlay(); }
+std::optional<InputTarget> InputCoordinator::keyboard_target() const {
+    return auxiliary_keyboard_ ? auxiliary_keyboard_ : focus_.snapshot().active;
+}
+void InputCoordinator::note_auxiliary_pointer(InputTarget target, InputTarget owner) {
+    if (!desktop_enabled_ || !target.valid() || !owner.valid()) return;
+    if (auxiliary_keyboard_ && auxiliary_keyboard_->page != target.page) clear_auxiliary();
+    auxiliary_candidate_ = target;
+    auxiliary_owner_ = owner;
+    // CEF only emits reliable focusin notifications when its browser has
+    // focus, including when clicking an input that retained activeElement.
+    const auto previous = keyboard_target();
+    cef_input_.transition_focus(previous ? std::optional<ovl_id>(previous->page) : std::nullopt, target.page);
+    auxiliary_browser_focus_ = target.page;
+}
+void InputCoordinator::clear_auxiliary(bool forget_pointer) {
+    const auto previous = auxiliary_browser_focus_;
+    if (forget_pointer) {
+        auxiliary_candidate_.reset();
+        auxiliary_owner_.reset();
+    }
+    auxiliary_keyboard_.reset();
+    auxiliary_browser_focus_ = 0;
+    if (!previous) return;
+    focus_.set_page_text_focus(previous, false);
+    const auto next = focus_.snapshot().active;
+    set_ime_context(0, false, false);
+    cef_input_.transition_focus(previous, next ? std::optional<ovl_id>(next->page) : std::nullopt);
+    if (focus_transition_handler_) focus_transition_handler_();
+}
 void InputCoordinator::set_desktop_enabled(bool enabled) {
     if (desktop_enabled_ == enabled) return;
     desktop_enabled_ = enabled;
@@ -83,7 +113,7 @@ void InputCoordinator::set_desktop_enabled(bool enabled) {
 }
 void InputCoordinator::set_shared_input(bool enabled) {
     if (shared_input_ == enabled) return;
-    if (!enabled && outside_click_) focus_.clear_overlay();
+    if (!enabled && outside_click_) clear_overlay();
     shared_input_ = enabled;
     outside_click_ = false;
     const auto active = focus_.snapshot().active;
@@ -100,8 +130,30 @@ void InputCoordinator::set_desktop_focus_handler(std::function<void(bool)> handl
         desktop_focus_handler_(desktop_enabled_ && !shared_input_ && active && active->domain == InputDomain::DesktopOverlay);
 }
 void InputCoordinator::native_window_lost_focus(ovl_id output) { focus_.native_window_lost_focus(output); }
-void InputCoordinator::remove_page(ovl_id page) { focus_.remove_page(page); }
-void InputCoordinator::set_page_text_focus(ovl_id page, bool focused) { focus_.set_page_text_focus(page, focused); }
+void InputCoordinator::remove_page(ovl_id page) {
+    if ((auxiliary_candidate_ && auxiliary_candidate_->page == page) ||
+        (auxiliary_owner_ && auxiliary_owner_->page == page)) clear_auxiliary();
+    focus_.remove_page(page);
+}
+void InputCoordinator::set_page_text_focus(ovl_id page, bool focused) {
+    focus_.set_page_text_focus(page, focused);
+    if (!focused && auxiliary_browser_focus_ == page) {
+        // mousedown may report the previous non-text element before focusin
+        // reports the newly clicked field. Keep this pointer's owner for it.
+        clear_auxiliary(false);
+    } else if (focused && auxiliary_candidate_ && auxiliary_candidate_->page == page &&
+               auxiliary_owner_ && !auxiliary_keyboard_) {
+        const auto target = *auxiliary_candidate_;
+        const auto owner = *auxiliary_owner_;
+        outside_click_ = false;
+        focus_.activate_overlay(owner);
+        auxiliary_keyboard_ = target;
+        auxiliary_browser_focus_ = page;
+        set_ime_context(0, false, false);
+        cef_input_.transition_focus(owner.page, target.page);
+        if (focus_transition_handler_) focus_transition_handler_();
+    }
+}
 void InputCoordinator::set_ime_context(ovl_id page, bool composing, bool candidates) {
     ime_target_page_ = page;
     ime_composing_ = composing;
@@ -160,11 +212,12 @@ InputDispatchResult InputCoordinator::dispatch_raw(RoutedInputEvent event) {
         router_.observe_keyboard(event);
         return {};
     }
-    if (!event.page && snapshot.active) {
-        event.output = snapshot.active->output;
-        event.view = snapshot.active->view;
-        event.page = snapshot.active->page;
-        event.domain = static_cast<uint32_t>(snapshot.active->domain);
+    const auto target = keyboard_target();
+    if (!event.page && target) {
+        event.output = target->output;
+        event.view = target->view;
+        event.page = target->page;
+        event.domain = static_cast<uint32_t>(target->domain);
     }
     if (event.kind == RoutedInputKind::Keyboard &&
         event.domain == static_cast<uint32_t>(InputDomain::DesktopOverlay)) {

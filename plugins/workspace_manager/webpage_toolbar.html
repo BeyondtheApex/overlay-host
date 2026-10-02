@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Webpage Toolbar</title>
+  <link rel="stylesheet" href="webpage_toolbar.css">
+</head>
+<body>
+  <form class="toolbar" aria-label="网页工具栏">
+    <button type="button" data-action="home" title="主页（添加时的地址）" aria-label="主页">⌂</button>
+    <button type="button" data-action="back" title="后退" aria-label="后退">←</button>
+    <button type="button" data-action="forward" title="前进" aria-label="前进">→</button>
+    <button type="button" data-action="reload" title="刷新" aria-label="刷新">↻</button>
+    <input id="address" type="text" aria-label="地址" placeholder="输入网址或搜索内容" autocomplete="off" spellcheck="false">
+    <button type="submit" title="打开地址（Enter）" aria-label="打开地址">↵</button>
+    <button type="button" data-action="close" title="关闭视图" aria-label="关闭视图">×</button>
+    <output id="error" role="status"></output>
+  </form>
+  <script type="module" src="webpage_toolbar.js"></script>
+</body>
+</html>

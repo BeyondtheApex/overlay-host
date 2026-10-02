@@ -68,6 +68,19 @@ runtime binaries and CEF resources are copied beside `overlay_host.exe` by the
 post-build step. CEF initialization must be verified on the target workstation;
 the CEF binary distribution is version-coupled to the wrapper and resources.
 
+For automation that needs to send structured commands, `overlay_cli --stdio`
+keeps one loopback connection open and reads one JSON request per stdin line.
+Each response is written as one JSON line to stdout. For example:
+
+```powershell
+'{"command":"markdown-container.update","arguments":{"markdown":"# Hello"}}' |
+  .\overlay_cli.exe --stdio
+```
+
+The optional port follows `--stdio`; it defaults to `43127`. The existing
+single-command form remains available for scripts that already pass JSON as an
+argument.
+
 The current implementation has a native C ABI plugin boundary and a loopback
 JSON-lines control adapter. The sample plugin owns `plugins/sample/page.html`
 and asks the host to create a CEF Surface; the host does not hard-code that

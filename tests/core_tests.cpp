@@ -26,6 +26,38 @@
 #include <vector>
 
 int main() {
+    {
+        overlay::Scene scene;
+        const auto camera_node = scene.create_node(0, "clip-camera");
+        const auto camera = scene.create_camera(camera_node, overlay::ProjectionKind::Orthographic, 1);
+        assert(scene.update_camera(camera, overlay::ProjectionKind::Orthographic, 1, 100, 1, .01f, 1000));
+        const auto surface = scene.create_surface("clip-test", 100, 100);
+        const auto node = scene.create_node(camera_node, "full-output-view");
+        auto transform = overlay::Transform::identity();
+        transform.matrix[0] = transform.matrix[5] = 100;
+        transform.matrix[14] = 100;
+        assert(scene.update_node(node, transform, 0, true));
+        const auto view = scene.create_view(node, surface);
+        const auto output = scene.create_output("desktop.overlay", 100, 100, true, camera);
+        assert(scene.bind_view_output(view, output));
+        assert(scene.update_view(view, 1, true, true, true));
+        assert(scene.set_output_clip(output, {{.205f, .105f, .895f, .805f}}));
+        assert(scene.pick(camera, 21, 11, 100, 100, output)->view == view);
+        for (auto p : {std::pair{20, 50}, {89, 50}, {50, 10}, {50, 80}, {-1, 50}, {100, 50}}) {
+            assert(!scene.pick(camera, p.first, p.second, 100, 100, output));
+            assert(!scene.output_contains(output, p.first, p.second));
+        }
+        const auto auxiliary = scene.create_view(node, surface);
+        assert(scene.bind_view_output(auxiliary, output));
+        assert(scene.set_view_overlay_parent(auxiliary, view));
+        assert(!scene.pick(camera, 20, 50, 100, 100, output));
+        assert(!scene.set_output_clip(output, {{.9f, 0, .1f, 1}}));
+        assert(scene.resize_output(output, 200, 200));
+        assert(!scene.output_contains(output, 40, 100));
+        assert(scene.output_contains(output, 41, 100));
+        assert(scene.set_output_clip(output, {}));
+        assert(scene.output_contains(output, 0, 0));
+    }
     overlay::ControlPlane control;
     const auto status = control.execute("overlay.status", "{}");
     assert(status.code == OVL_OK);
@@ -244,6 +276,10 @@ int main() {
         assert(scene.set_view_overlay_parent(popup, 0));
         assert(scene.set_view_overlay_parent(popup, page));
         assert(scene.pick(camera, 50, 50, 100, 100, 0, 0, page)->view == popup);
+        const std::array<ovl_id, 1> ignored{popup};
+        assert(scene.pick(camera, 50, 50, 100, 100, 0, 0, page, ignored)->view == page);
+        const std::array<ovl_id, 2> ignored_group{popup, page};
+        assert(!scene.pick(camera, 50, 50, 100, 100, 0, 0, page, ignored_group));
         assert(scene.update_view(page, 0, true, true));
         assert(scene.pick(camera, 50, 50, 100, 100, 0, 0, page)->view == popup);
         assert(scene.update_view(page, 1, true, false));
@@ -479,7 +515,8 @@ int main() {
             restored.set_path(path);
             if (!restored.load(&store_error) || restored.workspaces().size() != 1 ||
                 restored.tabs(workspace->id).size() != 1 ||
-                restored.tabs(workspace->id).front().url != "https://example.test/second")
+                restored.tabs(workspace->id).front().url != "https://example.test/second" ||
+                restored.tabs(workspace->id).front().home_url != "https://example.test")
                 throw std::runtime_error("workspace data did not survive database reopen: " + store_error);
 
             const auto directory_target = root / "not-a-file";
@@ -488,6 +525,21 @@ int main() {
             failing.set_path(directory_target);
             assert(!failing.load(&store_error));
             assert(failing.workspaces().empty());
+        }
+        {
+            const auto path = root / "legacy-browser.db";
+            overlay::SqliteStore legacy;
+            assert(legacy.open(path));
+            assert(legacy.exec("INSERT INTO workspaces(id,name,sort_order) VALUES(1,'Legacy',0);"
+                "INSERT INTO tabs(id,workspace,url,title,sort_order,transform) VALUES(1,1,'https://legacy.test','Legacy',0,X'');"
+                "ALTER TABLE tabs DROP COLUMN home_url; PRAGMA user_version=1;"));
+            legacy.close();
+            overlay::WorkspaceStore migrated;
+            migrated.set_path(path);
+            assert(migrated.load());
+            assert(migrated.tab(1)->home_url == "https://legacy.test");
+            assert(migrated.update_tab(1, "https://legacy.test/next"));
+            assert(migrated.tab(1)->home_url == "https://legacy.test");
         }
         std::filesystem::remove_all(root);
     }

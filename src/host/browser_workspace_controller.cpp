@@ -90,6 +90,10 @@ ovl_id BrowserWorkspaceController::ensure_page(uint64_t tab_id, uint32_t width, 
         std::lock_guard lock(tab_pages_mutex_);
         tab_pages_.emplace(tab_id, page);
     }
+    if (tab->pinned) {
+        const auto restored = control_plane_.execute("overlay.view.state.bind", json{{"page", page}}.dump());
+        if (restored.code != OVL_OK) { if (error) *error = restored.error; return 0; }
+    }
     return page;
 }
 
@@ -118,7 +122,7 @@ std::string BrowserWorkspaceController::workspace_json() const {
                     }
                 }
             }
-            tabs.push_back({{"id", tab.id}, {"url", tab.url}, {"title", tab.title}, {"order", tab.order},
+            tabs.push_back({{"id", tab.id}, {"url", tab.url}, {"homeUrl", tab.home_url}, {"title", tab.title}, {"order", tab.order},
                 {"page", page}, {"node", node}, {"view", view}, {"pinned", tab.pinned},
                 {"transform", tab.transform}, {"opacity", opacity}, {"interactive", interactive}, {"visible", visible}});
         }
@@ -481,6 +485,8 @@ void BrowserWorkspaceController::register_commands() {
                 const auto attached = attach_pinned_page(control_plane_, page,
                     value.value("width", 948u), value.value("height", 672u), record->transform);
                 if (attached.code != OVL_OK) return attached;
+                const auto restored = control_plane_.execute("overlay.view.state.bind", json{{"page", page}}.dump());
+                if (restored.code != OVL_OK) return restored;
             } else {
                 const auto detached = control_plane_.execute("overlay.page.detach", json{{"page", page}}.dump());
                 if (detached.code != OVL_OK) return detached;

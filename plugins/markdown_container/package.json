@@ -1,0 +1,21 @@
+{
+  "name": "overlay-markdown-container",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Markdown container page for OverlayHost",
+  "scripts": {
+    "build": "esbuild src/main.jsx --bundle --minify --format=esm --outdir=. --entry-names=app --asset-names=assets/[name]-[hash] --loader:.woff=file --loader:.woff2=file --loader:.ttf=file"
+  },
+  "dependencies": {
+    "esbuild": "^0.25.0",
+    "katex": "^0.16.22",
+    "mermaid": "^11.12.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0"
+  }
+}

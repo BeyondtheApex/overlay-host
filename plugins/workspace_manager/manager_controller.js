@@ -10,7 +10,7 @@
     const [nativePlugins, setNativePlugins] = useState([]);
     const [settings, setSettings] = useState({maxFrameRate: 60, excludeFromCapture: false,
       searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30, pluginIdleMinutes: 30,
-      clipboardRetentionDays: 7});
+      clipboardRetentionDays: 7, desktopViewBounds: [0, 0, 1, 1]});
     const [profiles, setProfiles] = useState({profiles: []});
     const [history, setHistory] = useState([]);
     const [downloads, setDownloads] = useState([]);
@@ -201,6 +201,11 @@
       } finally { setBusy(false); }
     }), [api, packageForm, refresh, run]);
 
+    const saveDesktopBounds = useCallback(bounds => run(async () => {
+      const next = await api.updateSettings({desktopViewBounds: bounds});
+      setSettings(current => ({...current, desktopViewBounds: next.desktopViewBounds}));
+    }), [api, run]);
+
     const saveSettings = useCallback(() => run(async () => {
       const maxFrameRate = Number(settings.maxFrameRate);
       if (!Number.isInteger(maxFrameRate)) throw new Error('Maximum frame rate must be a whole number.');
@@ -233,7 +238,7 @@
 
     return {
       active, activeTab, address, archive, busy, closeTab, clearHistory, createWorkspace, downloads, error, history, installPackage,
-      nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, scripts, selectTab,
+      nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, saveDesktopBounds, scripts, selectTab,
       selectWorkspace, selected, setAddress, setPackageForm, setWorkspaceName, tabCommand, createTab,
       cancelDownload, disablePackage, openDownload, inventory, pinTab, restoreArchived, updatePlacement, updateView, updatePluginPage,
       stopRuntime, restartRuntime, closeIndependentPage, closePluginSettings, updateResourceTransform, updateResourceOpacity,

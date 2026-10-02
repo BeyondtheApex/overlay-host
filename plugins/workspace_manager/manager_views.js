@@ -139,6 +139,37 @@
             item.state === 'complete' ? h('button', {onClick: () => controller.openDownload(item.id)}, 'Open') : null))));
   }
 
+  function DesktopBounds({controller, settings}) {
+    const bounds = settings.desktopViewBounds || [0, 0, 1, 1];
+    const percentage = value => (value * 100).toFixed(1).replace(/\.0$/, '') + '%';
+    const change = (index, value, commit) => {
+      const next = [...bounds], edge = Number(value) / 100;
+      next[index] = index < 2 ? Math.max(0, Math.min(edge, next[index + 2] - .01)) :
+        Math.min(1, Math.max(edge, next[index - 2] + .01));
+      controller.setSettings({...settings, desktopViewBounds: next});
+      if (commit) controller.saveDesktopBounds(next);
+    };
+    const axis = (label, first, last, leading, trailing) => h('div', {className: 'bounds-axis'},
+      h('div', {className: 'bounds-label'}, h('strong', null, label),
+        h('output', null, `${leading} ${percentage(bounds[first])} · ${trailing} ${percentage(1 - bounds[last])}`)),
+      h('div', {className: 'bounds-range', style: {'--start': percentage(bounds[first]), '--end': percentage(bounds[last])}},
+        h('div', {className: 'bounds-track'}),
+        [first, last].map(index => h('input', {key: index, id: `desktop-bound-${index}`, type: 'range', min: 0, max: 100, step: .1,
+          'aria-label': `${label} ${index === first ? leading : trailing}边界`, value: Math.round(bounds[index] * 1000) / 10,
+          onChange: e => change(index, e.target.value, false),
+          onPointerUp: e => change(index, e.currentTarget.value, true),
+          onKeyUp: e => change(index, e.currentTarget.value, true),
+          onBlur: e => change(index, e.currentTarget.value, true)}))),
+      h('div', {className: 'bounds-scale'}, h('span', null, `${leading}边 0%`), h('span', null, `${trailing}边 100%`)));
+    return h('section', {className: 'setting-row desktop-bounds', id: 'desktop-view-bounds'},
+      h('div', {className: 'bounds-heading'}, h('label', null, '桌面 View 显示范围'),
+        h('p', null, '拖动每条滑块的两个端点设置四边留白。范围外完全透明，鼠标穿透；包括置顶 View、工具栏和辅助层。'),
+        h('p', null, '松开滑块或使用方向键后自动保存。百分比以整个桌面输出为基准。')),
+      h('div', {className: 'bounds-controls'},
+        axis('横向', 0, 2, '左', '右'), axis('纵向', 1, 3, '上', '下'),
+        h('button', {id: 'desktop-bounds-reset', onClick: () => controller.saveDesktopBounds([0, 0, 1, 1])}, '恢复全屏范围')));
+  }
+
   function SettingsPage({controller}) {
     if (controller.panel !== 'settings') return null;
     const settings = controller.settings || {maxFrameRate: 60, excludeFromCapture: false,
@@ -146,6 +177,7 @@
       pluginIdleMinutes: 30, clipboardRetentionDays: 7};
     return h('main', {'data-ovl-input': 'capture', className: 'page settings-page'},
       h('header', {className: 'page-heading'}, h('h1', null, 'Settings')),
+      h(DesktopBounds, {controller, settings}),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', {htmlFor: 'browser-profile'}, 'Browser profile'),
           controller.profiles.restartRequired && h('p', null, 'Restart required')),

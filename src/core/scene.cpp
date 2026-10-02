@@ -319,6 +319,23 @@ bool Scene::bind_view_output(ovl_id view, ovl_id output) {
     return true;
 }
 
+bool Scene::set_output_clip(ovl_id output, OutputClip clip) {
+    if (!clip.valid()) return false;
+    std::unique_lock lock(mutex_);
+    const auto it = outputs_.find(output);
+    if (it == outputs_.end()) return false;
+    if (it->second.clip == clip) return true;
+    it->second.clip = clip;
+    ++generation_;
+    return true;
+}
+
+bool Scene::output_contains(ovl_id output, float x, float y) const {
+    std::shared_lock lock(mutex_);
+    const auto it = outputs_.find(output);
+    return it != outputs_.end() && it->second.clip.contains(x, y, it->second.width, it->second.height);
+}
+
 bool Scene::destroy(ovl_id id) {
     std::unique_lock lock(mutex_);
     bool removed = surfaces_.erase(id) != 0;
@@ -418,16 +435,23 @@ std::string Scene::to_json() const {
     }
     for (const Output& output : value.outputs) {
         result["outputs"].push_back({{"id", output.id}, {"kind", output.kind}, {"camera", output.camera},
-            {"width", output.width}, {"height", output.height}, {"transparent", output.transparent}});
+            {"width", output.width}, {"height", output.height}, {"transparent", output.transparent},
+            {"clip", output.clip.bounds}});
     }
     return result.dump();
 }
 
 std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
                                       uint32_t viewport_width, uint32_t viewport_height, ovl_id output,
-                                      ovl_id skip_view, ovl_id preferred_view) const {
+                                      ovl_id skip_view, ovl_id preferred_view, std::span<const ovl_id> excluded) const {
     if (!std::isfinite(x) || !std::isfinite(y) || viewport_width == 0 || viewport_height == 0) return std::nullopt;
     const SceneSnapshot value = snapshot();
+    if (output) {
+        const auto destination = std::find_if(value.outputs.begin(), value.outputs.end(),
+            [output](const Output& item) { return item.id == output; });
+        if (destination == value.outputs.end() || !destination->clip.contains(x, y, viewport_width, viewport_height))
+            return std::nullopt;
+    }
     const auto camera_it = std::find_if(value.cameras.begin(), value.cameras.end(),
         [camera](const Camera& item) { return item.id == camera; });
     if (camera_it == value.cameras.end()) return std::nullopt;
@@ -473,7 +497,7 @@ std::optional<PickResult> Scene::pick(ovl_id camera, float x, float y,
     for (const auto& view : value.views) views.emplace(view.id, &view);
     for (const View& view : value.views) {
         if (output != 0 && view.output != output) continue;
-        if (view.id == skip_view) continue;
+        if (view.id == skip_view || std::find(excluded.begin(), excluded.end(), view.id) != excluded.end()) continue;
         if (!view.visible || !view.interactive || view.opacity <= 0.0f || !is_visible(view.node, 0)) continue;
         const auto owner = views.find(view.overlay_parent);
         const View* parent = owner == views.end() ? nullptr : owner->second;

@@ -29,6 +29,7 @@ struct TabRecord {
     bool archived{};
     int64_t last_used{};
     std::array<float, 16> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::string home_url;
 };
 
 // Browser organization is a host-owned model, separate from PluginCatalog and

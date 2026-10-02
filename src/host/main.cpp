@@ -9,6 +9,7 @@
 #include <overlay/input_coordinator.h>
 #include <overlay/focus_commands.h>
 #include <overlay/view_commands.h>
+#include <overlay/view_state.h>
 #include <overlay/view_frames.h>
 #include <overlay/host_loop.h>
 #include <overlay/page_backend.h>
@@ -112,6 +113,7 @@ int overlay_main() {
         paths.data / "profiles" / ("profile-" + profiles.active()) / "plugins");
     control_plane.plugin_catalog().reserve_global_id("overlay_sample_plugin");
     control_plane.plugin_catalog().reserve_global_id("workspace-manager");
+    control_plane.plugin_catalog().reserve_global_id("markdown-container");
     if (const auto catalog_error = control_plane.plugin_catalog().initialization_error(); !catalog_error.empty()) {
         std::cerr << "plugin registry load failed: " << catalog_error << "\n";
         return 6;
@@ -167,6 +169,7 @@ int overlay_main() {
         1.0471975512f, static_cast<float>(scene_height), scene_aspect, 0.01f, 10000.0f);
     const ovl_id desktop_output_id = control_plane.scene().create_output(
         "desktop.overlay", scene_width, scene_height, true, camera_id);
+    control_plane.scene().set_output_clip(desktop_output_id, runtime_settings.snapshot().desktop_view_bounds);
     overlay::ControlServer server(control_plane);
     std::string error;
     if (!server.start(43127, &error)) {
@@ -262,6 +265,10 @@ int overlay_main() {
         page_owners, tab_pages, page_views, surface_pages, view_pages);
     overlay::register_focus_commands(control_plane, input_coordinator, tab_pages);
     overlay::register_view_commands(control_plane, input_coordinator, tab_pages);
+    if (!overlay::register_view_state(control_plane, profiles.database_path().parent_path() / "views.json", &startup_error)) {
+        std::cerr << "View state load failed: " << startup_error << '\n';
+        return 6;
+    }
     overlay::ViewFrames view_frames(control_plane, renderer);
     std::string restore_error;
     if (!control_plane.plugin_catalog().restore(&restore_error) && !restore_error.empty()) {
@@ -281,7 +288,7 @@ int overlay_main() {
     desktop_input.install();
 
     bool desktop_enabled = true;
-    overlay::register_input_commands(control_plane, cef, input_coordinator, desktop_input, window, keyboard_capture, desktop_enabled);
+    overlay::register_input_commands(control_plane, cef, input_coordinator, desktop_input, window, keyboard_capture, desktop_enabled, native_output_manager);
 
     std::string plugin_error;
     const auto plugin_root = executable_directory;

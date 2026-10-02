@@ -20,6 +20,10 @@ public:
 
     void activate_native(InputTarget target);
     void activate_overlay(InputTarget target);
+    // Auxiliary text fields borrow keyboard input without becoming the
+    // logical View selected by Switcher, View Edit or scene stacking.
+    void note_auxiliary_pointer(InputTarget target, InputTarget owner);
+    std::optional<InputTarget> keyboard_target() const;
     void clear_overlay();
     void set_desktop_enabled(bool enabled);
     bool desktop_enabled() const { return desktop_enabled_; }
@@ -44,9 +48,14 @@ public:
     std::optional<InputTarget> active_target() const { return focus_.snapshot().active; }
 
 private:
+    void clear_auxiliary(bool forget_pointer = true);
     InputRouter& router_;
     CefInputAdapter cef_input_;
     FocusController focus_;
+    std::optional<InputTarget> auxiliary_candidate_;
+    std::optional<InputTarget> auxiliary_owner_;
+    std::optional<InputTarget> auxiliary_keyboard_;
+    ovl_id auxiliary_browser_focus_{};
     std::function<void(bool)> desktop_focus_handler_;
     std::function<void()> focus_transition_handler_;
     std::function<bool()> modifier_observation_;

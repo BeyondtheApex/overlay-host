@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN" data-ovl-input="passthrough"><head><meta charset="utf-8"><title>View 编辑器</title>
 <link rel="stylesheet" href="editor.css"></head><body data-ovl-input="passthrough">
-<svg id="preview"><polygon id="mask"/></svg><div id="handles"></div>
+<svg id="preview"><polygon id="mask" data-handle="move" data-ovl-input="capture"/></svg><div id="handles"></div>
 <section id="toolbar" data-ovl-input="capture" hidden>
 <button id="move" data-handle="move" title="拖动移动 View">⠿ 移动</button><span id="size"></span>
 <label>透明度 <input id="opacity" aria-label="透明度" type="range" min="0" max="100"><output id="opacityValue"></output></label>
