@@ -32,6 +32,9 @@ await activate({commands:{register:(name,_,fn,meta)=>{commands.set(name,fn);meta
  return {};
 }}});
 assert.equal(bindings[0].context,'focus');assert.equal(bindings[0].key,82);assert.equal(bindings[0].modifiers,3);
+for (const [name, options] of metadata) {
+ assert(options?.inputSchema && Object.keys(options.inputSchema).length, `${name} must declare its own input schema`);
+}
 assert.equal(commands.get('view-editor.open')({}),true);
 await new Promise(r=>setTimeout(r,5));
 await commands.get('view-editor.apply')({view:3,expected:m,matrix:moved});

@@ -2,5 +2,6 @@
   "id": "view-switcher",
   "version": "0.1.0",
   "kind": "script",
-  "entry": "plugin.mjs"
+  "entry": "plugin.mjs",
+  "backgroundService": true
 }

@@ -21,3 +21,5 @@ build_cef_release/
 /plugins/fyde_rhythm/
 /plugins/markdown_container/node_modules/
 /plugins/.tmp-markdown-node_modules/
+
+/plugins/acp/node_modules/

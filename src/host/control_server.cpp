@@ -197,19 +197,28 @@ void ControlServer::serve_client(uintptr_t client) {
         while ((newline = input.find('\n')) != std::string::npos) {
             const std::string line = input.substr(0, newline);
             input.erase(0, newline + 1);
+            std::string response_request_id;
             try {
                 const json request = json::parse(line);
+                response_request_id = request.value("requestId", "");
                 const std::string command = request.at("command").get<std::string>();
                 const std::string arguments = request.value("arguments", json::object()).dump();
                 const std::string request_id = request.value("requestId", "");
-                const std::string fingerprint = command + "\n" + arguments;
+                CommandAllowlist allowed;
+                if (request.contains("allowedCommands")) {
+                    const auto names = request.at("allowedCommands").get<std::vector<std::string>>();
+                    allowed = std::make_shared<const std::unordered_set<std::string>>(names.begin(), names.end());
+                }
+                CommandScope scope(allowed);
+                const std::string fingerprint = command + "\n" + arguments + "\n" + request.value("allowedCommands", json()).dump();
                 const std::string response = execute_request(request_id, fingerprint, command, arguments);
                 if (!send_text(client, response)) {
                     close_socket(client);
                     return;
                 }
             } catch (const std::exception& exception) {
-                if (!send_text(client, json{{"code", OVL_INVALID_ARGUMENT}, {"error", exception.what()}}.dump())) {
+                if (!send_text(client, json{{"requestId", response_request_id},
+                    {"code", OVL_INVALID_ARGUMENT}, {"result", ""}, {"error", exception.what()}}.dump())) {
                     close_socket(client);
                     return;
                 }
@@ -228,13 +237,13 @@ std::string ControlServer::execute_request(const std::string& request_id, const 
         if (found != idempotent_results_.end()) {
             entry = found->second;
             if (entry->fingerprint != fingerprint)
-                return json{{"code", OVL_INVALID_ARGUMENT}, {"result", ""},
+                return json{{"requestId", request_id}, {"code", OVL_INVALID_ARGUMENT}, {"result", ""},
                             {"error", "requestId was already used for a different command"}}.dump();
             entry->changed.wait(lock, [&entry] { return entry->done; });
             return entry->response;
         }
         if (in_flight_requests_ >= 128)
-            return json{{"code", OVL_BUSY}, {"result", ""}, {"error", "too many in-flight idempotent requests"}}.dump();
+            return json{{"requestId", request_id}, {"code", OVL_BUSY}, {"result", ""}, {"error", "too many in-flight idempotent requests"}}.dump();
         entry = std::make_shared<IdempotencyEntry>();
         entry->fingerprint = fingerprint;
         idempotent_results_.emplace(request_id, entry);
@@ -244,9 +253,9 @@ std::string ControlServer::execute_request(const std::string& request_id, const 
     std::string response;
     try {
         const CommandResult result = control_plane_.execute_on_main(command, arguments);
-        response = json{{"code", result.code}, {"result", result.json}, {"error", result.error}}.dump();
+        response = json{{"requestId", request_id}, {"code", result.code}, {"result", result.json}, {"error", result.error}}.dump();
     } catch (const std::exception& exception) {
-        response = json{{"code", OVL_INTERNAL_ERROR}, {"result", ""}, {"error", exception.what()}}.dump();
+        response = json{{"requestId", request_id}, {"code", OVL_INTERNAL_ERROR}, {"result", ""}, {"error", exception.what()}}.dump();
     }
     if (!request_id.empty()) {
         std::lock_guard lock(idempotency_mutex_);

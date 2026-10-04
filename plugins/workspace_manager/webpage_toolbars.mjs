@@ -1,6 +1,118 @@
 // Desktop browser chrome belongs to the workspace plugin. Its scene child
 // follows the tab; the host continues to own placement and browser history.
 const HEIGHT = 44;
+// Result contracts are declared by this plugin alongside its input contracts.
+const commandResults = {
+  "bar": {
+    "type": "object",
+    "properties": {
+      "tab": {
+        "type": "integer",
+        "description": "Browser tab ID.",
+        "minimum": 0
+      },
+      "url": {
+        "type": "string",
+        "description": "Current URL."
+      },
+      "homeUrl": {
+        "type": "string",
+        "description": "Tab home URL."
+      },
+      "title": {
+        "type": "string",
+        "description": "Tab title."
+      }
+    },
+    "required": [
+      "tab",
+      "url",
+      "homeUrl",
+      "title"
+    ],
+    "additionalProperties": false
+  },
+  "acted": {
+    "type": "object",
+    "properties": {
+      "tab": {
+        "type": "integer",
+        "description": "Browser tab ID.",
+        "minimum": 0
+      }
+    },
+    "required": [
+      "tab"
+    ],
+    "additionalProperties": false
+  },
+  "status": {
+    "type": "object",
+    "properties": {
+      "error": {
+        "type": "string",
+        "description": "Latest toolbar update failure, or empty."
+      },
+      "toolbars": {
+        "type": "array",
+        "description": "Active desktop browser toolbars.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "tab": {
+              "type": "integer",
+              "description": "Browser tab ID.",
+              "minimum": 0
+            },
+            "url": {
+              "type": "string",
+              "description": "Current URL."
+            },
+            "homeUrl": {
+              "type": "string",
+              "description": "Tab home URL."
+            },
+            "title": {
+              "type": "string",
+              "description": "Tab title."
+            },
+            "page": {
+              "type": "integer",
+              "description": "page host identifier; zero means the resource has not been created.",
+              "minimum": 0
+            },
+            "view": {
+              "type": "integer",
+              "description": "view host identifier; zero means the resource has not been created.",
+              "minimum": 0
+            },
+            "parent": {
+              "type": "integer",
+              "description": "Owner View ID.",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "tab",
+            "url",
+            "homeUrl",
+            "title",
+            "page",
+            "view",
+            "parent"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": [
+      "error",
+      "toolbars"
+    ],
+    "additionalProperties": false
+  }
+};
+
 export function startWebpageToolbars(overlay) {
   const call = (command, args = {}) => overlay.host.call(command, args);
   const bars = new Map();
@@ -31,27 +143,20 @@ export function startWebpageToolbars(overlay) {
     if (!output) return;
     for (const tab of tabs) {
       const width = Math.max(1, Math.round(Math.hypot(...tab.transform.slice(0, 3))));
-      const height = Math.max(1, Math.hypot(...tab.transform.slice(4, 7)));
       let bar = bars.get(tab.id);
       if (!bar) {
         const created = await call('overlay.page.create', {
           url: `ovl-plugin://workspace-manager/webpage_toolbar.html?tab=${tab.id}`, width, height: HEIGHT,
         });
-        bar = {...created, tab, parent: tab.view, node: 0, width: 0, height: 0};
+        bar = {...created, tab, parent: tab.view, node: 0};
         bars.set(tab.id, bar);
         try {
           await call('overlay.page.attach', {page: bar.page, output: output.id,
             x: 0, y: 0, width, height: HEIGHT, z: 101, order: 2147483001, interactive: true});
-          await call('overlay.scene.view.overlay', {view: bar.view, parent: tab.view});
           bar.node = (await call('overlay.scene.node.create', {parent: tab.node, name: 'webpage-toolbar'})).id;
           await call('overlay.scene.view.bind', {view: bar.view, node: bar.node, surface: bar.surface});
+          await call('overlay.scene.view.overlay', {view: bar.view, parent: tab.view, layout: {edge: 'top', height: HEIGHT}});
         } catch (error) { await remove(bar); throw error; }
-      }
-      if (bar.width !== width || bar.height !== height) {
-        await call('overlay.page.resize', {page: bar.page, width, height: HEIGHT});
-        await call('overlay.scene.node.update', {id: bar.node,
-          position: [0, .5 + HEIGHT / height / 2, 0], scale: [1, HEIGHT / height, 1]});
-        bar.width = width; bar.height = height;
       }
       const changed = bar.tab.url !== tab.url || bar.tab.homeUrl !== tab.homeUrl || bar.tab.title !== tab.title;
       bar.tab = tab;
@@ -63,7 +168,7 @@ export function startWebpageToolbars(overlay) {
     const bar = bars.get(Number(args.tab));
     if (!bar) throw new Error('browser toolbar is no longer available');
     return state(bar);
-  });
+  }, {userAction:false,toolVisible:false,outputSchema:commandResults.bar,inputSchema:{type:'object',required:['tab'],properties:{tab:{description:"Browser tab ID whose desktop toolbar is addressed.",type:'integer',minimum:1}},additionalProperties:false}});
   overlay.commands.register('webpage-toolbar.action', 'Navigate a desktop browser tab or close its View', args => serial(async () => {
     const bar = bars.get(Number(args.tab));
     if (!bar) throw new Error('browser toolbar is no longer available');
@@ -77,10 +182,10 @@ export function startWebpageToolbars(overlay) {
     } else throw new Error('unknown browser toolbar action');
     await reconcile();
     return {tab};
-  }));
+  }), {outputSchema:commandResults.acted,inputSchema:{type:'object',required:['tab','action'],if:{properties:{action:{const:'navigate',description:'Navigation requires a destination URL.'}}},then:{required:['url'],properties:{url:{type:'string',minLength:1,description:'Destination URL required for navigate.'}}},properties:{tab:{description:"Browser tab ID whose desktop toolbar is addressed.",type:'integer',minimum:1},action:{description:"Toolbar action; navigate requires a nonempty url.",type:'string',enum:['home','navigate','close','back','forward','reload']},url:{description:"URL to load or navigate to.",type:'string'}},additionalProperties:false}});
   overlay.commands.register('webpage-toolbar.status', 'Inspect desktop browser toolbars', () => ({
     error: lastError, toolbars: [...bars.values()].map(b => ({...state(b), page: b.page, view: b.view, parent: b.parent})),
-  }));
+  }), {outputSchema:commandResults.status,inputSchema:{type:'object',additionalProperties:false}});
   // Workspace selection events do not cover pin/unpin, close, navigation or
   // externally changed placement. One serialized poll reconciles these cases.
   const tick = async () => {

@@ -5,7 +5,10 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
 let readback=0,canceled=0,focus=1;
 let ready=false,generation=1,lateGeneration=0;
 const requests=new Map(),frames=[];
-await activate({commands:{register:(name,summary,fn)=>commands.set(name,fn)},host:{call:async(name,args)=>{
+await activate({commands:{register:(name,summary,fn,options)=>{
+ assert(options?.inputSchema && Object.keys(options.inputSchema).length, `${name} must declare its own input schema`);
+ commands.set(name,fn);
+}},host:{call:async(name,args)=>{
  if(name==='overlay.hotkey.default.register'){bindings.push(args);return {};}
  if(name==='overlay.scene.outputs.list')return [{id:1,kind:'desktop.overlay',width:1920}];
  if(name==='overlay.page.create')return {page:10,view:11};

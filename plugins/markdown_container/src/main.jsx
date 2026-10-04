@@ -1,6 +1,8 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {memo,useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown,{defaultUrlTransform} from 'react-markdown';
+import {ActionGroup,InternalActionLink,actionHref} from './actions.jsx';
+import {HighlightedCode} from './highlight.jsx';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -8,7 +10,7 @@ import mermaid from 'mermaid';
 import 'katex/dist/katex.min.css';
 import './styles.css';
 
-mermaid.initialize({startOnLoad: false, securityLevel: 'strict', theme: 'neutral'});
+mermaid.initialize({startOnLoad: false, securityLevel: 'strict', theme: 'neutral', suppressErrorRendering: true});
 
 let mermaidId = 0;
 function MermaidBlock({source}) {
@@ -23,6 +25,11 @@ function MermaidBlock({source}) {
       if (active) setSvg(result.svg);
     }).catch(reason => {
       if (active) setError(String(reason?.message || reason));
+    }).finally(() => {
+      // Mermaid may leave its temporary render container after a rejection.
+      // Wait for the render to settle before removing nodes it is still using.
+      document.getElementById(`d${id}`)?.remove();
+      document.getElementById(`i${id}`)?.remove();
     });
     return () => { active = false; };
   }, [source]);
@@ -30,25 +37,42 @@ function MermaidBlock({source}) {
   return svg ? <div className="mermaid" dangerouslySetInnerHTML={{__html: svg}} /> : <div className="diagram-loading" />;
 }
 
-function MarkdownContent({markdown}) {
-  return <ReactMarkdown
-    remarkPlugins={[remarkGfm, remarkMath]}
-    rehypePlugins={[rehypeKatex]}
-    components={{
+// Stable component identities let unchanged code blocks keep their memoized
+// highlights when another part of a streaming document changes.
+const markdownComponents = {
       code({className, children, node, ...props}) {
-        const language = /language-(\w+)/.exec(className || '')?.[1];
+        const language = /language-([^\s]+)/.exec(className || '')?.[1];
         const source = String(children).replace(/\n$/, '');
         if (language === 'mermaid') return <MermaidBlock source={source} />;
-        return <code className={className} {...props}>{children}</code>;
+        return <HighlightedCode className={className} {...props}>{children}</HighlightedCode>;
       },
       a({children, href, node, ...props}) {
+        if(actionHref(href))return <InternalActionLink href={href}>{children}</InternalActionLink>;
         return <a href={href} {...props}>{children}</a>;
       },
+      pre({children,node,...props}) {return <CodeBlock {...props}>{children}</CodeBlock>;},
       img({alt, src, node, ...props}) {
         return <img alt={alt || ''} src={src} loading="lazy" decoding="async" {...props} />;
       },
-    }}
+};
+const MarkdownContent=memo(function MarkdownContent({markdown}) {
+  return <ReactMarkdown
+    urlTransform={url=>actionHref(url)?url:defaultUrlTransform(url)}
+    remarkPlugins={[remarkGfm, remarkMath]}
+    rehypePlugins={[rehypeKatex]}
+    components={markdownComponents}
   >{markdown}</ReactMarkdown>;
+});
+
+function CodeBlock({children,...props}) {
+  const code=useRef(),[status,setStatus]=useState('');
+  const copy=async()=>{try{
+    const text=code.current?.textContent??'';
+    if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(text);
+    else {const active=document.activeElement,selection=window.getSelection(),ranges=Array.from({length:selection.rangeCount},(_,i)=>selection.getRangeAt(i).cloneRange());const input=document.createElement('textarea');input.value=text;input.style.cssText='position:fixed;left:-9999px';document.body.append(input);input.select();const ok=document.execCommand('copy');input.remove();active?.focus();selection.removeAllRanges();ranges.forEach(r=>selection.addRange(r));if(!ok)throw Error('复制失败，请选中后按 Ctrl+C');}
+    setStatus('已复制');
+  }catch(e){setStatus(e.message);}};
+  return <div className="code-block"><button onClick={copy} title={status||'复制完整代码'}>{status||'复制'}</button><pre {...props} ref={code}>{children}</pre></div>;
 }
 
 function App() {
@@ -67,7 +91,7 @@ function App() {
   }, []);
   useEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0;
-  }, [content.activeTab, current.markdown, content.resumeToken]);
+  }, [content.activeTab, content.resumeToken]);
   useEffect(() => {
     const element = viewport.current;
     if (!element || !current.autoScroll) return undefined;
@@ -101,7 +125,13 @@ function App() {
   };
   return <div className="surface"><div className="viewport" ref={viewport}
     onPointerDown={stopOnInteraction} onWheel={stopOnInteraction} onTouchStart={stopOnInteraction}
-    onKeyDown={stopOnInteraction} tabIndex={0}><article className="markdown"><MarkdownContent markdown={current.markdown} /></article></div></div>;
+    onKeyDown={stopOnInteraction} tabIndex={0}><article className="markdown" key={content.activeTab}>
+    {current.status && !['completed','waiting'].includes(current.status)&&<div className="delivery-status" role="status">{{running:'正在处理…',permission:'等待授权',error:'处理失败',cancelled:'已取消',interrupted:'上次处理已中断'}[current.status]||current.status}</div>}
+    {current.status!=='completed'&&current.controls?.map(action=><ActionGroup key={action.id} descriptor={action}/>)}
+    {current.error&&<p className="action-error" role="alert">{current.error}</p>}
+    <MarkdownContent markdown={current.markdown} />
+    {current.status==='completed'&&current.controls?.map(action=><ActionGroup key={action.id} descriptor={action}/>)}
+    {current.interaction&&<ActionGroup key={current.interaction.id} descriptor={current.interaction}/>}</article></div></div>;
 }
 
 createRoot(document.getElementById('root')).render(<App />);

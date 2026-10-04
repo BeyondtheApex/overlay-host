@@ -38,6 +38,13 @@ struct Node {
     bool visible{true};
 };
 
+struct ViewEdgeLayout {
+    float height{};
+    float gap{};
+    bool bottom{};
+    bool operator==(const ViewEdgeLayout&) const = default;
+};
+
 struct View {
     ovl_id id{};
     ovl_id node{};
@@ -49,6 +56,10 @@ struct View {
     bool topmost{};
     // Auxiliary presentation (e.g. CEF popup) shares its owner's stacking group.
     ovl_id overlay_parent{};
+    // Opt-in owner-edge layout; height does not inherit owner plane scaling.
+    std::optional<ViewEdgeLayout> edge_layout;
+    // Resolved snapshot viewport, never a persistent Surface size/cache.
+    uint32_t layout_width{}, layout_height{};
 };
 
 enum class ProjectionKind : uint32_t {
@@ -125,7 +136,8 @@ struct NodeUpdate {
 
 class Scene final {
 public:
-    bool set_view_overlay_parent(ovl_id view, ovl_id parent);
+    bool set_view_overlay_parent(ovl_id view, ovl_id parent,
+                                 std::optional<ViewEdgeLayout> layout = std::nullopt);
     Scene();
 
     uint64_t generation() const;

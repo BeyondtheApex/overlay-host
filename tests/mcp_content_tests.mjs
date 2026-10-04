@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict';
+import {toolDescription,toolResult} from '../plugins/mcp_gateway/tools.mjs';
+const schema={type:'object','x-overlay-content':true,properties:{content:{type:'array'},metadata:{type:'object',properties:{id:{type:'string'}},required:['id'],additionalProperties:false}}};
+const command={name:'any-plugin.read',inputSchema:{type:'object'},outputSchema:schema};
+const image={type:'image',mimeType:'image/png',data:'aW1hZ2U='};
+const value={content:[{type:'text',text:'caption'},image],metadata:{id:'1'}};
+const result=toolResult(value,undefined,command);
+assert(!Object.hasOwn(toolDescription(command),'outputSchema'),'content-only tools must not promise a structured output');
+assert.deepEqual(result.content,[{type:'text',text:'{"id":"1"}'},...value.content]);
+assert(!Object.hasOwn(result,'structuredContent'),'Codex prefers structuredContent and would drop the real content blocks');
+assert(!result.content.filter(c=>c.type==='text').some(c=>c.text.includes(image.data)));
+const textOnly=toolResult({metadata:{id:'2'},content:[{type:'text',text:'full text '.repeat(1000)}]},undefined,command);
+assert(!Object.hasOwn(textOnly,'structuredContent'),'full text must not be replaced by metadata either');
+assert.equal(textOnly.content[1].text.length,10000);
+assert.deepEqual(toolResult({metadata:{id:'3'},content:[{type:'audio',mimeType:'audio/wav',data:'YXVkaW8='}]},undefined,command).content[1],{type:'audio',mimeType:'audio/wav',data:'YXVkaW8='});
+assert.deepEqual(toolResult(value,undefined,{...command,outputSchema:{type:'object'}}).structuredContent,value,'unmarked business content must remain JSON');
+for(const content of [[{...image,data:'broken'}],[{...image,mimeType:'text/plain'}],[{type:'text',text:42}],[{type:'unknown'}]])
+  assert.throws(()=>toolResult({...value,content},undefined,command));
+assert.throws(()=>toolResult({...value,content:[{...image,data:'a'.repeat(17*1024*1024)}]},undefined,command),/large/);
+assert.equal(toolResult(null,'host denied',command).isError,true);
+console.log('PASS MCP multimodal blocks, content precedence, no base64 text duplication, bounds and opt-in');

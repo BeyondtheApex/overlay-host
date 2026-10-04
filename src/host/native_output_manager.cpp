@@ -533,7 +533,8 @@ void NativeOutputManager::handle_keyboard(NativeOutput& output, uint32_t message
 
 void NativeOutputManager::register_commands() {
     const auto state_command = [this](const std::string& name, auto action) {
-        control_plane_.commands().register_command({name, "Change native window state", 0},
+        control_plane_.commands().register_command({name, "Change native window state", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"window":{"type":"integer","minimum":1,"description":"Native window ID returned by overlay.window.create."}},"required":["window"],"type":"object"})"},
             [this, action](const std::string& arguments) {
                 const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
                 const auto found = outputs_.find(id);
@@ -546,7 +547,8 @@ void NativeOutputManager::register_commands() {
     state_command("overlay.window.maximize", &platform::SurfaceWindow::maximize);
     state_command("overlay.window.restore", &platform::SurfaceWindow::restore);
     control_plane_.commands().register_command(
-        {"overlay.window.create", "Create a borderless native Output backed by the shared CEF Surface renderer", 0},
+        {"overlay.window.create", "Create a borderless native Output backed by the shared CEF Surface renderer", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"title":{"type":"string","description":"Display title for the new window, tab or session."},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."},"x":{"type":"integer","description":"Window left edge in desktop screen pixels."},"y":{"type":"integer","description":"Window top edge in desktop screen pixels."}},"required":["width","height"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             const uint32_t width = value.at("width").get<uint32_t>(), height = value.at("height").get<uint32_t>();
@@ -584,7 +586,8 @@ void NativeOutputManager::register_commands() {
             return CommandResult{OVL_OK, nlohmann::json{{"window", id}, {"output", id}, {"camera", outputs_.at(id)->camera}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.window.list", "List independent native Outputs", 0},
+        {"overlay.window.list", "List independent native Outputs", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             nlohmann::json items = nlohmann::json::array();
             for (const auto& [id, item] : outputs_) items.push_back({{"window", id}, {"output", item->output}, {"camera", item->camera},
@@ -593,7 +596,8 @@ void NativeOutputManager::register_commands() {
             return CommandResult{OVL_OK, items.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.window.show", "Show an existing native Output", 0},
+        {"overlay.window.show", "Show an existing native Output", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"window":{"type":"integer","description":"Native window ID returned by overlay.window.create.","minimum":0}},"required":["window"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
             const auto found = outputs_.find(id);
@@ -603,7 +607,8 @@ void NativeOutputManager::register_commands() {
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.window.hide", "Hide an existing native Output without closing its Page", 0},
+        {"overlay.window.hide", "Hide an existing native Output without closing its Page", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"window":{"type":"integer","description":"Native window ID returned by overlay.window.create.","minimum":0}},"required":["window"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
             const auto found = outputs_.find(id);
@@ -612,13 +617,15 @@ void NativeOutputManager::register_commands() {
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.window.close", "Close an independent native Output", 0},
+        {"overlay.window.close", "Close an independent native Output", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"window":{"type":"integer","description":"Native window ID returned by overlay.window.create.","minimum":0}},"required":["window"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto id = nlohmann::json::parse(arguments).at("window").get<ovl_id>();
             return destroy(id) ? CommandResult{OVL_OK, "{}", {}} : CommandResult{OVL_NOT_FOUND, {}, "window was not found"};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.window.resize", "Move or resize an independent native Output", 0},
+        {"overlay.window.resize", "Move or resize an independent native Output", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."},"window":{"type":"integer","description":"Native window ID returned by overlay.window.create.","minimum":0},"x":{"type":"integer","description":"Window left edge in desktop screen pixels."},"y":{"type":"integer","description":"Window top edge in desktop screen pixels."}},"required":["window"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             const auto found = outputs_.find(value.at("window").get<ovl_id>());

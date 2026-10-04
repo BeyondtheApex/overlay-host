@@ -17,11 +17,15 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
     const std::unordered_map<ovl_id, ovl_id>& surface_pages,
     const std::unordered_map<ovl_id, ovl_id>& view_pages) {
     control.commands().register_command(
-        {"overlay.runtime.inventory", "List live Pages, real Views and managed runtime owners", 0},
+        {"overlay.runtime.inventory", "List live Pages, real Views and managed runtime owners", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&control, &cef, &presentations, &page_owners, &tab_pages, &page_views, &surface_pages, &view_pages](const std::string&) {
             const auto scene = control.scene().snapshot();
             const auto cef_pages = cef.list_pages();
             const auto native_plugins = control.plugins().runtime_info();
+            std::unordered_set<std::string> cataloged;
+            for (const auto& package : json::parse(control.plugin_catalog().to_json()))
+                if (!package.value("shadowed", false)) cataloged.insert(package.at("id").get<std::string>());
             const auto scene_entity_owners = control.scene_entity_owners();
             json pages = json::array(), views = json::array(), runtimes = json::array();
             std::unordered_map<ovl_id, std::string> categories;
@@ -39,7 +43,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                 const auto tab = tabs_by_page.find(id);
                 const std::string category = tab != tabs_by_page.end() ? "browser" :
                     presentation.value("role", std::string{}) == "settings" ? "settings" :
-                    plugin == "workspace-manager" ? "host" :
+                    (control.plugins().policy(plugin).role == "shell" || control.script_plugins().policy(plugin).role == "shell") ? "host" :
                     !plugin.empty() ? "plugin" : owner != page_owners.end() ? "independent" : "unassigned";
                 categories[id] = category;
                 json presented_views = json::array();
@@ -107,6 +111,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                 // A hidden plugin View is deliberately unbound from its Output.
                 // It must keep the same controls so the user can show it again.
                 const bool user_placement = primary && node != scene.nodes.end() &&
+                    control.plugins().policy(owner).user_transform && control.script_plugins().policy(owner).user_transform &&
                     !automatic && !popup && !view.overlay_parent &&
                     ((!output_kind.empty() && (role == "plugin" || role == "independent")) ||
                      (role == "plugin" && view.output == 0));
@@ -146,7 +151,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                     {"pages", std::move(owned)}, {"views", std::move(owned_views)}, {"registeredCommands", plugin.commands},
                     {"registeredInputs", plugin.inputs}, {"inputMethod", plugin.input_method},
                     {"settingsUrl", presentations.settings_url(plugin.id)},
-                    {"stopCommand", plugin.id == "workspace-manager" ? "" : "overlay.plugin.stop"}});
+                    {"stopCommand", control.plugins().policy(plugin.id).user_stop ? (cataloged.contains(plugin.id) ? "overlay.package.stop" : "overlay.plugin.stop") : ""}});
             }
             for (const auto& id : control.script_plugins().list()) {
                 json owned = json::array();
@@ -155,10 +160,11 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                 json owned_views = json::array();
                 for (const auto& view : views)
                     if (view.at("owner") == id && view.at("category") != "browser") owned_views.push_back(view.at("id"));
-                runtimes.push_back({{"id", id}, {"kind", "script-plugin"}, {"state", "running"},
+                const auto failure = control.script_plugins().failure(id);
+                runtimes.push_back({{"id", id}, {"kind", "script-plugin"}, {"state", failure.empty() ? "running" : "failed"}, {"error", failure},
                     {"pages", std::move(owned)}, {"views", std::move(owned_views)},
                     {"settingsUrl", presentations.settings_url(id)},
-                    {"stopCommand", id == "workspace-manager" ? "" : "overlay.script.stop"}});
+                    {"stopCommand", control.script_plugins().policy(id).user_stop ? (cataloged.contains(id) ? "overlay.package.stop" : "overlay.script.stop") : ""}});
             }
             for (const auto& service : control.services().list()) {
                 runtimes.push_back({{"id", service.id}, {"name", service.name}, {"kind", "local-process"},
@@ -176,7 +182,8 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                 {"runtimes", std::move(runtimes)}}.dump(), {}};
         }, 0);
     control.commands().register_command(
-        {"overlay.runtime.view.transform", "Update a user-managed desktop View transform", 0},
+        {"overlay.runtime.view.transform", "Update a user-managed desktop View transform", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"matrix":{"type":"array","items":{"type":"number"},"minItems":16,"maxItems":16,"description":"Column-major 4\u00d74 local transform (16 numbers); translation is at indices 12, 13 and 14."},"view":{"type":"integer","description":"Live View ID returned by creation or runtime inventory.","minimum":0}},"required":["view","matrix"],"type":"object"})"},
         [&control, &presentations, &page_owners, &tab_pages, &page_views, &surface_pages, &view_pages](const std::string& args) {
             const auto value = json::parse(args);
             const ovl_id id = value.at("view").get<ovl_id>();
@@ -204,7 +211,7 @@ void register_runtime_inventory(ControlPlane& control, CefRuntime& cef, PluginPa
                 !page_views.contains(page) || page_views.at(page) != view->id ||
                 (output == scene.outputs.end() ?
                     view->output != 0 || owner->second.empty() : false) ||
-                owner->second == "workspace-manager")
+                !control.plugins().policy(owner->second).user_transform || !control.script_plugins().policy(owner->second).user_transform)
                 return CommandResult{OVL_UNSUPPORTED, {}, "View placement belongs to its owner"};
             Transform transform = node->local_transform;
             for (size_t index = 0; index < transform.matrix.size(); ++index) {

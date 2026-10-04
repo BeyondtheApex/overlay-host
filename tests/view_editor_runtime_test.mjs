@@ -31,6 +31,7 @@ const pointerSetup = `import ctypes,time\nfrom ctypes import wintypes\nu=ctypes.
 const pointer = JSON.parse(execFileSync('python',['-c',pointerSetup+`p=wintypes.POINT()\nu.GetCursorPos(ctypes.byref(p))\nprint([p.x,p.y])`],{encoding:'utf8'}));
 // Let the host process the move and its DOM passthrough policy before pressing.
 function mouse(x,y,down,title='Overlay Host') {execFileSync('python',['-c',pointerSetup+`w=u.FindWindowW(None,${JSON.stringify(title)})\nassert w\np=wintypes.POINT(${Math.round(x)},${Math.round(y)})\nu.ClientToScreen(w,ctypes.byref(p))\nu.SetCursorPos(p.x,p.y)\ntime.sleep(0.04)\nu.SetCursorPos(p.x,p.y)\nu.mouse_event(${down?2:4},0,0,0,0)`],{windowsHide:true});}
+function moveMouse(x,y) {execFileSync('python',['-c',pointerSetup+`w=u.FindWindowW(None,'Overlay Host')\nassert w\np=wintypes.POINT(${Math.round(x)},${Math.round(y)})\nu.ClientToScreen(w,ctypes.byref(p))\nu.SetCursorPos(p.x,p.y)\ntime.sleep(0.04)`],{windowsHide:true});}
 for(const port of [43127,9222]) {const s=createServer();await new Promise((r,j)=>s.once('error',j).listen(port,'127.0.0.1',r));await new Promise(r=>s.close(r));}
 const root=await mkdtemp(join(tmpdir(),'overlay-input-fix-'));
 const child=spawn(resolve(process.argv[2]||'build/overlay_host.exe'),['--data-dir='+root],{env:{...process.env,OVERLAY_INPUT_TRACE:'1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
@@ -104,6 +105,8 @@ try {
  await eventually(async()=>!(await command('view-editor.status')).page,'explicit close');
  assert(!(await command('overlay.runtime.inventory')).pages.some(p=>p.owner==='view-editor'));
  // Ctrl hold selects the actual hovered View without requiring focus.
+ // Keep the native manager window from occluding this desktop fixture.
+ for(const window of await command('overlay.window.list'))await command('overlay.window.hide',{window:window.window});
  await command('overlay.view.transform',{view:target.id,position:[-200,100,100],rotation:[0,0,0],scale:[600,350,1]});
  const out=(await command('overlay.scene.query')).outputs.find(o=>o.id===target.output);
  const hover={x:out.width/2-200,y:out.height/2-100};
@@ -117,30 +120,34 @@ try {
  await quickUi.evaluate(`window.commits=0;const original=overlay.host.call;overlay.host.call=(name,args)=>{if(name==='view-editor.apply'&&args.matrix)window.commits++;return original(name,args)};`);
  const quickBefore=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
  const maskBefore=await quickUi.evaluate('document.querySelector("#mask").getAttribute("points")');
- await quickUi.call('Input.dispatchMouseEvent',{type:'mousePressed',...hover,button:'left',buttons:1,clickCount:1});
+ // Quick mode observes the real OS pointer/button state. Mixing it with CDP's
+ // separate synthetic mouse can cancel pointer capture during an OS move.
+ mouse(hover.x,hover.y,true);
  await eventually(async()=>(await command('view-editor.status')).dragging,'quick drag locked');
- await quickUi.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:hover.x+35,y:hover.y+22,button:'left',buttons:1});
+ moveMouse(hover.x+35,hover.y+22);
  assert.notEqual(await quickUi.evaluate('document.querySelector("#mask").getAttribute("points")'),maskBefore);
  assert.deepEqual((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,quickBefore);
  assert.equal(await quickUi.evaluate('window.commits'),0);
- await quickUi.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:hover.x+35,y:hover.y+22,button:'left',buttons:0,clickCount:1});
+ mouse(hover.x+35,hover.y+22,false);
  await eventually(async()=>Math.abs((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix[12]-quickBefore[12]-35)<1,'quick single commit').catch(async e=>{console.log(JSON.stringify({status:await command('view-editor.status'),before:quickBefore,after:(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,ui:await quickUi.evaluate('({commits:window.commits,error:document.querySelector("#error").textContent})')}));throw e;});
  assert.equal(await quickUi.evaluate('window.commits'),1);
  await eventually(async()=>!(await command('view-editor.status')).dragging,'move unlock');
  const quickMoved=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
  const quickCorner=await quickUi.evaluate(`(()=>{const r=document.querySelector('[data-handle="se"]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
- await quickUi.call('Input.dispatchMouseEvent',{type:'mousePressed',...quickCorner,button:'left',buttons:1,clickCount:1});
- await quickUi.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:quickCorner.x+42,y:quickCorner.y+24,button:'left',buttons:1});
+ mouse(quickCorner.x,quickCorner.y,true);
+ await eventually(async()=>(await command('view-editor.status')).dragging,'quick resize locked');
+ moveMouse(quickCorner.x+42,quickCorner.y+24);
  assert.deepEqual((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,quickMoved);
- await quickUi.call('Input.dispatchMouseEvent',{type:'mouseReleased',x:quickCorner.x+42,y:quickCorner.y+24,button:'left',buttons:0,clickCount:1});
+ mouse(quickCorner.x+42,quickCorner.y+24,false);
  await eventually(async()=>(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix[0]>quickMoved[0]+41,'quick resize commit');
  assert.equal(await quickUi.evaluate('window.commits'),2);
  await eventually(async()=>!(await command('view-editor.status')).dragging,'resize unlock');
  // Releasing Ctrl in the middle of a drag cancels its uncommitted preview.
  const cancelBefore=(await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix;
- await quickUi.call('Input.dispatchMouseEvent',{type:'mousePressed',...hover,button:'left',buttons:1,clickCount:1});
- await quickUi.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:hover.x+90,y:hover.y+60,button:'left',buttons:1});
+ mouse(hover.x,hover.y,true);
+ moveMouse(hover.x+90,hover.y+60);
  await inject([[162,true]]);
+ mouse(hover.x+90,hover.y+60,false);
  await eventually(async()=>{const s=await command('view-editor.status');return !s.active&&!s.page;},'physical Ctrl release');
  assert.deepEqual((await command('overlay.scene.query')).nodes.find(n=>n.id===target.node).matrix,cancelBefore);
  console.log('PASS physical Ctrl hold/release, mask-body drag/resize, live preview, one commit and cancellation');

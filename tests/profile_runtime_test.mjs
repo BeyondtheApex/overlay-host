@@ -99,7 +99,7 @@ async function start(dataRoot) {
   await eventually(async () => {
     const p = await command('overlay.profile.list');
     assert.equal(resolve(p.dataRoot), resolve(dataRoot));
-    return (await command('overlay.window.list')).length && (await targets()).some(t => t.url.includes('workspace_manager/index.html'));
+    return (await command('overlay.window.list')).length && (await targets()).some(t => t.url.startsWith('ovl-plugin://workspace-manager/index.html'));
   }, 'manager startup');
   console.log('started', ++launch, (await command('overlay.profile.list')).active);
 }
@@ -171,7 +171,7 @@ try {
   const browser = await cdp(await eventually(async () => (await targets()).find(t => t.url === url), 'browser tab'));
   assert.equal(await browser.evaluate(`localStorage.getItem('profile-test')`), null);
   await browser.evaluate(`localStorage.setItem('profile-test', 'default-marker'); document.cookie = 'profile-test=default-marker; Max-Age=86400; Path=/'; true`);
-  const managerTarget = (await targets()).find(t => t.url.includes('workspace_manager/index.html'));
+  const managerTarget = (await targets()).find(t => t.url.startsWith('ovl-plugin://workspace-manager/index.html'));
   const manager = await cdp(managerTarget);
   await eventually(() => manager.evaluate(`document.querySelectorAll('button').length > 0`), 'manager React loaded');
   await command('overlay.tab.pin', {tab: tab.tab, pinned: true});
@@ -388,6 +388,7 @@ try {
   await stop();
   console.log('PASS: restart persistence, profile and manager isolation, selection restore, window state commands');
 } finally {
+  await writeFile(join(root, 'last-host.stderr.log'), stderr);
   for (const socket of sockets) socket.close();
   if (child && child.exitCode === null) {
     try { await command('overlay.shutdown'); await Promise.race([exitPromise, delay(5000)]); } catch {}

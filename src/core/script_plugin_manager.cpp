@@ -41,10 +41,15 @@ struct CallbackGate {
         return accepting;
     }
     bool is_current() const;
-    void close_and_wait() {
+    void close_and_wait(const std::function<void()>& pump) {
         std::unique_lock lock(mutex);
         accepting = false;
-        idle.wait(lock, [this] { return active == 0; });
+        while (active != 0) {
+            idle.wait_for(lock, std::chrono::milliseconds(5));
+            lock.unlock();
+            pump();
+            lock.lock();
+        }
     }
     mutable std::mutex mutex;
     std::condition_variable idle;
@@ -52,20 +57,21 @@ struct CallbackGate {
     size_t active{};
 };
 
-thread_local CallbackGate* current_callback_gate = nullptr;
+thread_local std::vector<CallbackGate*> callback_stack;
 
-bool CallbackGate::is_current() const { return current_callback_gate == this; }
+bool CallbackGate::is_current() const {
+    return std::find(callback_stack.begin(), callback_stack.end(), this) != callback_stack.end();
+}
 
 class CallbackLease final {
 public:
     explicit CallbackLease(std::shared_ptr<CallbackGate> gate) : gate_(std::move(gate)), entered_(gate_ && gate_->enter()) {
-        if (entered_) { previous_ = current_callback_gate; current_callback_gate = gate_.get(); }
+        if (entered_) callback_stack.push_back(gate_.get());
     }
-    ~CallbackLease() { if (entered_) { current_callback_gate = previous_; gate_->leave(); } }
+    ~CallbackLease() { if (entered_) { callback_stack.pop_back(); gate_->leave(); } }
     explicit operator bool() const { return entered_; }
 private:
     std::shared_ptr<CallbackGate> gate_;
-    CallbackGate* previous_{};
     bool entered_{};
 };
 
@@ -81,6 +87,7 @@ struct ScriptPluginManager::Instance {
     ScriptPluginManager* manager{};
     std::string id;
     std::filesystem::path package_root;
+    PluginPolicy policy;
     std::mutex mutex;
     std::mutex write_mutex;
     std::condition_variable response_cv;
@@ -88,13 +95,17 @@ struct ScriptPluginManager::Instance {
     bool ready{};
     bool loading{true};
     bool stopped{};
+    std::atomic<bool> reader_done{true};
     std::string startup_error;
     std::unordered_map<uint64_t, PendingResponse> pending;
+    std::unordered_map<uint64_t, CommandAllowlist> call_scopes;
+    CommandAllowlist activation_scope;
     std::vector<CommandRegistry::RegistrationId> commands;
     std::vector<InputRouter::RegistrationId> inputs;
     std::shared_ptr<CallbackGate> callback_gate{std::make_shared<CallbackGate>()};
 #if defined(_WIN32)
     HANDLE process{};
+    HANDLE job{};
     HANDLE stdin_write{};
     HANDLE stdout_read{};
     std::thread reader;
@@ -104,6 +115,27 @@ struct ScriptPluginManager::Instance {
 namespace {
 
 #if defined(_WIN32)
+void join_reader(ScriptPluginManager::Instance& instance) {
+    while (!instance.reader_done.load(std::memory_order_acquire)) {
+        instance.manager->pump_while_waiting();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (instance.reader.joinable()) instance.reader.join();
+}
+
+void close_input(ScriptPluginManager::Instance& instance) {
+    std::lock_guard lock(instance.write_mutex);
+    if (instance.stdin_write) { CloseHandle(instance.stdin_write); instance.stdin_write = nullptr; }
+}
+
+void terminate_tree(ScriptPluginManager::Instance& instance, UINT code) {
+    // Handles remain stable until the reader is joined. On protocol failure
+    // terminate descendants too; retaining an instance for diagnostics must
+    // not leave its Agent/MCP/service processes running.
+    if (instance.job) TerminateJobObject(instance.job, code);
+    else if (instance.process) TerminateProcess(instance.process, code);
+}
+
 bool write_line(ScriptPluginManager::Instance& instance, const json& message) {
     const std::string line = message.dump() + "\n";
     std::lock_guard write_lock(instance.write_mutex);
@@ -119,6 +151,19 @@ CommandResult invoke(ScriptPluginManager::Instance& instance, const char* type, 
     const uint64_t id = instance.next_request++;
     message["type"] = type;
     message["id"] = id;
+    message["allowedCommands"] = nullptr;
+    if (const auto allowed = CommandScope::current()) {
+        message["allowedCommands"] = *allowed;
+        // Reuse a scope token across calls with the same selected set. Keep it
+        // for delayed JS continuations; unknown/expired tokens fail closed.
+        auto scope = std::find_if(instance.call_scopes.begin(), instance.call_scopes.end(),
+            [&](const auto& entry) { return *entry.second == *allowed; });
+        if (scope == instance.call_scopes.end()) {
+            if (instance.call_scopes.size() >= 1024) return {OVL_BUSY, {}, "too many distinct script caller scopes"};
+            instance.call_scopes.emplace(id, allowed);
+            message["context"] = id;
+        } else message["context"] = scope->first;
+    }
     instance.pending.emplace(id, PendingResponse{});
     lock.unlock();
     if (!write_line(instance, message)) {
@@ -144,6 +189,10 @@ CommandResult invoke(ScriptPluginManager::Instance& instance, const char* type, 
     }
     const auto it = instance.pending.find(id);
     if (it == instance.pending.end()) return {OVL_BUSY, {}, "script plugin stopped"};
+    if (!it->second.done && instance.stopped) {
+        instance.pending.erase(it);
+        return {OVL_BUSY, {}, instance.startup_error.empty() ? "script plugin disconnected" : instance.startup_error};
+    }
     PendingResponse response = std::move(it->second);
     instance.pending.erase(it);
     return response.ok ? CommandResult{OVL_OK, response.result.dump(), {}}
@@ -172,7 +221,7 @@ bool spawn_node(ScriptPluginManager::Instance& instance, const std::filesystem::
     PROCESS_INFORMATION process{};
     std::wstring command = L"node --experimental-transform-types \"" + runner.wstring() + L"\" \"" + entry.wstring() + L"\" \"" + std::wstring(instance.id.begin(), instance.id.end()) + L"\"";
     const BOOL created = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, instance.package_root.wstring().c_str(), &startup, &process);
+        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, instance.package_root.wstring().c_str(), &startup, &process);
     CloseHandle(child_stdin_read);
     CloseHandle(child_stdout_write);
     if (!created) {
@@ -181,6 +230,18 @@ bool spawn_node(ScriptPluginManager::Instance& instance, const std::filesystem::
         CloseHandle(instance.stdout_read); instance.stdout_read = nullptr;
         return false;
     }
+    instance.job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!instance.job || !SetInformationJobObject(instance.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(instance.job, process.hProcess)) {
+        if (error) *error = "Cannot contain script plugin process tree";
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread); CloseHandle(process.hProcess);
+        if (instance.job) { CloseHandle(instance.job); instance.job = nullptr; }
+        return false;
+    }
+    ResumeThread(process.hThread);
     CloseHandle(process.hThread);
     instance.process = process.hProcess;
     return true;
@@ -237,9 +298,11 @@ bool ScriptPluginManager::load(const std::filesystem::path& package_root,
         }
     }
     std::filesystem::path entry;
+    PluginPolicy policy;
     try {
         std::ifstream manifest(package_root / "plugin.json");
         const json value = json::parse(manifest);
+        policy = PluginPolicy::from_manifest(value);
         const std::filesystem::path relative_entry = value.at("entry").get<std::string>();
         if (relative_entry.empty() || relative_entry.is_absolute()) throw std::runtime_error("script entry must be package-relative");
         const auto root = std::filesystem::weakly_canonical(package_root);
@@ -265,6 +328,8 @@ bool ScriptPluginManager::load(const std::filesystem::path& package_root,
     instance->manager = this;
     instance->id = std::move(id);
     instance->package_root = package_root;
+    instance->policy = policy;
+    instance->activation_scope = CommandScope::current();
     const std::string loaded_id = instance->id;
     {
         std::lock_guard lock(mutex_);
@@ -284,10 +349,12 @@ bool ScriptPluginManager::load(const std::filesystem::path& package_root,
     }
 #if defined(_WIN32)
     auto fail_load = [&](const std::string& message) {
-        raw->callback_gate->close_and_wait();
-        if (raw->stdin_write) { CloseHandle(raw->stdin_write); raw->stdin_write = nullptr; }
-        if (raw->process) TerminateProcess(raw->process, 1);
-        if (raw->reader.joinable()) raw->reader.join();
+        { std::lock_guard lock(raw->mutex); raw->stopped = true; raw->response_cv.notify_all(); }
+        raw->callback_gate->close_and_wait([this] { pump_while_waiting(); });
+        close_input(*raw);
+        terminate_tree(*raw, 1);
+        join_reader(*raw);
+        if (raw->job) { CloseHandle(raw->job); raw->job = nullptr; }
         std::vector<CommandRegistry::RegistrationId> registered_commands;
         std::vector<InputRouter::RegistrationId> registered_inputs;
         {
@@ -312,28 +379,57 @@ bool ScriptPluginManager::load(const std::filesystem::path& package_root,
         const std::string message = error && !error->empty() ? *error : "failed to start script plugin";
         return fail_load(message);
     }
+    raw->reader_done.store(false, std::memory_order_release);
     raw->reader = std::thread([this, raw] {
         std::string partial;
         char buffer[4096];
         DWORD read = 0;
+        try {
         while (ReadFile(raw->stdout_read, buffer, sizeof(buffer), &read, nullptr) && read != 0) {
             partial.append(buffer, read);
+            if (partial.size() > 8 * 1024 * 1024) throw std::runtime_error("script IPC message exceeds 8 MiB");
             size_t newline = 0;
             while ((newline = partial.find('\n')) != std::string::npos) {
                 const std::string line = partial.substr(0, newline);
                 partial.erase(0, newline + 1);
-                handle_message(*raw, line);
+                if (!handle_message(*raw, line)) throw std::runtime_error("invalid script IPC message");
             }
         }
+        } catch (const std::exception& exception) {
+            std::lock_guard lock(raw->mutex);
+            raw->startup_error = "script protocol failure: " + std::string(exception.what());
+        } catch (...) {
+            std::lock_guard lock(raw->mutex);
+            raw->startup_error = "unknown script protocol failure";
+        }
+        terminate_tree(*raw, 1);
+        {
         std::lock_guard lock(raw->mutex);
         raw->stopped = true;
+        if (raw->startup_error.empty()) raw->startup_error = "script process disconnected";
+        raw->response_cv.notify_all();
+        }
+        raw->callback_gate->close_and_wait([] {});
+        // Quarantine failed runtime registrations. Keep the instance only for
+        // diagnostics and explicit cleanup/restart; no dangling handlers remain.
+        std::lock_guard lock(raw->mutex);
+        for (const auto registration : raw->commands) commands_.unregister(registration);
+        for (const auto registration : raw->inputs) input_.unregister(registration);
+        raw->commands.clear(); raw->inputs.clear();
+        raw->reader_done.store(true, std::memory_order_release);
         raw->response_cv.notify_all();
     });
     {
         std::unique_lock lock(raw->mutex);
-        if (!raw->response_cv.wait_for(lock, std::chrono::seconds(10), [&] {
-            return raw->ready || raw->stopped || !raw->startup_error.empty() || shutting_down_.load(std::memory_order_acquire);
-        }) || !raw->ready) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!raw->ready && !raw->stopped && raw->startup_error.empty() &&
+               !shutting_down_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            raw->response_cv.wait_for(lock, std::chrono::milliseconds(5));
+            lock.unlock();
+            pump_while_waiting();
+            lock.lock();
+        }
+        if (!raw->ready || raw->stopped || !raw->startup_error.empty()) {
             const std::string startup_error = raw->startup_error.empty() ? "script plugin did not become ready" : raw->startup_error;
             lock.unlock();
             return fail_load(startup_error);
@@ -378,7 +474,7 @@ bool ScriptPluginManager::stop(const std::string& id, std::string* error) {
         instance->stopped = true;
         instance->response_cv.notify_all();
     }
-    instance->callback_gate->close_and_wait();
+    instance->callback_gate->close_and_wait([this] { pump_while_waiting(); });
     std::vector<CommandRegistry::RegistrationId> commands;
     std::vector<InputRouter::RegistrationId> inputs;
     {
@@ -389,11 +485,18 @@ bool ScriptPluginManager::stop(const std::string& id, std::string* error) {
     for (const auto registration : commands) commands_.unregister(registration);
     for (const auto registration : inputs) input_.unregister(registration);
 #if defined(_WIN32)
-    if (instance->stdin_write) { CloseHandle(instance->stdin_write); instance->stdin_write = nullptr; }
+    close_input(*instance);
     if (instance->process) {
-        if (WaitForSingleObject(instance->process, 1000) == WAIT_TIMEOUT) TerminateProcess(instance->process, 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (WaitForSingleObject(instance->process, 0) == WAIT_TIMEOUT && std::chrono::steady_clock::now() < deadline) {
+            pump_while_waiting();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (WaitForSingleObject(instance->process, 0) == WAIT_TIMEOUT) TerminateProcess(instance->process, 0);
     }
-    if (instance->reader.joinable()) instance->reader.join();
+    terminate_tree(*instance, 0);
+    join_reader(*instance);
+    if (instance->job) { CloseHandle(instance->job); instance->job = nullptr; }
     if (instance->stdout_read) CloseHandle(instance->stdout_read);
     if (instance->process) CloseHandle(instance->process);
 #endif
@@ -416,10 +519,39 @@ std::vector<std::string> ScriptPluginManager::list() const {
     return result;
 }
 
+PluginPolicy ScriptPluginManager::policy(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = instances_.find(id);
+    return found == instances_.end() ? PluginPolicy{} : found->second->policy;
+}
+
+std::string ScriptPluginManager::failure(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = instances_.find(id);
+    if (found == instances_.end()) return {};
+    std::lock_guard instance_lock(found->second->mutex);
+    return found->second->stopped ? found->second->startup_error : std::string{};
+}
+
+bool ScriptPluginManager::running(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = instances_.find(id);
+    if (found == instances_.end()) return false;
+    std::lock_guard instance_lock(found->second->mutex);
+    return found->second->ready && !found->second->loading && !found->second->stopped;
+}
+
 bool ScriptPluginManager::handle_message(Instance& instance, const std::string& line) {
     json message;
     try { message = json::parse(line); } catch (...) { return false; }
+    if (!message.is_object() || !message.contains("type") || !message.at("type").is_string()) return false;
     const std::string type = message.value("type", "");
+    if (type == "fatal") throw std::runtime_error(message.value("error", "script plugin failed"));
+    if (type == "call" || type == "response") {
+        if (!message.contains("id") || !message.at("id").is_number_unsigned() || message.at("id") == 0) return false;
+    }
+    if (type == "call" && (!message.contains("name") || !message.at("name").is_string())) return false;
+    if (type == "response" && (!message.contains("ok") || !message.at("ok").is_boolean())) return false;
     if (type == "ready" || type == "fatal") {
         std::lock_guard lock(instance.mutex);
         instance.ready = type == "ready";
@@ -430,7 +562,7 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
     if (type == "response") {
         std::lock_guard lock(instance.mutex);
         const auto found = instance.pending.find(message.value("id", uint64_t{0}));
-        if (found == instance.pending.end()) return false;
+        if (found == instance.pending.end()) return true; // Late response after a timeout.
         found->second.done = true;
         found->second.ok = message.value("ok", false);
         found->second.result = message.value("result", json::object());
@@ -440,9 +572,33 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
     }
     if (type == "call") {
         const uint64_t id = message.value("id", uint64_t{0});
-        const CommandResult response = host_call_(instance.id, message.value("name", ""), message.value("arguments", json::object()).dump());
-        write_line(instance, json{{"type", "hostResponse"}, {"id", id}, {"ok", response.code == OVL_OK},
-            {"result", response.json.empty() ? json::object() : json::parse(response.json, nullptr, false)}, {"error", response.error}});
+        CommandAllowlist allowed;
+        {
+            std::lock_guard lock(instance.mutex);
+            if (instance.stopped) return true;
+            allowed = instance.activation_scope;
+            if (message.contains("context") && !message.at("context").is_null()) {
+                const auto found = instance.call_scopes.find(message.at("context").get<uint64_t>());
+                if (found == instance.call_scopes.end()) throw std::runtime_error("unknown script caller scope");
+                allowed = found->second;
+            }
+        }
+        const auto task = [this, target = &instance, gate = instance.callback_gate, allowed, id,
+                           name = message.at("name").get<std::string>(), arguments = message.value("arguments", json::object()).dump()] {
+            // Acquire before dereferencing target. A queued task may outlive
+            // its instance, but stop closes the shared gate before deletion.
+            CallbackLease lease(gate);
+            if (!lease) return;
+            CommandScope scope(allowed);
+            CommandResult response;
+            try { response = host_call_(target->id, name, arguments); }
+            catch (const std::exception& error) { response = {OVL_INTERNAL_ERROR, {}, error.what()}; }
+            catch (...) { response = {OVL_INTERNAL_ERROR, {}, "script host call failed"}; }
+            write_line(*target, json{{"type", "hostResponse"}, {"id", id}, {"ok", response.code == OVL_OK},
+                {"result", response.json.empty() ? json::object() : json::parse(response.json, nullptr, false)}, {"error", response.error}});
+        };
+        if (!host_dispatch_ || !host_dispatch_(task))
+            write_line(instance, json{{"type", "hostResponse"}, {"id", id}, {"ok", false}, {"error", "host dispatch queue unavailable or full"}});
         return true;
     }
     if (type == "registerCommand") {
@@ -451,15 +607,20 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
         const std::string name = message.value("name", "");
         std::lock_guard registration_lock(instance.mutex);
         if (!instance.callback_gate->is_accepting()) return false;
+        std::string registration_error;
         const auto registration = commands_.register_command({name, message.value("summary", ""),
-            message.value("flags", 0u) & OVL_COMMAND_ARGUMENT_BOOL, instance.id},
+            message.value("flags", 0u) & OVL_COMMAND_ARGUMENT_BOOL, instance.id, message.value("category", ""), {}, {},
+            message.value("inputSchema", json{}).is_null() ? std::string{} : message.value("inputSchema", json{}).dump(),
+            message.value("outputSchema", json{}).is_null() ? std::string{} : message.value("outputSchema", json{}).dump(),
+            message.value("userAction", true), message.value("toolVisible", true), message.value("inputMethod", instance.policy.input_method)},
             [&instance, token, gate = instance.callback_gate](const std::string& arguments) {
                 CallbackLease lease(gate);
                 if (!lease) return CommandResult{OVL_BUSY, {}, "script plugin is stopping"};
                 return invoke(instance, "invokeCommand", json{{"token", token}, {"arguments", json::parse(arguments, nullptr, false)}});
-            }, std::hash<std::string>{}(instance.id));
-        if (!registration) return false;
-        instance.commands.push_back(registration);
+            }, std::hash<std::string>{}(instance.id), &registration_error);
+        if (registration) instance.commands.push_back(registration);
+        write_line(instance, json{{"type", "registrationResponse"}, {"token", token},
+            {"ok", registration != 0}, {"error", registration_error}});
         return true;
     }
     if (type == "registerInput" || type == "registerHotkey") {
@@ -481,8 +642,9 @@ bool ScriptPluginManager::handle_message(Instance& instance, const std::string& 
         if (!instance.callback_gate->is_accepting()) return false;
         InputRouter::RegistrationId registration = 0;
         registration = input_.subscribe(message.value("eventMask", 0u), priority, consume, std::move(handler));
-        if (!registration) return false;
-        instance.inputs.push_back(registration);
+        if (registration) instance.inputs.push_back(registration);
+        write_line(instance, json{{"type", "registrationResponse"}, {"token", token},
+            {"ok", registration != 0}, {"error", registration ? "" : "input registration rejected"}});
         return true;
     }
     return false;

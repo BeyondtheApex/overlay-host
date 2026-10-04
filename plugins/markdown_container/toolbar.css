@@ -8,8 +8,14 @@ button { width: 34px; height: 34px; padding: 0; border: 1px solid #526676; borde
 button:hover { background: #385166; }
 button:active { background: #46677f; }
 .tabs { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: thin; }
-.tabs button { width: auto; min-width: 74px; max-width: 180px; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.tabs button.active { background: #1877b7; border-color: #55b5ed; }
+.tab { display:flex;flex:0 0 auto;align-items:center;max-width:200px;border:1px solid #526676;border-radius:4px;background:#263746; }
+.tab.active { background:#1877b7;border-color:#55b5ed; }
+.tab .tab-select { width:auto;min-width:48px;max-width:164px;padding:0 9px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;border:0;background:transparent; }
+.tab .tab-close { width:26px;height:26px;flex:0 0 26px;margin-right:3px;border:0;background:transparent;opacity:0;pointer-events:none; }
+.tab:hover .tab-close,.tab:focus-within .tab-close { opacity:1;pointer-events:auto; }
+.tab .tab-close:hover { background:#ffffff26;color:#ffb9ae; }
+button:focus-visible { outline:2px solid #b6e0ff;outline-offset:-2px; }
+@media (hover:none) { .tab .tab-close { opacity:1;pointer-events:auto; } }
 .close { flex: 0 0 auto; color: #ffb9ae; }
 #error:empty { display: none; }
 #error { position: absolute; inset: auto 4px 0; background: #632828; color: white; font-size: 11px; }

@@ -421,7 +421,7 @@ void PluginPages::position() {
     }
 
 void PluginPages::bind() {
-    control_plane.commands().register_command({"overlay.ime.provider.list", "List host-registered input methods", 0},
+    control_plane.commands().register_command({"overlay.ime.provider.list", "List host-registered input methods", 0, {}, {}, {}, {}, {}, {}, true, false, true},
         [this](const std::string&) {
             json result = json::array();
             for (const auto page : control_plane.plugins().input_method_pages())
@@ -430,13 +430,13 @@ void PluginPages::bind() {
                     {"owner", page_owners.contains(page) ? page_owners.at(page) : ""}});
             return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
-    control_plane.commands().register_command({"overlay.ime.provider.get", "Get the selected input method", 0},
+    control_plane.commands().register_command({"overlay.ime.provider.get", "Get the selected input method", 0, {}, {}, {}, {}, {}, {}, true, false, true},
         [this](const std::string&) {
             const auto page = control_plane.plugins().active_input_method_page();
             return CommandResult{OVL_OK, page ? json{{"page", page},
                 {"owner", page_owners.contains(page) ? page_owners.at(page) : ""}}.dump() : "null", {}};
         }, 0);
-    control_plane.commands().register_command({"overlay.ime.provider.set", "Select a ready input method", 0},
+    control_plane.commands().register_command({"overlay.ime.provider.set", "Select a ready input method", 0, {}, {}, {}, {}, {}, {}, true, false, true},
         [this](const std::string& args) {
             const auto page = json::parse(args).at("page").get<ovl_id>();
             if (!control_plane.plugins().select_input_method_page(page))
@@ -451,7 +451,8 @@ void PluginPages::bind() {
             previous_target.reset();
             return CommandResult{OVL_OK, json{{"page", page}}.dump(), {}};
         }, 0);
-    control_plane.commands().register_command({"overlay.plugin.page.request", "Request an action from a plugin-owned Page", 0},
+    control_plane.commands().register_command({"overlay.plugin.page.request", "Request an action from a plugin-owned Page", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"method":{"type":"string","description":"Page-defined method or event name; the target page owns the payload contract."},"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0},"payload":{"type":"object","description":"Arbitrary JSON value interpreted by the target page method; its contract belongs to that page."},"requireTextFocus":{"type":"boolean","description":"Whether the target page must still have a focused text field when the request is dispatched."}},"required":["page","method"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto request = json::parse(arguments);
             const auto page = request.at("page").get<ovl_id>();
@@ -549,11 +550,14 @@ void PluginPages::bind() {
             ? ovl_result{OVL_OK, {nullptr, 0}}
             : ovl_result{OVL_NOT_FOUND, {"page is unavailable", 19}};
     });
-    control_plane.commands().register_command({"overlay.plugin.pages.list", "Plugin page runtime and presentation state", 0},
+    control_plane.commands().register_command({"overlay.plugin.pages.list", "Plugin page runtime and presentation state", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) { return CommandResult{OVL_OK, list().dump(), {}}; }, 0);
-    control_plane.commands().register_command({"overlay.plugin.page.view.update", "Change plugin presentation policy without unloading", 0},
+    control_plane.commands().register_command({"overlay.plugin.page.view.update", "Change plugin presentation policy without unloading", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"interactive":{"type":"boolean","description":"Whether this View accepts pointer hit testing and user interaction."},"matrix":{"type":"array","items":{"type":"number"},"minItems":16,"maxItems":16,"description":"Column-major 4\u00d74 local transform (16 numbers); translation is at indices 12, 13 and 14."},"opacity":{"type":"number","description":"View opacity from 0 (transparent) to 1 (opaque)."},"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0},"policy":{"type":"string","description":"Presentation policy: auto follows the owning input context, shown forces visible, hidden forces hidden."},"topmost":{"type":"boolean","description":"Whether the View renders in the topmost Overlay layer."},"visible":{"type":"boolean","description":"Whether this scene element participates in rendering."}},"required":["page"],"type":"object"})"},
         [this](const std::string& args) { return update(json::parse(args)); }, 0);
-    control_plane.commands().register_command({"overlay.plugin.settings.register", "Register a plugin-owned settings URL", 0},
+    control_plane.commands().register_command({"overlay.plugin.settings.register", "Register a plugin-owned settings URL", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"url":{"type":"string","description":"URL to load or navigate to."}},"required":["url"],"type":"object"})"},
         [this](const std::string& args) {
             const auto owner = control_plane.current_caller();
             if (owner.empty()) return CommandResult{OVL_INVALID_ARGUMENT, {}, "plugin identity is required"};
@@ -563,11 +567,14 @@ void PluginPages::bind() {
             settings[owner].url = url;
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
-    control_plane.commands().register_command({"overlay.plugin.settings.open", "Open plugin settings", 0},
+    control_plane.commands().register_command({"overlay.plugin.settings.open", "Open plugin settings", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the native plugin to address."}},"required":["id"],"type":"object"})"},
         [this](const std::string& args) { return open_settings(json::parse(args).at("id").get<std::string>()); }, 0);
-    control_plane.commands().register_command({"overlay.plugin.settings.close", "Close plugin settings and release its window", 0},
+    control_plane.commands().register_command({"overlay.plugin.settings.close", "Close plugin settings and release its window", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the native plugin to address."}},"required":["id"],"type":"object"})"},
         [this](const std::string& args) { return close_settings(json::parse(args).at("id").get<std::string>()); }, 0);
-    control_plane.commands().register_command({"overlay.plugin.network.allow", "Allow a plugin origin to fetch one HTTPS domain", 0},
+    control_plane.commands().register_command({"overlay.plugin.network.allow", "Allow a plugin origin to fetch one HTTPS domain", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"domain":{"type":"string","description":"HTTPS domain the calling plugin may fetch; specify a hostname without a URL path."},"enabled":{"type":"boolean","description":"Whether the binding is enabled; defaults to true."}},"required":["domain"],"type":"object"})"},
         [this](const std::string& args) {
             const auto owner = control_plane.current_caller();
             if (owner.empty()) return CommandResult{OVL_INVALID_ARGUMENT, {}, "plugin identity is required"};

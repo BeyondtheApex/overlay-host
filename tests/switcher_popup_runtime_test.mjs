@@ -102,6 +102,9 @@ try {
  const afterExpiry=await command('overlay.view.frame.request',{view:sampleView.id,maxWidth:80,maxHeight:40});
  await eventually(async()=> (await command('overlay.view.frame.poll',{request:afterExpiry.request})).ready,'abandoned readbacks reclaimed');
  console.log('PASS low-FPS command responsiveness, cancellation and abandoned-readback expiry');
+ // This fixture tests a desktop View's own popup stacking. Keep the native
+ // manager window from overlapping its click point or taking native focus.
+ for(const window of await command('overlay.window.list'))await command('overlay.window.hide',{window:window.window});
  const sampleUi=await connect('/page.html');connections.push(sampleUi);
  await sampleUi.evaluate(`window.mouseTrace=[];for(const type of ['pointerdown','pointerup','click'])document.addEventListener(type,e=>window.mouseTrace.push({type,x:e.clientX,y:e.clientY,target:e.target.tagName}),true)`);
  // Place the parent at a higher order than the old popup constant to reproduce occlusion.
@@ -115,7 +118,7 @@ try {
  for(let i=0;i<3;i++) {
   mouse(sx,sy,true);mouse(sx,sy,false);
   const popup=await eventually(async()=>{const s=await command('overlay.scene.query');const v=s.views.find(v=>v.visible&&s.surfaces.some(f=>f.id===v.surface&&f.source==='cef.popup'&&f.generation>0));return v&&{v,node:s.nodes.find(n=>n.id===v.node)};},'popup painted').catch(async error=>{
-   console.error('Menu diagnostics',JSON.stringify({iteration:i,sx,sy,rect,node:n,focus:await command('overlay.focus.get'),pick:await command('overlay.scene.pick',{camera:desktop.camera,x:sx,y:sy,width:desktop.width,height:desktop.height,output:desktop.id}),events:await sampleUi.evaluate('window.mouseTrace')}));throw error;
+   console.error('Menu diagnostics',JSON.stringify({iteration:i,sx,sy,rect,node:n,focus:await command('overlay.focus.get'),pick:await command('overlay.scene.pick',{camera:desktop.camera,x:sx,y:sy,width:desktop.width,height:desktop.height,output:desktop.id}),events:await sampleUi.evaluate('window.mouseTrace'),document:await sampleUi.evaluate('({visibility:document.visibilityState,active:document.activeElement?.outerHTML,focused:document.hasFocus()})'),popups:(await command('overlay.scene.query')).surfaces.filter(s=>s.source==='cef.popup')}));throw error;
   });
   const p=popup.node.matrix;
   const px=desktop.width/2+n.matrix[12]+p[12]*n.matrix[0];

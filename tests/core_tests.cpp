@@ -3,6 +3,9 @@
 #include <overlay/input_router.h>
 #include <overlay/runtime_settings.h>
 #if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <overlay/render_core.h>
 #include <overlay/direct_composition_output.h>
 #include <overlay/surface_window.h>
@@ -26,6 +29,41 @@
 #include <vector>
 
 int main() {
+    {
+        overlay::Scene scene;
+        const auto owner_node = scene.create_node(0);
+        const auto surface = scene.create_surface("edge-layout-test", 640, 480);
+        const auto owner = scene.create_view(owner_node, surface);
+        const auto child_node = scene.create_node(owner_node);
+        const auto child = scene.create_view(child_node, surface);
+        auto transform = overlay::Transform::identity();
+        transform.matrix[0] = 640; transform.matrix[5] = 480;
+        assert(scene.update_node(owner_node, transform, 0, true));
+        assert(!scene.set_view_overlay_parent(child, owner, overlay::ViewEdgeLayout{0, 0, false}));
+        assert(!scene.set_view_overlay_parent(child, 0, overlay::ViewEdgeLayout{52, 0, false}));
+        assert(scene.set_view_overlay_parent(child, owner, overlay::ViewEdgeLayout{52, 4, false}));
+        for (const auto size : {std::pair{640.f, 480.f}, std::pair{320.f, 900.f}, std::pair{1200.f, 200.f}}) {
+            // A rotated owner still keeps an undistorted 52-unit toolbar.
+            transform.matrix[0] = 0; transform.matrix[1] = size.first;
+            transform.matrix[4] = -size.second; transform.matrix[5] = 0;
+            assert(scene.update_node(owner_node, transform, 0, true));
+            const auto snap = scene.snapshot();
+            const auto node = std::find_if(snap.nodes.begin(), snap.nodes.end(), [child_node](const auto& n) { return n.id == child_node; });
+            const auto view = std::find_if(snap.views.begin(), snap.views.end(), [child](const auto& v) { return v.id == child; });
+            assert(std::abs(node->local_transform.matrix[0] - 1.f) < 1e-5f);
+            assert(std::abs(node->local_transform.matrix[5] * size.second - 52.f) < 1e-4f);
+            assert(std::abs(node->local_transform.matrix[13] * size.second - size.second / 2 - 30.f) < 1e-4f);
+            assert(view->layout_width == static_cast<uint32_t>(size.first) && view->layout_height == 52);
+        }
+        assert(scene.set_view_overlay_parent(child, owner, overlay::ViewEdgeLayout{44, 0, true}));
+        const auto data = nlohmann::json::parse(scene.to_json());
+        const auto node = std::find_if(data["nodes"].begin(), data["nodes"].end(), [child_node](const auto& n) { return n["id"] == child_node; });
+        assert(node->at("matrix")[13].get<float>() < -.5f);
+        assert(scene.set_view_overlay_parent(child, 0));
+        for (const auto& v : scene.snapshot().views) if (v.id == child) assert(!v.edge_layout);
+        assert(scene.destroy(owner_node));
+        assert(scene.snapshot().views.empty());
+    }
     {
         overlay::Scene scene;
         const auto camera_node = scene.create_node(0, "clip-camera");
@@ -59,8 +97,104 @@ int main() {
         assert(scene.output_contains(output, 0, 0));
     }
     overlay::ControlPlane control;
+    {
+        // Replay call-site arguments against schemas from the real command
+        // owners. A fresh generic registry must not know built-in contracts.
+        overlay::CommandRegistry contracts;
+        const auto registered = control.commands().list();
+        const std::vector<std::pair<std::string, std::string>> calls{
+            {"overlay.hotkey.default.register", R"({"id":"fixture","name":"Toggle mode","key":32,"modifiers":2,"mode":"press","steps":[{"command":"sample.status"}]})"},
+            {"overlay.page.attach", R"({"page":1,"output":3,"width":950.5,"height":160,"order":2147483647})"},
+            {"overlay.page.consumer.create", R"({"page":1,"output":3})"},
+            {"overlay.scene.node.update", R"({"id":1,"position":[0,1,2],"scale":[1,2,3]})"},
+            {"overlay.scene.node.batch", R"({"updates":[{"id":1,"rotation":[0,0,1]}]})"},
+            {"overlay.scene.node.children", R"({"parent":0})"},
+            {"overlay.scene.view.bind", R"({"view":1,"node":2,"surface":3})"},
+            {"overlay.scene.camera.create", R"({"node":1})"},
+            {"overlay.scene.pick", R"({"camera":1,"x":20,"y":40,"width":800,"height":600})"},
+            {"overlay.hotkey.import", R"({"version":1,"revision":2,"expectedRevision":2,"overrides":{}})"},
+            {"overlay.package.enable", R"({"id":"fixture","version":"1.0","scope":"profile"})"}
+        };
+        for (const auto& [name, arguments] : calls) {
+            const auto owner = std::find_if(registered.begin(), registered.end(),
+                [&](const auto& command) { return command.name == name; });
+            assert(owner != registered.end());
+            assert(owner->input_schema_json != "{}");
+            assert(contracts.register_command(*owner,
+                [](const std::string&) { return overlay::CommandResult{OVL_OK, "{}", {}}; }, 0));
+            const auto result = contracts.execute(name, arguments);
+            if (result.code != OVL_OK) std::cerr << name << ": " << result.error << '\n';
+            assert(result.code == OVL_OK);
+        }
+        assert(contracts.execute("overlay.page.attach", R"({"page":1})").code == OVL_INVALID_ARGUMENT);
+        assert(contracts.execute("overlay.scene.node.batch", R"({"updates":[{"id":1,"scale":[1,2]}]})").code == OVL_INVALID_ARGUMENT);
+        assert(contracts.execute("overlay.hotkey.default.register", R"({"id":"missing-key"})").code == OVL_INVALID_ARGUMENT);
+    }
+    {
+        overlay::CommandRegistry independent;
+        // Even familiar names carry no host-invented schema. The plugin can
+        // change its contract on reload without changing host code.
+        const auto echo = [](const std::string& args) { return overlay::CommandResult{OVL_OK, args, {}}; };
+        const auto legacy = independent.register_command({"markdown-container.show", "Legacy plugin", 0}, echo, 1);
+        assert(legacy);
+        assert(independent.execute("markdown-container.show", R"({"pluginSpecific":42})").code == OVL_OK);
+        assert(independent.list().front().input_schema_json == "{}");
+        assert(independent.unregister(legacy));
+        const std::string supplied = R"({"type":"object","required":["pluginSpecific"],"properties":{"pluginSpecific":{"type":"integer"}},"additionalProperties":false})";
+        assert(independent.register_command({"markdown-container.show", "Updated plugin", 0, {}, {}, {}, {}, supplied}, echo, 1));
+        assert(independent.list().front().input_schema_json == supplied);
+        assert(independent.execute("markdown-container.show", R"({"pluginSpecific":42})").code == OVL_OK);
+        assert(independent.execute("markdown-container.show", R"({"markdown":"old contract"})").code == OVL_INVALID_ARGUMENT);
+    }
     const auto status = control.execute("overlay.status", "{}");
     assert(status.code == OVL_OK);
+    for (const auto& command : control.commands().list()) {
+        assert(!command.input_schema_json.empty());
+        assert(nlohmann::json::parse(command.input_schema_json).is_object());
+        if (!command.name.starts_with("overlay.ime."))
+            assert(command.input_schema_json != "{}");
+    }
+    {
+        const auto registration = control.commands().register_command(
+            {"test.schema", "Schema validation regression", 0, {}, {}, {}, {},
+             R"({"type":"object","required":["value"],"properties":{"value":{"type":"integer","minimum":1,"maximum":3}},"additionalProperties":false})"},
+            [](const std::string&) { return overlay::CommandResult{OVL_OK, R"({"accepted":true})", {}}; }, 0);
+        assert(registration != 0);
+        assert(control.execute("test.schema", R"({"value":2})").code == OVL_OK);
+        assert(control.execute("test.schema", R"({})").code == OVL_INVALID_ARGUMENT);
+        assert(control.execute("test.schema", R"({"value":9})").code == OVL_INVALID_ARGUMENT);
+        assert(control.execute("test.schema", R"({"value":2,"extra":true})").code == OVL_INVALID_ARGUMENT);
+        assert(control.commands().unregister(registration));
+
+        const auto legacy = control.commands().register_command(
+            {"test.legacy", "Legacy command without a declared schema", 0},
+            [](const std::string& arguments) { return overlay::CommandResult{OVL_OK, arguments, {}}; }, 0);
+        assert(legacy != 0);
+        // The generated compatibility schema is permissive, but valid and
+        // visible to command discovery/MCP.
+        const auto listed = control.commands().list();
+        const auto found_legacy = std::find_if(listed.begin(), listed.end(),
+            [](const auto& command) { return command.name == "test.legacy"; });
+        assert(found_legacy != listed.end() && found_legacy->input_schema_json == "{}");
+        assert(control.execute("test.legacy", R"({"anything":[1,true]})").code == OVL_OK);
+        assert(control.commands().unregister(legacy));
+        const auto complex = control.commands().register_command(
+            {"test.complex", "Draft 7", 0, {}, {}, {}, {},
+             R"({"type":"object","required":["value"],"properties":{"value":{"type":["string","null"],"minLength":2},"numbers":{"type":"array","maxItems":2}},"additionalProperties":{"type":"integer"}})",
+             R"({"type":"object","required":["accepted"]})"},
+            [](const std::string&) { return overlay::CommandResult{OVL_OK, R"({"accepted":true})", {}}; }, 0);
+        assert(complex);
+        assert(control.execute("test.complex", R"({"value":null,"extra":2})").code == OVL_OK);
+        assert(control.execute("test.complex", R"({"value":"a"})").code == OVL_INVALID_ARGUMENT);
+        assert(control.execute("test.complex", R"({"value":null,"extra":"wrong"})").code == OVL_INVALID_ARGUMENT);
+        assert(control.execute("test.complex", R"({"value":null,"numbers":[1,2,3]})").code == OVL_INVALID_ARGUMENT);
+        assert(!control.commands().register_command({"test.invalid", "", 0, {}, {}, {}, {}, "{"},
+            [](const std::string&) { return overlay::CommandResult{}; }, 0));
+        const auto output = control.commands().register_command({"test.output", "", 0, {}, {}, {}, {}, "", R"({"type":"object"})"},
+            [](const std::string&) { return overlay::CommandResult{OVL_OK, "42", {}}; }, 0);
+        assert(output && control.execute("test.output", "{}").code == OVL_INTERNAL_ERROR);
+
+    }
     {
         overlay::EventBus events;
         std::atomic<int> delivered{0};
@@ -83,6 +217,10 @@ int main() {
         const auto read_buffer = control.execute("overlay.buffer.read", nlohmann::json{{"id", buffer_id}, {"offset", 1}, {"length", 3}}.dump());
         assert(read_buffer.code == OVL_OK);
         assert(nlohmann::json::parse(read_buffer.json).at("base64") == "ZWxs");
+        const auto appended=control.execute("overlay.buffer.append",nlohmann::json{{"id",buffer_id},{"expectedSize",5},{"base64","IQ=="}}.dump());
+        assert(appended.code==OVL_OK && nlohmann::json::parse(appended.json).at("size")==6);
+        assert(nlohmann::json::parse(appended.json).at("generation")==2);
+        assert(control.execute("overlay.buffer.append",nlohmann::json{{"id",buffer_id},{"expectedSize",5},{"base64","IQ=="}}.dump()).code!=OVL_OK);
         assert(control.execute("overlay.buffer.release", nlohmann::json{{"id", buffer_id}}.dump()).code == OVL_OK);
         assert(control.execute("overlay.buffer.query", nlohmann::json{{"id", buffer_id}}.dump()).code == OVL_INVALID_ARGUMENT);
     }
@@ -316,18 +454,18 @@ int main() {
             return control.input().dispatch({overlay::RoutedInputKind::Keyboard,0,code,scan,0,0,0,down}).consumed;
         };
         for (int scan : {0x38,0xe038}) {
-            assert(key(18,scan,true));
+            assert(!key(18,scan,true));
             assert(key(9,0xf,true)); assert(key(9,0xf,false));
             assert(key(9,0xf,true)); assert(key(9,0xf,false));
-            assert(key(18,scan,false));
+            assert(!key(18,scan,false));
         }
         assert((calls == std::vector<std::string>{"true","next","next","false","true","next","next","false"}));
         assert(control.operations().list().empty());
         calls.clear();
-        assert(key(18,0x38,true)); assert(key(18,0xe038,true));
-        assert(key(18,0x38,false));
+        assert(!key(18,0x38,true)); assert(!key(18,0xe038,true));
+        assert(!key(18,0x38,false));
         assert((calls == std::vector<std::string>{"true"}));
-        assert(key(18,0xe038,false));
+        assert(!key(18,0xe038,false));
         assert((calls == std::vector<std::string>{"true","false"}));
         control.hotkeys().remove_defaults("switch");
         assert(control.hotkeys().global_bindings().empty());
@@ -582,6 +720,10 @@ int main() {
         const std::filesystem::path plugin_path = OVERLAY_TEST_PLUGIN_PATH;
         std::string lifecycle_error;
         assert(lifecycle.plugins().load(plugin_path.parent_path(), "overlay_lifecycle_test_plugin", "1.0.0", &lifecycle_error));
+        const auto native_description = nlohmann::json::parse(lifecycle.execute("overlay.commands.describe", R"({"name":"lifecycle.block"})").json);
+        assert(native_description.at("inputSchema").at("type") == "object");
+        assert(native_description.at("outputSchema").at("required").at(0) == "finished");
+        assert(lifecycle.execute("lifecycle.block", R"({"unexpected":true})").code == OVL_INVALID_ARGUMENT);
         assert(lifecycle.hotkeys().register_default(nlohmann::json{{"id","overlay_lifecycle_test_plugin.press"},
             {"key",135},{"steps",nlohmann::json::array({{{"command","lifecycle.block"}}})}}, &lifecycle_error));
         const auto orphan_present = [&] {
@@ -721,6 +863,16 @@ int main() {
         assert(sequence.code == OVL_OK);
         assert(nlohmann::json::parse(sequence.json).at("completed").size() == 3);
         assert(nlohmann::json::parse(sequence.json).at("results").at("first") == 5);
+        hotkeys.commands().register_command({"test.echo", "Echo typed JSON", 0},
+            [](const std::string& args) { return overlay::CommandResult{OVL_OK,args,{}}; },0);
+        const auto typed=hotkeys.execute("overlay.command.sequence.run",R"({"inputs":{"items":[{"value":false},{"value":17}],"untrusted":{"$result":"unknown"}},"steps":[{"command":"test.echo","args":{"$input":"items"},"saveAs":"items"},{"command":"test.echo","args":{"number":{"$result":"items.1.value"},"boolean":{"$input":"items.0.value"},"nested":{"$literal":{"$input":"future"}},"data":{"$input":"untrusted"}},"saveAs":"out"}]})");
+        assert(typed.code==OVL_OK);
+        const auto bound=nlohmann::json::parse(typed.json).at("results").at("out");
+        assert(bound.at("number")==17 && bound.at("boolean")==false && bound.at("nested").at("$input")=="future" && bound.at("data").at("$result")=="unknown");
+        assert(hotkeys.execute("overlay.command.sequence.run",R"({"inputs":{},"steps":[{"command":"test.echo","args":{"$input":"missing"}}]})").code!=OVL_OK);
+        assert(hotkeys.execute("overlay.command.sequence.run",R"({"steps":[{"command":"test.echo","args":{"$input":"a..b"}}]})").code!=OVL_OK);
+        assert(hotkeys.execute("overlay.command.sequence.run",R"({"steps":[{"command":"test.echo"}],"allowedCommands":[]})").code!=OVL_OK);
+        assert(hotkeys.execute("overlay.command.sequence.run",R"({"steps":[{"command":"test.echo"}],"allowedCommands":["test.echo"]})").code==OVL_OK);
         assert(hotkeys.execute("overlay.hotkey.validate",
             R"({"id":"bad-ref","key":66,"mode":"press","steps":[{"command":"test.bool.set","args":{"$result":"missing"}}]})").code == OVL_INVALID_ARGUMENT);
         assert(hotkeys.execute("overlay.hotkey.validate",
@@ -868,10 +1020,15 @@ int main() {
             std::ofstream manifest(root / "plugin.json");
             manifest << R"({"entry":"plugin.mts","backgroundService":true})";
             std::ofstream script(root / "plugin.mts");
-            script << R"JS(export async function activate(overlay: any) {
+            script << R"JS(import {spawn} from 'node:child_process';
+            export async function activate(overlay: any) {
                 let hits = 0;
+                overlay.commands.register('script.test.child', 'spawn a descendant for unload test', () => {
+                    const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});
+                    return {pid:child.pid};
+                });
                 overlay.commands.register('script.test.increment', 'increment through host binding', () => ({hits: ++hits}));
-                overlay.commands.register('script.test.status', 'test script status', () => ({hits}));
+                overlay.commands.register('script.test.status', 'test script status', () => ({hits}), {inputSchema:{type:'object',additionalProperties:false},outputSchema:{type:'object',required:['hits'],properties:{hits:{type:'integer'}}}});
                 await overlay.host.call('overlay.hotkey.default.register', {
                     id: `${overlay.plugin.id}.increment`, key: 75, modifiers: 2, context: 'global', mode: 'press',
                     steps: [{command: 'script.test.increment'}]
@@ -882,6 +1039,10 @@ int main() {
         scripted.script_plugins().set_runner_path(std::filesystem::path(OVERLAY_SOURCE_DIR) / "src/script/plugin_runner.mjs");
         std::string script_error;
         assert(scripted.script_plugins().load(root, "script-test", "1.0.0", &script_error));
+        const auto script_description = nlohmann::json::parse(scripted.execute("overlay.commands.describe", R"({"name":"script.test.status"})").json);
+        assert(script_description.at("inputSchema").at("additionalProperties") == false);
+        assert(script_description.at("outputSchema").at("required").at(0) == "hits");
+        assert(scripted.execute("script.test.status", R"({"unexpected":true})").code == OVL_INVALID_ARGUMENT);
         const auto owned_node = scripted.execute_on_main("overlay.scene.node.create",
             R"({"name":"script-owned-node"})", {}, "script-test");
         assert(owned_node.code == OVL_OK);
@@ -893,7 +1054,14 @@ int main() {
         const auto script_status = scripted.execute("script.test.status", "{}");
         assert(script_status.code == OVL_OK);
         assert(nlohmann::json::parse(script_status.json).at("hits") == 1);
+        const auto child_result = scripted.execute("script.test.child", "{}");
+        assert(child_result.code == OVL_OK);
+        const auto child_pid = nlohmann::json::parse(child_result.json).at("pid").get<DWORD>();
+        HANDLE descendant = OpenProcess(SYNCHRONIZE, FALSE, child_pid);
+        assert(descendant);
         assert(scripted.script_plugins().stop("script-test", &script_error));
+        assert(WaitForSingleObject(descendant, 2000) == WAIT_OBJECT_0);
+        CloseHandle(descendant);
         const auto after_script_stop = scripted.scene().snapshot();
         assert(std::none_of(after_script_stop.nodes.begin(), after_script_stop.nodes.end(),
             [owned_id](const auto& node) { return node.id == owned_id; }));

@@ -109,9 +109,11 @@ void BrowserProfiles::register_commands(CommandRegistry& commands) {
             {"profiles", std::move(items)}, {"dataRoot", root_.string()}, {"browserPath", paths.browsing.string()},
             {"managerPath", paths.manager.string()}, {"databasePath", database_path().string()}}.dump();
     };
-    commands.register_command({"overlay.profile.list", "List browser profiles and resolved storage paths", 0},
+    commands.register_command({"overlay.profile.list", "List browser profiles and resolved storage paths", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [describe](const std::string&) { return CommandResult{OVL_OK, describe(), {}}; }, 0);
-    commands.register_command({"overlay.profile.create", "Create an independent browser profile (does not switch live pages)", 0},
+    commands.register_command({"overlay.profile.create", "Create an independent browser profile (does not switch live pages)", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the browser profile to address."},"name":{"type":"string","description":"Human-readable display name for the created or selected resource."}},"required":["id","name"],"type":"object"})"},
         [this, describe](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::string error;
@@ -119,7 +121,8 @@ void BrowserProfiles::register_commands(CommandRegistry& commands) {
                 return CommandResult{OVL_INVALID_ARGUMENT, {}, error};
             return CommandResult{OVL_OK, describe(), {}};
         }, 0);
-    commands.register_command({"overlay.profile.select", "Select the browser profile for the next host launch", 0},
+    commands.register_command({"overlay.profile.select", "Select the browser profile for the next host launch", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the browser profile to address."}},"required":["id"],"type":"object"})"},
         [this, describe](const std::string& arguments) {
             std::string error;
             if (!select(json::parse(arguments).at("id").get<std::string>(), &error))

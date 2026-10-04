@@ -1,5 +1,250 @@
 import {geometry, corners} from './geometry.mjs';
 
+// Result contracts are declared by this plugin alongside its input contracts.
+const commandResults = {
+  "action": {
+    "type": "boolean",
+    "description": "Boolean result of the requested action; inspect status for asynchronous errors."
+  },
+  "status": {
+    "type": "object",
+    "properties": {
+      "page": {
+        "type": "integer",
+        "description": "page host identifier; zero means the resource has not been created.",
+        "minimum": 0
+      },
+      "view": {
+        "type": "integer",
+        "description": "view host identifier; zero means the resource has not been created.",
+        "minimum": 0
+      },
+      "target": {
+        "type": "integer",
+        "description": "Edited View ID, zero if none.",
+        "minimum": 0
+      },
+      "active": {
+        "type": "boolean",
+        "description": "Quick editing mode enabled."
+      },
+      "dragging": {
+        "type": "boolean",
+        "description": "Drag target is locked."
+      },
+      "error": {
+        "type": "string",
+        "description": "Latest asynchronous error, or empty."
+      }
+    },
+    "required": [
+      "page",
+      "view",
+      "target",
+      "active",
+      "dragging",
+      "error"
+    ],
+    "additionalProperties": false
+  },
+  "snapshot": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "integer",
+            "description": "Edited View ID.",
+            "minimum": 0
+          },
+          "quick": {
+            "type": "boolean",
+            "description": "Quick editing mode enabled."
+          },
+          "page": {
+            "type": "integer",
+            "description": "Edited Page ID.",
+            "minimum": 0
+          },
+          "geometry": {
+            "type": "object",
+            "properties": {
+              "matrix": {
+                "type": "array",
+                "description": "Column-major 4 by 4 matrix.",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 16,
+                "maxItems": 16
+              },
+              "output": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "integer",
+                    "description": "Scene Output ID.",
+                    "minimum": 0
+                  },
+                  "kind": {
+                    "type": "string",
+                    "description": "Output producer kind."
+                  },
+                  "camera": {
+                    "type": "integer",
+                    "description": "Bound Camera ID.",
+                    "minimum": 0
+                  },
+                  "width": {
+                    "type": "integer",
+                    "description": "Output width in pixels.",
+                    "minimum": 0
+                  },
+                  "height": {
+                    "type": "integer",
+                    "description": "Output height in pixels.",
+                    "minimum": 0
+                  },
+                  "transparent": {
+                    "type": "boolean",
+                    "description": "Transparent output."
+                  },
+                  "clip": {
+                    "type": "array",
+                    "description": "Normalized clipping rectangle.",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 4,
+                    "maxItems": 4
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "camera",
+                  "width",
+                  "height",
+                  "transparent",
+                  "clip"
+                ],
+                "additionalProperties": false
+              },
+              "camera": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "integer",
+                    "description": "Camera ID.",
+                    "minimum": 0
+                  },
+                  "node": {
+                    "type": "integer",
+                    "description": "Camera Node ID.",
+                    "minimum": 0
+                  },
+                  "projection": {
+                    "type": "string",
+                    "description": "Projection kind.",
+                    "enum": [
+                      "orthographic",
+                      "perspective"
+                    ]
+                  },
+                  "verticalFovRadians": {
+                    "type": "number",
+                    "description": "Vertical field of view in radians."
+                  },
+                  "orthographicHeight": {
+                    "type": "number",
+                    "description": "Orthographic height in scene units."
+                  },
+                  "aspectRatio": {
+                    "type": "number",
+                    "description": "Camera width divided by height."
+                  },
+                  "nearPlane": {
+                    "type": "number",
+                    "description": "Near clipping plane."
+                  },
+                  "farPlane": {
+                    "type": "number",
+                    "description": "Far clipping plane."
+                  },
+                  "projectionMatrix": {
+                    "type": "array",
+                    "description": "Column-major 4 by 4 matrix.",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 16,
+                    "maxItems": 16
+                  }
+                },
+                "required": [
+                  "id",
+                  "node",
+                  "projection",
+                  "verticalFovRadians",
+                  "orthographicHeight",
+                  "aspectRatio",
+                  "nearPlane",
+                  "farPlane",
+                  "projectionMatrix"
+                ],
+                "additionalProperties": false
+              },
+              "parentProjection": {
+                "type": "array",
+                "description": "Column-major 4 by 4 matrix.",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 16,
+                "maxItems": 16
+              }
+            },
+            "required": [
+              "matrix",
+              "output",
+              "camera",
+              "parentProjection"
+            ],
+            "additionalProperties": false,
+            "description": "Geometry needed to project the target and apply local edits."
+          },
+          "opacity": {
+            "type": "number",
+            "description": "View opacity, from zero to one."
+          },
+          "zoomLevel": {
+            "type": "number",
+            "description": "CEF zoom level."
+          },
+          "canSetOpacity": {
+            "type": "boolean",
+            "description": "Whether opacity is user-editable."
+          }
+        },
+        "required": [
+          "target",
+          "quick",
+          "page",
+          "geometry",
+          "opacity",
+          "zoomLevel",
+          "canSetOpacity"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "description": "Current editor target, or null if absent or unbound."
+  }
+};
+
 export async function activate(overlay) {
   const call = (name, args = {}) => overlay.host.call(name, args);
   let page = 0, view = 0, target = 0, quick = false, quickTimer = 0, epoch = 0, dragging = false;
@@ -141,7 +386,7 @@ export async function activate(overlay) {
       if (!await open(id)) throw Error('当前 View 不支持编辑位置');
     }).catch(() => {});
     return true;
-  });
+  }, {outputSchema:commandResults.action,inputSchema:{type:'object',properties:{view:{description:"Live View ID to edit; omitted uses the current focused View.",type:'integer',minimum:1}},additionalProperties:false}});
   overlay.commands.register('view-editor.active', '按住 Ctrl 快速编辑鼠标下的 View', value => {
     if (Boolean(value) === quick) return quick;
     stopQuick();
@@ -149,22 +394,23 @@ export async function activate(overlay) {
     void serial(() => close()).catch(() => {});
     if (quick) quickPoll(epoch);
     return quick;
-  }, {argumentType:'boolean'});
+  }, {argumentType:'boolean',outputSchema:commandResults.action,inputSchema:{type:'boolean'}});
   overlay.commands.register('view-editor.close', '关闭 View 编辑遮罩', () => {
     stopQuick(); return serial(() => close());
-  });
+  }, {outputSchema:commandResults.action,inputSchema:{type:'object',properties:{},additionalProperties:false}});
   overlay.commands.register('view-editor.drag', '锁定或释放拖动目标', args => serial(() => {
     if (args.view !== target) throw Error('编辑目标已更换');
     dragging = Boolean(args.active); return dragging;
-  }));
+  }), {outputSchema:commandResults.action,inputSchema:{type:'object',required:['view','active'],properties:{view:{description:"Live View ID to edit; omitted uses the current focused View.",type:'integer',minimum:1},active:{description:"Whether a View drag is currently active; false releases the locked drag target.",type:'boolean'}},additionalProperties:false}});
   overlay.commands.register('view-editor.status', '查询 View 编辑器状态', () => serial(async () => {
     await reconcile();
     return {page, view, target, active: quick, dragging, error: lastError};
-  }));
-  overlay.commands.register('view-editor.snapshot', '读取编辑目标和投影', () => serial(snapshot));
+  }), {outputSchema:commandResults.status,inputSchema:{type:'object',properties:{},additionalProperties:false}});
+  overlay.commands.register('view-editor.snapshot', '读取编辑目标和投影', () => serial(snapshot),
+    {outputSchema:commandResults.snapshot,inputSchema:{type:'object',properties:{},additionalProperties:false}});
   overlay.commands.register('view-editor.ready', '初始化编辑遮罩', () => serial(() => {
     ready = true; return snapshot();
-  }));
+  }), {userAction:false,toolVisible:false,outputSchema:commandResults.snapshot,inputSchema:{type:'object',properties:{},additionalProperties:false}});
   overlay.commands.register('view-editor.apply', '提交一次编辑并保持遮罩打开', args => serial(async () => {
     if (!target || args.view !== target) throw Error('编辑目标已更换');
     const before = await snapshot();
@@ -178,7 +424,7 @@ export async function activate(overlay) {
     if (args.opacity !== undefined) await call('overlay.view.update', {view: target, opacity: args.opacity});
     if (args.zoomLevel !== undefined) await call('overlay.page.zoom.set', {page: before.page, level: args.zoomLevel});
     return snapshot();
-  }));
+  }), {outputSchema:commandResults.snapshot,inputSchema:{type:'object',required:['view'],dependencies:{matrix:['expected']},properties:{view:{description:"Live View ID to edit; omitted uses the current focused View.",type:'integer',minimum:1},matrix:{description:"Column-major 4×4 local transform (16 numbers); translation is at indices 12, 13 and 14.",type:'array',items:{type:'number'},minItems:16,maxItems:16},expected:{description:"Previously observed column-major 4×4 matrix (16 numbers), required when matrix is submitted to detect concurrent edits.",type:'array',items:{type:'number'},minItems:16,maxItems:16},opacity:{description:"View opacity from 0 (transparent) to 1 (opaque).",type:'number',minimum:0,maximum:1},zoomLevel:{description:"CEF zoom level to persist, from -10 to 10; zero is default.",type:'number',minimum:-10,maximum:10}},additionalProperties:false}});
   await call('overlay.hotkey.default.register', {
     id: 'view-editor.open', name: '编辑当前 View', key: 82, modifiers: 3,
     context: 'focus', mode: 'press', steps: [{command: 'view-editor.open'}],

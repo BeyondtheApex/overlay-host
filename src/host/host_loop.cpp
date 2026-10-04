@@ -45,6 +45,18 @@ void HostLoop::dispatch_input() {
     }
 }
 void HostLoop::service_pages() {
+    // Browser chrome opts into fixed-height edge layout. Reflow the viewport
+    // instead of stretching an old texture; the backend skips unchanged sizes.
+    for (const auto& view : frame_snapshot.views) {
+        if (!view.edge_layout || !view.layout_width || !view.layout_height) continue;
+        const auto page = surface_pages.find(view.surface);
+        if (page == surface_pages.end()) continue;
+        const auto surface = std::find_if(frame_snapshot.surfaces.begin(), frame_snapshot.surfaces.end(),
+            [&view](const auto& item) { return item.id == view.surface; });
+        if (surface != frame_snapshot.surfaces.end() && surface->width == view.layout_width && surface->height == view.layout_height) continue;
+        control_plane.execute("overlay.page.resize", "{\"page\":" + std::to_string(page->second) +
+            ",\"width\":" + std::to_string(view.layout_width) + ",\"height\":" + std::to_string(view.layout_height) + "}");
+    }
     std::vector<ovl_id> outputs;
     for (const auto& item : frame_snapshot.outputs)
         if (item.id == desktop_output_id ? desktop_enabled : native_output_manager.output_visible(item.id))

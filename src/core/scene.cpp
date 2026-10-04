@@ -237,11 +237,15 @@ bool Scene::update_view(ovl_id id, float opacity, bool interactive, bool visible
     return true;
 }
 
-bool Scene::set_view_overlay_parent(ovl_id view, ovl_id parent) {
+bool Scene::set_view_overlay_parent(ovl_id view, ovl_id parent, std::optional<ViewEdgeLayout> layout) {
     std::unique_lock lock(mutex_);
     const auto found = views_.find(view), owner = views_.find(parent);
     if (found == views_.end()) return false;
-    if (found->second.overlay_parent == parent) return true;
+    if (layout && (!parent || !std::isfinite(layout->height) || layout->height < 1 || layout->height > 4096 ||
+        !std::isfinite(layout->gap) || layout->gap < 0 || layout->gap > 4096 ||
+        owner == views_.end() || !nodes_.contains(found->second.node) ||
+        nodes_.at(found->second.node).parent != owner->second.node)) return false;
+    if (found->second.overlay_parent == parent && found->second.edge_layout == layout) return true;
     // Auxiliary Views form a single level: render order and focus resolve to
     // one primary owner. Reject both ways of introducing a nested chain.
     if (parent && (owner == views_.end() || view == parent || owner->second.overlay_parent ||
@@ -249,6 +253,7 @@ bool Scene::set_view_overlay_parent(ovl_id view, ovl_id parent) {
             return entry.second.overlay_parent == view;
         }))) return false;
     found->second.overlay_parent = parent;
+    found->second.edge_layout = layout;
     ++generation_;
     return true;
 }
@@ -400,6 +405,44 @@ SceneSnapshot Scene::snapshot() const {
     for (const auto& [id, value] : cameras_) { (void)id; result.cameras.push_back(value); }
     for (const auto& [id, value] : surfaces_) { (void)id; result.surfaces.push_back(value); }
     for (const auto& [id, value] : outputs_) { (void)id; result.outputs.push_back(value); }
+    if (std::none_of(result.views.begin(), result.views.end(), [](const auto& view) { return view.edge_layout.has_value(); })) return result;
+    // Resolve edge attachments in the shared snapshot, so drawing, hit testing
+    // and geometry inspection all use the same corrected transform immediately.
+    std::unordered_map<ovl_id, Node*> nodes;
+    for (auto& item : result.nodes) nodes.emplace(item.id, &item);
+    std::unordered_map<ovl_id, Matrix> worlds;
+    std::function<Matrix(ovl_id, unsigned)> world = [&](ovl_id id, unsigned depth) {
+        if (!id || depth > 128 || !nodes.contains(id)) return Transform::identity().matrix;
+        if (const auto it = worlds.find(id); it != worlds.end()) return it->second;
+        const auto* node = nodes.at(id);
+        const auto matrix = multiply_matrix(world(node->parent, depth + 1), node->local_transform.matrix);
+        worlds.emplace(id, matrix);
+        return matrix;
+    };
+    for (auto& view : result.views) {
+        if (!view.edge_layout || !nodes.contains(view.node)) continue;
+        const auto owner = views_.find(view.overlay_parent);
+        if (owner == views_.end()) continue;
+        auto* node = nodes.at(view.node);
+        Matrix inverse;
+        if (!inverse_matrix(world(node->parent, 0), inverse)) continue;
+        const auto parent = world(owner->second.node, 0);
+        const auto width = std::hypot(parent[0], parent[1], parent[2]);
+        const auto height = std::hypot(parent[4], parent[5], parent[6]);
+        if (!std::isfinite(width) || !std::isfinite(height) || width < 1 || height < 1) continue;
+        const auto layout = *view.edge_layout;
+        Matrix placed = parent;
+        const auto offset = (layout.bottom ? -1.f : 1.f) * (height / 2 + layout.gap + layout.height / 2);
+        for (int axis = 0; axis < 3; ++axis) {
+            placed[4 + axis] = parent[4 + axis] * layout.height / height;
+            placed[12 + axis] = parent[12 + axis] + parent[4 + axis] * offset / height;
+        }
+        node->local_transform.matrix = multiply_matrix(inverse, placed);
+        view.output = owner->second.output;
+        view.layout_width = static_cast<uint32_t>(std::clamp(std::lround(width), 1l, 8192l));
+        view.layout_height = static_cast<uint32_t>(std::lround(layout.height));
+        worlds.clear();
+    }
     return result;
 }
 
@@ -420,6 +463,9 @@ std::string Scene::to_json() const {
         result["views"].push_back({{"id", view.id}, {"node", view.node}, {"surface", view.surface},
             {"opacity", view.opacity}, {"interactive", view.interactive}, {"visible", view.visible},
             {"output", view.output}, {"topmost", view.topmost}, {"overlayParent", view.overlay_parent}});
+        if (view.edge_layout) result["views"].back()["layout"] = {
+            {"edge", view.edge_layout->bottom ? "bottom" : "top"}, {"height", view.edge_layout->height},
+            {"gap", view.edge_layout->gap}, {"width", view.layout_width}};
     }
     for (const Camera& camera : value.cameras) {
         result["cameras"].push_back({{"id", camera.id}, {"node", camera.node},

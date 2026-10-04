@@ -10,16 +10,32 @@
 #include <atomic>
 
 namespace {
+constexpr ULONG_PTR kTestInputTag = 0x4f564b54;
 int downstream_f24{};
 int downstream_alt_tab{};
 int downstream_s{};
 bool block_system_chord{};
+bool probe_control_chord{};
+int downstream_control{};
+int downstream_control_letters{};
+bool letters_have_control{true};
 LRESULT CALLBACK observer(int code, WPARAM message, LPARAM data) {
-    if (code == HC_ACTION) {
+    if (code == HC_ACTION && reinterpret_cast<KBDLLHOOKSTRUCT*>(data)->dwExtraInfo == kTestInputTag) {
         const auto vk = reinterpret_cast<KBDLLHOOKSTRUCT*>(data)->vkCode;
         if (vk == VK_F24) ++downstream_f24;
         if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_TAB) ++downstream_alt_tab;
         if (vk == 'S') ++downstream_s;
+        if (probe_control_chord) {
+            if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) ++downstream_control;
+            if (vk == 'C' || vk == 'V' || vk == 'A') {
+                ++downstream_control_letters;
+                if (message == WM_KEYDOWN)
+                    letters_have_control = letters_have_control && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+                // Observe after the production hook, without copying/pasting
+                // or selecting content in the user's foreground application.
+                return 1;
+            }
+        }
         // Observe production pass-through without switching the user's apps.
         if (block_system_chord && (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_TAB || vk == 'S')) return 1;
     }
@@ -34,7 +50,8 @@ INPUT key(WORD vk, bool pressed = true) {
     event.ki.wVk = vk;
     event.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
     event.ki.dwFlags = pressed ? 0 : KEYEVENTF_KEYUP;
-    if (vk == VK_RMENU) event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    event.ki.dwExtraInfo = kTestInputTag;
+    if (vk == VK_RMENU || vk == VK_RCONTROL) event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     return event;
 }
 void send(std::initializer_list<INPUT> events) {
@@ -60,6 +77,9 @@ int main() {
         std::atomic_int captured{};
         std::string error;
         require(capture.install([&](const auto& event) {
+            // Ignore and pass through the user's real keyboard input while
+            // this regression exercises only its explicitly tagged events.
+            if (event.extra_information != kTestInputTag) return false;
             if (!accept) return false;
             if (!window.enqueue_captured_key(event)) return false;
             if (event.flags & overlay::InputFlagCaptured) ++captured;
@@ -76,17 +96,24 @@ int main() {
             const auto end = GetTickCount64() + 100;
             do { window.pump_messages(); Sleep(1); } while (GetTickCount64() < end);
             for (const auto& event : window.drain_input_events()) {
-                if (event.kind != overlay::platform::InputEventKind::Keyboard) continue;
+                if (event.kind != overlay::platform::InputEventKind::Keyboard ||
+                    event.extra_information != kTestInputTag) continue;
                 input.dispatch_raw({overlay::RoutedInputKind::Keyboard, event.flags, event.code,
                     event.value_x, event.value_y, event.timestamp, 0, !(event.flags & RI_KEY_BREAK)});
             }
         };
         auto reset = [&] { routed.clear(); captured = 0; downstream_f24 = 0; downstream_alt_tab = 0; downstream_s = 0; };
 
-        send({key(VK_F24), key(VK_F24, false)}); pump();
-        if (routed.size() != 2 || captured != 0 || downstream_f24 != 2)
+        // Unrelated input must not inflate the exact-once assertions.
+        auto unrelated_down = key(VK_F23), unrelated_up = key(VK_F23, false);
+        unrelated_down.ki.dwExtraInfo = unrelated_up.ki.dwExtraInfo = 0;
+        send({unrelated_down, unrelated_up, key(VK_F24), key(VK_F24, false)}); pump();
+        if (routed.size() != 2 || captured != 0 || downstream_f24 != 2) {
             std::cerr << "unfocused diagnostics: routed=" << routed.size() << " captured=" << captured
                       << " downstream=" << downstream_f24 << '\n';
+            for (const auto& event : routed)
+                std::cerr << "key=" << event.code << " pressed=" << event.pressed << " flags=" << event.flags << '\n';
+        }
         require(routed.size() == 2 && captured == 0 && downstream_f24 == 2, "unfocused Raw Input must pass through exactly once");
         require(routed.front().page == 0, "unfocused events must have no view destination");
         std::cout << "PASS unfocused: 2 raw events, 0 captured, 2 downstream\n";
@@ -172,6 +199,34 @@ int main() {
         require(router.current_modifiers() == 0, "captured Ctrl release after native focus must not leave modifiers stuck");
         input.native_window_lost_focus(native.output);
 
+        {
+            overlay::CommandRegistry commands;
+            overlay::HotkeyManager hotkeys(commands, router);
+            std::vector<std::string> actions;
+            commands.register_command({"test.quick", "", OVL_COMMAND_ARGUMENT_BOOL},
+                [&](const std::string& args) { actions.push_back(args); return overlay::CommandResult{OVL_OK,args,{}}; }, 0);
+            require(hotkeys.register_default(nlohmann::json{{"id","test.quick"},{"key",VK_CONTROL},
+                {"context","global"},{"mode","hold"},{"command","test.quick"},{"down",true},{"up",false}}, &error), error.c_str());
+            capture.set_global_bindings(hotkeys.global_bindings());
+            probe_control_chord = true;
+            for (const auto ctrl : {VK_LCONTROL, VK_RCONTROL}) {
+                for (const auto letter : {'C','V','A'}) {
+                    reset(); actions.clear(); downstream_control = downstream_control_letters = 0;
+                    letters_have_control = true;
+                    send({key(ctrl)}); pump();
+                    send({key(letter),key(letter,false)}); pump();
+                    send({key(ctrl,false)}); pump();
+                    require(captured == 0 && downstream_control == 2 && downstream_control_letters == 2 && letters_have_control,
+                        "global Ctrl hold must preserve system Ctrl+C/V/A with no Overlay focus");
+                    require(actions == std::vector<std::string>{"true","false"},
+                        "pass-through Ctrl must still start and finish the global hold exactly once");
+                }
+            }
+            probe_control_chord = false;
+            capture.set_global_bindings({});
+            std::cout << "PASS global left/right Ctrl holds preserve system Ctrl+C/V/A and hold notifications\n";
+        }
+
         capture.set_global_bindings({{VK_LMENU,0},{VK_RMENU,0},{VK_TAB,4}});
         for (int focus = 0; focus < 3; ++focus) {
             if (focus == 1) input.activate_native(native);
@@ -179,15 +234,16 @@ int main() {
             for (const auto alt : {VK_LMENU, VK_RMENU}) {
                 reset();
                 send({key(alt),key(VK_TAB),key(VK_TAB,false),key(alt,false)}); pump();
-                require(captured == 4 && routed.size() == 4 && downstream_alt_tab == 0,
-                    "first left/right Alt-Tab must capture all four events without a system leak in every focus domain");
-                require(routed[1].modifiers == overlay::InputModifierAlt && router.current_modifiers() == 0,
+                require(captured == 2 && routed.size() == (focus == 1 ? 2 : 4) && downstream_alt_tab == 2,
+                    "Alt-Tab must capture only Tab while forwarding the original Alt pair in every focus domain");
+                const auto tab = std::find_if(routed.begin(), routed.end(), [](const auto& event) { return event.code == VK_TAB; });
+                require(tab != routed.end() && tab->modifiers == overlay::InputModifierAlt && router.current_modifiers() == 0,
                     "Alt-Tab must arrive in order and release modifiers");
             }
         }
         input.clear_overlay();
         capture.set_global_bindings({}); input.native_window_lost_focus(native.output);
-        std::cout << "PASS first left/right Alt-Tab, zero downstream leakage, outside/native/overlay focus\n";
+        std::cout << "PASS first left/right Alt-Tab, captured Tab and pass-through Alt, outside/native/overlay focus\n";
 
         {
             overlay::CommandRegistry commands;

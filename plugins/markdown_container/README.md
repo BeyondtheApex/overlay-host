@@ -5,8 +5,10 @@ rendering Markdown. The page uses `react-markdown`, `remark-gfm`,
 `remark-math`/KaTeX, and Mermaid. Links navigate the content Page directly.
 A non-focusing auxiliary toolbar remains visible with back, forward, reload,
 return-to-Markdown, pause/resume, tab selection, and hide buttons.
-The toolbar is a scene child of the content View, so host transforms move and
-scale them together. It uses the same auxiliary input model as View Editor.
+The toolbar uses the host's generic owner-edge layout: its width follows the
+content View, its height stays at 52 scene units, and its browser viewport
+reflows on resize. Owner movement and rotation still apply without stretching
+the controls. It uses the same auxiliary input model as View Editor.
 
 Commands:
 
@@ -21,7 +23,9 @@ Commands:
 - `markdown-container.tab.update` updates the specified tab without selecting
   it; use `activate: true` to select it too.
 - `markdown-container.tab.select` / `.tab.close` accept `{tabId}`;
-  `.tab.list` returns tabs and the current selection. The last tab stays open.
+  `.tab.list` returns tabs and the current selection. Hover or focus a tab to
+  reveal its close button. Closing the last tab replaces it with an empty tab;
+  closing the active tab selects its right neighbour, or the left at the end.
 - `markdown-container.hide`, `markdown-container.destroy`, and
   `markdown-container.status` control and inspect the container.
 
@@ -40,6 +44,17 @@ transform, opacity, visibility, interaction, topmost and zoom from `views.json`.
 The auxiliary toolbar follows its owner and is never persisted independently.
 Hide keeps the session available; destroy keeps the tabs but prevents auto-open.
 Images use normal browser image requests, preserving the original URL.
+
+Fenced code uses highlight.js common languages (including C/C++, C#, JavaScript,
+TypeScript, Python, Java, JSON, HTML, CSS, SQL and shell). Specify the language
+after the opening fence. Unknown/unlabelled blocks and blocks over 32,768
+characters remain plain text; no automatic language detection is performed.
+Copy always preserves the original code. Highlights are memoized per mounted
+block, with no global content cache. Switching/closing tabs unmounts the old
+document, action forms/dialogs and polling, and releases its rendered content.
+Tab deletion removes its stored content but does not delete caller-owned Agent
+sessions or shared action records. A later explicit update to the same tab ID
+can create it again, as defined by `tab.update`.
 
 AI/CLI usage (one JSON request per stdin line; no shell argument escaping):
 

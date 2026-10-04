@@ -1,4 +1,5 @@
 #pragma once
+#include <overlay/plugin_policy.h>
 
 #include <overlay/abi.h>
 #include <overlay/command_registry.h>
@@ -41,6 +42,7 @@ public:
         bool input_method{};
     };
     std::vector<RuntimeInfo> runtime_info() const;
+    PluginPolicy policy(const std::string& id) const;
 
     using PageCreator = std::function<ovl_result(const ovl_page_create_request*, ovl_page_create_response*, const std::string&)>;
     using PageDestroyer = std::function<ovl_result(const ovl_page_destroy_request*)>;

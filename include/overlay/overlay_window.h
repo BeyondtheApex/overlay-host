@@ -26,6 +26,8 @@ struct InputEvent {
     uint64_t timestamp{};
     int32_t screen_x{};
     int32_t screen_y{};
+    // Preserve the platform's opaque input tag for source correlation.
+    uint64_t extra_information{};
 };
 
 class OverlayWindow final {

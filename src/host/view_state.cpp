@@ -110,9 +110,11 @@ bool register_view_state(ControlPlane& control, const std::filesystem::path& pat
         }
         state->entries = data.at("views");
     }
-    control.commands().register_command({"overlay.view.state.bind", "Restore and track primary View settings using a stable owner-local key", 0},
+    control.commands().register_command({"overlay.view.state.bind", "Restore and track primary View settings using a stable owner-local key", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"anyOf":[{"required":["view"]},{"required":["page"]}],"properties":{"key":{"maxLength":128,"minLength":1,"type":"string","description":"Stable owner-local persistence key; required for non-browser primary Views and unused for browser tabs."},"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0},"view":{"type":"integer","description":"Live View ID returned by creation or runtime inventory.","minimum":0}},"type":"object"})"},
         [state](const std::string& args) { return state->bind(json::parse(args)); }, 0);
-    control.commands().register_command({"overlay.view.state.save", "Commit a tracked primary View's user settings", 0},
+    control.commands().register_command({"overlay.view.state.save", "Commit a tracked primary View's user settings", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"anyOf":[{"required":["view"]},{"required":["page"]}],"properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0},"view":{"type":"integer","description":"Live View ID returned by creation or runtime inventory.","minimum":0},"zoomLevel":{"maximum":10,"minimum":-10,"type":"number","description":"CEF zoom level to persist, from -10 to 10; zero is default."}},"type":"object"})"},
         [state](const std::string& args) { return state->save(json::parse(args)); }, 0);
     return true;
 }

@@ -1,0 +1,35 @@
+{
+  "packages": [
+    {
+      "path": "sample"
+    },
+    {
+      "path": "fyde_rhythm",
+      "optional": true
+    },
+    {
+      "path": "workspace_manager"
+    },
+    {
+      "path": "view_switcher"
+    },
+    {
+      "path": "view_editor"
+    },
+    {
+      "path": "markdown_container"
+    },
+    {
+      "path": "mcp_gateway"
+    },
+    {
+      "path": "acp"
+    },
+    {
+      "path": "command_templates"
+    },
+    {
+      "path": "clipboard_actions"
+    }
+  ]
+}

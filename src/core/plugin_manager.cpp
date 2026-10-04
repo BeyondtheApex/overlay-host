@@ -153,6 +153,7 @@ struct PluginManager::Instance {
     std::string id;
     std::string version;
     std::filesystem::path package_root;
+    PluginPolicy policy;
     std::filesystem::path data_root;
     std::filesystem::path cache_root;
     std::string package_root_string;
@@ -382,6 +383,7 @@ bool PluginManager::load(const std::filesystem::path& package_root,
         try {
             std::ifstream file(manifest);
             const json value = json::parse(file);
+            instance->policy = PluginPolicy::from_manifest(value);
             const std::filesystem::path relative_entry = value.at("entry").get<std::string>();
             if (relative_entry.empty() || relative_entry.is_absolute()) throw std::runtime_error("plugin entry must be package-relative");
             const auto root = std::filesystem::weakly_canonical(package_root);
@@ -608,6 +610,11 @@ std::vector<std::string> PluginManager::list() const {
     return result;
 }
 
+PluginPolicy PluginManager::policy(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = instances_.find(id);
+    return found == instances_.end() || !found->second ? PluginPolicy{} : found->second->policy;
+}
 std::vector<PluginManager::RuntimeInfo> PluginManager::runtime_info() const {
     std::lock_guard lock(mutex_);
     std::vector<RuntimeInfo> result;
@@ -642,14 +649,24 @@ ovl_result OVL_ABI_CALL PluginManager::register_command(
     ovl_command_handler_fn handler, void* plugin_state, ovl_plugin_registration* registration) {
     auto* instance = instance_from(api);
     if (!instance || !instance->callback_gate->is_accepting() || !description || !handler || !registration ||
-        description->size < sizeof(ovl_command_description) || description->version != OVL_ABI_VERSION) {
+        description->size < offsetof(ovl_command_description, flags) + sizeof(description->flags) || description->version != OVL_ABI_VERSION) {
         return result(OVL_INVALID_ARGUMENT, "invalid command registration");
     }
     const std::string name = to_string(description->name);
     std::lock_guard registration_lock(instance->registrations_mutex);
     if (!instance->callback_gate->is_accepting()) return result(OVL_BUSY, "plugin is stopping");
+    const auto input_schema = description->size >= offsetof(ovl_command_description, input_schema_json) + sizeof(description->input_schema_json)
+        ? to_string(description->input_schema_json) : std::string{};
+    const auto output_schema = description->size >= offsetof(ovl_command_description, output_schema_json) + sizeof(description->output_schema_json)
+        ? to_string(description->output_schema_json) : std::string{};
+    const auto purpose = description->size >= offsetof(ovl_command_description, purpose) + sizeof(description->purpose)
+        ? description->purpose : 0u;
+    const auto category = description->size >= offsetof(ovl_command_description, category) + sizeof(description->category)
+        ? to_string(description->category) : std::string{};
+    std::string registration_error;
     const auto command_id = instance->manager->commands_.register_command(
-        CommandDescription{name, to_string(description->summary), description->flags, instance->id},
+        CommandDescription{name, to_string(description->summary), description->flags, instance->id, category, {}, {}, input_schema, output_schema,
+            !(purpose & OVL_COMMAND_INTERNAL), !(purpose & OVL_COMMAND_NO_TOOL), instance->policy.input_method || (purpose & OVL_COMMAND_INPUT_METHOD) != 0},
         [handler, plugin_state, gate = instance->callback_gate](const std::string& arguments) {
             CallbackLease lease(gate);
             if (!lease) return CommandResult{OVL_BUSY, {}, "plugin is stopping"};
@@ -663,9 +680,9 @@ ovl_result OVL_ABI_CALL PluginManager::register_command(
             const uint32_t code = response.code == OVL_OK ? call_result.code : response.code;
             return CommandResult{code,
                 to_string(response.result_json), to_string(response.error_message.data ? response.error_message : call_result.message)};
-        }, std::hash<std::string>{}(instance->id));
+        }, std::hash<std::string>{}(instance->id), &registration_error);
     if (!command_id) {
-        return result(OVL_ALREADY_EXISTS, "command name is already registered");
+        return result(OVL_INVALID_ARGUMENT, registration_error.c_str());
     }
 
     auto* record = new CommandRegistrationRecord{};

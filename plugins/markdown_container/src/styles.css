@@ -24,3 +24,28 @@ img { display: block; max-width: 100%; height: auto; }
 .mermaid svg { max-width: 100%; height: auto; }
 .diagram-loading { min-height: 32px; }
 .diagram-error { color: #ffb4ab; white-space: pre-wrap; }
+.action-group { margin-top:18px;border-top:1px solid #364250;padding-top:8px; }
+.action-choices { display:flex;gap:8px 18px;flex-wrap:wrap; }
+.action-choices a[aria-disabled="true"] { pointer-events:none;opacity:.5; }
+.action-group form { display:flex;gap:8px;align-items:end;margin-top:12px;flex-wrap:wrap; }
+.action-group label { display:flex;flex-direction:column;flex:1;min-width:160px;gap:4px; }
+.action-group input { min-width:0;padding:8px;border:1px solid #556273;border-radius:5px;background:#1b232c;color:inherit; }
+button { cursor:pointer;font:inherit;border:1px solid #556273;border-radius:5px;padding:5px 10px;background:#202832;color:inherit; }
+.action-status,.delivery-status { color:#a8b7c8;font-size:13px; }
+.action-error { color:#ffb4ab; }
+.action-dialog { position:fixed;inset:12% 6%;overflow:auto;background:#11161c;border:1px solid #556273;padding:18px;border-radius:8px;box-shadow:0 8px 60px #000b;z-index:10; }
+.code-block { position:relative; }
+.code-block>button { position:absolute;right:7px;top:7px;font-size:12px; }
+.code-block pre { padding-top:38px; }
+/* Token colors retain the container's own spacing and dark background. */
+.hljs { color:#dce3eb; }
+.hljs-comment,.hljs-quote { color:#93a3b5;font-style:italic; }
+.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-doctag { color:#c9a1ff; }
+.hljs-string,.hljs-regexp,.hljs-addition,.hljs-template-tag { color:#a7d993; }
+.hljs-number,.hljs-symbol,.hljs-bullet,.hljs-variable,.hljs-template-variable { color:#f1bb87; }
+.hljs-title,.hljs-section,.hljs-selector-id,.hljs-selector-class { color:#84caff; }
+.hljs-type,.hljs-built_in,.hljs-class,.hljs-attr,.hljs-attribute { color:#f0d38c; }
+.hljs-meta,.hljs-tag,.hljs-name { color:#78d3c8; }
+.hljs-deletion { color:#ff9999; }
+.hljs-emphasis { font-style:italic; }
+.hljs-strong { font-weight:bold; }

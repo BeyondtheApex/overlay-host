@@ -45,7 +45,8 @@ void register_focus_commands(ControlPlane& control, InputCoordinator& input,
         return {OVL_OK, json{{"view", view_id}, {"page", view.at("page")},
                              {"output", view.at("output")}}.dump(), {}};
     };
-    control.commands().register_command({"overlay.focus.get", "Get the current focused View", 0},
+    control.commands().register_command({"overlay.focus.get", "Get the current focused View", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&input, target](const std::string&) {
             const auto snapshot = input.input_focus();
             if (!snapshot.active) return CommandResult{OVL_OK, "null", {}};
@@ -72,20 +73,24 @@ void register_focus_commands(ControlPlane& control, InputCoordinator& input,
             }
             return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
-    control.commands().register_command({"overlay.focus.set", "Focus a user-adjustable View", 0},
+    control.commands().register_command({"overlay.focus.set", "Focus a user-adjustable View", 0, {}, {}, {}, {},
+        R"({"type":"object","required":["view"],"properties":{"view":{"type":"integer","minimum":1,"description":"Live View ID returned by creation or runtime inventory."}},"additionalProperties":false})"},
         [set_focus](const std::string& args) {
             return set_focus(json::parse(args).at("view").get<ovl_id>());
         }, 0);
-    control.commands().register_command({"overlay.input.focus", "Set focus for a user-adjustable View (legacy alias)", 0},
+    control.commands().register_command({"overlay.input.focus", "Set focus for a user-adjustable View (legacy alias)", 0, {}, {}, {}, {},
+        R"({"type":"object","required":["view"],"properties":{"view":{"type":"integer","minimum":1,"description":"Live View ID returned by creation or runtime inventory."}},"additionalProperties":false})"},
         [set_focus](const std::string& args) {
             return set_focus(json::parse(args).at("view").get<ovl_id>());
         }, 0);
-    control.commands().register_command({"overlay.focus.clear", "Clear desktop Overlay focus", 0},
+    control.commands().register_command({"overlay.focus.clear", "Clear desktop Overlay focus", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&input](const std::string&) {
             input.clear_overlay();
             return CommandResult{OVL_OK, "null", {}};
         }, 0);
-    control.commands().register_command({"overlay.focus.cycle", "Cycle user-adjustable focused Views", 0},
+    control.commands().register_command({"overlay.focus.cycle", "Cycle user-adjustable focused Views", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"direction":{"type":"integer","enum":[-1,1],"description":"Cycle direction: 1 moves forward, -1 moves backward; defaults to 1."},"order":{"type":"array","items":{"anyOf":[{"type":"integer","minimum":1},{"type":"object","properties":{"tab":{"type":"integer","minimum":0,"description":"Browser tab ID in the current profile."},"owner":{"type":"string","description":"Exact owning plugin ID to match."},"url":{"type":"string","description":"Exact page URL to match."}},"additionalProperties":false,"anyOf":[{"required":["tab"]},{"required":["owner"]},{"required":["url"]}]}]},"description":"Preferred focus order using View IDs or exact tab/owner/url selectors; only matching focusable Views participate."}},"type":"object"})"},
         [&input, &control, inventory, set_focus](const std::string& args) {
             const auto request = json::parse(args);
             const int direction = request.value("direction", 1);

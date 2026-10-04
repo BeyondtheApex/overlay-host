@@ -56,10 +56,21 @@ typedef struct ovl_command_description {
     ovl_string name;
     ovl_string summary;
     uint32_t flags;
+    // JSON Schema Draft 7 contracts supplied by the command owner. Appended
+    // and optional for ABI compatibility; the host does not infer fields
+    // from command names. New commands should declare their input schema.
+    ovl_string input_schema_json;
+    ovl_string output_schema_json;
+    // Optional purpose bits (zero keeps legacy public user-command behavior).
+    uint32_t purpose;
+    ovl_string category;
 } ovl_command_description;
 
 // The command accepts one JSON boolean as its complete arguments value.
 #define OVL_COMMAND_ARGUMENT_BOOL 1u
+#define OVL_COMMAND_INTERNAL 1u
+#define OVL_COMMAND_NO_TOOL 2u
+#define OVL_COMMAND_INPUT_METHOD 4u
 
 typedef struct ovl_command_request {
     uint32_t size;

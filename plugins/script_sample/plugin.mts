@@ -3,5 +3,5 @@ export async function activate(overlay: any) {
   overlay.commands.register('script.sample.status', 'Return JS/TS script plugin status', () => ({
     plugin: 'script-sample',
     hostReady: Boolean(status.ok),
-  }));
+  }), {inputSchema:{type:'object',additionalProperties:false}});
 }

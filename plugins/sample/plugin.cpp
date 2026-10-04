@@ -61,10 +61,13 @@ extern "C" OVL_ABI_EXPORT ovl_result OVL_ABI_CALL overlay_plugin_entry(
 
     static constexpr char name[] = "sample.status";
     static constexpr char summary[] = "Return sample plugin status";
+    static constexpr char input_schema[] = R"({"type":"object","properties":{},"additionalProperties":false})";
+    static constexpr char output_schema[] = R"({"type":"object","required":["plugin","status"],"properties":{"plugin":{"const":"sample","description":"Sample plugin identity."},"status":{"const":"ready","description":"Plugin initialized and command available."}},"additionalProperties":false})";
     ovl_command_description description{
         sizeof(ovl_command_description), OVL_ABI_VERSION,
         {name, static_cast<uint32_t>(std::strlen(name))},
-        {summary, static_cast<uint32_t>(std::strlen(summary))}, 0};
+        {summary, static_cast<uint32_t>(std::strlen(summary))}, 0,
+        {input_schema, sizeof(input_schema) - 1}, {output_schema, sizeof(output_schema) - 1}};
     ovl_plugin_registration registration = nullptr;
     const ovl_result result = context->host->register_command(
         context->host, &description, &command, nullptr, &registration);

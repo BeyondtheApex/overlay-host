@@ -1,5 +1,7 @@
 #include <overlay/clipboard_history.h>
+#include <overlay/clipboard_content.h>
 #include <overlay/command_registry.h>
+#include <overlay/shared_buffer_manager.h>
 
 #include <windows.h>
 #include <sqlite3.h>
@@ -305,34 +307,76 @@ json ClipboardHistory::list(uint32_t limit) const {
 }
 
 void ClipboardHistory::register_commands(CommandRegistry& commands) {
-    commands.register_command({"overlay.clipboard.list", "List clipboard history", 0}, [this](const std::string& args) {
+    commands.register_command({"overlay.clipboard.export", "Export actual clipboard-history content as bounded shared-buffer attachments; the receiver releases transferred buffers", 0, {}, {}, {}, {},
+        R"({"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"History item ID; omitted selects the newest retained item."},"maxImageDimension":{"type":"integer","minimum":256,"maximum":4096,"description":"Maximum image edge in pixels, default 2048."}},"additionalProperties":false})",
+        R"({"type":"object","properties":{"attachments":{"type":"array","description":"Typed attachments containing buffer references, never preview placeholders.","items":{"type":"object","properties":{"kind":{"type":"string","description":"text or image content kind."},"name":{"type":"string","description":"Attachment display name."},"mimeType":{"type":"string","description":"Decoded content MIME type."},"bufferId":{"type":"integer","description":"Shared buffer ID; valid until consumed or explicitly released."},"consumeBuffer":{"type":"boolean","description":"Receiver should release the buffer after copying it."},"asPrompt":{"type":"boolean","description":"Text is ordinary prompt content rather than an embedded resource."}},"required":["kind","name","mimeType","bufferId","consumeBuffer"],"additionalProperties":false}},"metadata":{"type":"object","description":"Clipboard extraction metadata and warnings.","additionalProperties":true}},"required":["attachments","metadata"],"additionalProperties":false})"}, [this](const std::string& args) {
+        if (!buffers_) return CommandResult{OVL_INTERNAL_ERROR, {}, "shared buffers unavailable"};
+        const auto input = json::parse(args);
+        int64_t id = input.value("id", int64_t{0});
+        if (!id) { const auto recent = list(1); if (recent["items"].empty()) return CommandResult{OVL_NOT_FOUND, {}, "clipboard history is empty"}; id = std::stoll(recent["items"][0]["id"].get<std::string>()); }
+        const auto item = read_content(id, input.value("maxImageDimension", 2048u));
+        if (item.is_null()) return CommandResult{OVL_NOT_FOUND, {}, "clipboard item was not found"};
+        json attachments = json::array(); std::vector<uint64_t> allocated;
+        try {
+            for (const auto& block : item.at("content")) {
+                const auto kind = block.at("type").get<std::string>();
+                std::string bytes, mime = kind == "text" ? "text/plain;charset=utf-8" : block.at("mimeType").get<std::string>();
+                if (kind == "text") bytes = block.at("text").get<std::string>();
+                else if (!decode(block.at("data").get<std::string>(), bytes)) throw std::runtime_error("invalid decoded clipboard image");
+                std::string error;
+                const auto buffer = buffers_->create("clipboard-export", mime, std::vector<uint8_t>(bytes.begin(), bytes.end()), &error);
+                if (!buffer) throw std::runtime_error(error);
+                allocated.push_back(buffer->id);
+                json a{{"kind",kind},{"name","clipboard-"+std::to_string(id)+(kind=="image"?".png":".txt")},{"mimeType",mime},{"bufferId",buffer->id},{"consumeBuffer",true}};
+                if (kind == "text") a["asPrompt"] = true;
+                attachments.push_back(std::move(a));
+            }
+            if (attachments.empty()) throw std::runtime_error("clipboard item has no supported text or image content");
+            return CommandResult{OVL_OK, json{{"attachments",attachments},{"metadata",item.at("metadata")}}.dump(), {}};
+        } catch (const std::exception& e) { for (auto buffer : allocated) buffers_->release(buffer); return CommandResult{OVL_INVALID_ARGUMENT, {}, e.what()}; }
+    }, 0);
+    commands.register_command({"overlay.clipboard.list", "List clipboard history, newest first; textData is a 2000-character preview or a placeholder. Use overlay.clipboard.read for full text and actual image content.", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"limit":{"type":"integer","description":"Maximum number of entries to return."}},"type":"object"})"}, [this](const std::string& args) {
         const auto value = json::parse(args);
         return CommandResult{OVL_OK, list(value.value("limit", 100u)).dump(), {}};
     }, 0);
-    commands.register_command({"overlay.clipboard.get", "Read all original formats in a clipboard item", 0}, [this](const std::string& args) {
+    commands.register_command({"overlay.clipboard.read", "Read a clipboard history item as full text and actual PNG image content for multimodal tools. Does not change the system clipboard.", 0, {}, {}, {}, {},
+        R"({"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"Clipboard history ID from overlay.clipboard.list (convert the listed string ID to an integer)."},"maxImageDimension":{"type":"integer","minimum":256,"maximum":4096,"description":"Maximum encoded image edge in pixels; defaults to 2048. Aspect ratio is preserved and metadata reports resizing."}},"required":["id"],"additionalProperties":false})",
+        R"({"type":"object","x-overlay-content":true,"properties":{"content":{"type":"array","description":"Decoded content blocks; image data is base64 PNG, not text or a placeholder.","items":{"oneOf":[{"type":"object","properties":{"type":{"const":"text","description":"Full decoded text or a stated extraction warning."},"text":{"type":"string","description":"UTF-8 text, capped at one million UTF-16 code units with an explicit warning."}},"required":["type","text"],"additionalProperties":false},{"type":"object","properties":{"type":{"const":"image","description":"Actual image content for a multimodal model."},"mimeType":{"const":"image/png","description":"Normalized image media type."},"data":{"type":"string","description":"Base64 encoded PNG bytes, up to 8 MiB decoded."}},"required":["type","mimeType","data"],"additionalProperties":false}]}},"metadata":{"type":"object","description":"Bounded metadata returned separately from binary content.","properties":{"id":{"type":"string","description":"Clipboard history ID."},"timeCopied":{"type":"integer","description":"Capture time as Unix milliseconds."},"displayFormat":{"type":"string","description":"Original display category (text, png or file)."},"hasText":{"type":"boolean","description":"A nonempty text content block was extracted."},"hasImage":{"type":"boolean","description":"An actual image content block was decoded."},"width":{"type":"integer","minimum":0,"description":"Encoded image width in pixels, or zero."},"height":{"type":"integer","minimum":0,"description":"Encoded image height in pixels, or zero."},"resized":{"type":"boolean","description":"Whether the image was downscaled."},"warnings":{"type":"array","description":"Explicit truncation, unsupported-format or decoding warnings.","items":{"type":"string"}}},"required":["id","timeCopied","displayFormat","hasText","hasImage","width","height","resized","warnings"],"additionalProperties":false}},"required":["content","metadata"],"additionalProperties":false})"}, [this](const std::string& args) {
+        const auto value = json::parse(args);
+        const auto item = read_content(value.at("id").get<int64_t>(), value.value("maxImageDimension", 2048u));
+        return item.is_null() ? CommandResult{OVL_NOT_FOUND, {}, "clipboard item was not found"}
+            : CommandResult{OVL_OK, item.dump(), {}};
+    }, 0);
+    commands.register_command({"overlay.clipboard.get", "Read all original formats in a clipboard item", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"integer","description":"Identifier of the clipboard history item to address."}},"required":["id"],"type":"object"})"}, [this](const std::string& args) {
         const auto value = json::parse(args);
         const auto item = get(value.at("id").get<int64_t>());
         return item.is_null() ? CommandResult{OVL_NOT_FOUND, {}, "clipboard item was not found"}
             : CommandResult{OVL_OK, item.dump(), {}};
     }, 0);
-    commands.register_command({"overlay.clipboard.restore", "Restore a clipboard item to Windows", 0}, [this](const std::string& args) {
+    commands.register_command({"overlay.clipboard.restore", "Restore a clipboard item to Windows", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"integer","description":"Identifier of the clipboard history item to address."}},"required":["id"],"type":"object"})"}, [this](const std::string& args) {
         const auto value = json::parse(args);
         std::string error;
         const bool ok = restore(value.at("id").get<int64_t>(), &error);
         return CommandResult{static_cast<uint32_t>(ok ? OVL_OK : OVL_NOT_FOUND), ok ? "true" : "", std::move(error)};
     }, 0);
-    commands.register_command({"overlay.clipboard.delete", "Delete a clipboard item", 0}, [this](const std::string& args) {
+    commands.register_command({"overlay.clipboard.delete", "Delete a clipboard item", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"integer","description":"Identifier of the clipboard history item to address."}},"required":["id"],"type":"object"})"}, [this](const std::string& args) {
         const auto value = json::parse(args);
         std::string error;
         const bool ok = remove(value.at("id").get<int64_t>(), &error);
         return CommandResult{static_cast<uint32_t>(ok ? OVL_OK : OVL_NOT_FOUND), ok ? "true" : "", std::move(error)};
     }, 0);
-    commands.register_command({"overlay.clipboard.clear", "Clear clipboard history", 0}, [this](const std::string&) {
+    commands.register_command({"overlay.clipboard.clear", "Clear clipboard history", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"}, [this](const std::string&) {
         std::string error;
         const bool ok = clear(&error);
         return CommandResult{static_cast<uint32_t>(ok ? OVL_OK : OVL_INTERNAL_ERROR), ok ? "true" : "", std::move(error)};
     }, 0);
-    commands.register_command({"overlay.clipboard.format.put", "Add or replace a clipboard format using base64 data", 0}, [this](const std::string& args) {
+    commands.register_command({"overlay.clipboard.format.put", "Add or replace a clipboard format using base64 data", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"data":{"type":"string","description":"Clipboard format data encoded according to kind."},"format":{"type":"integer","description":"Clipboard format identifier to modify or remove."},"id":{"type":"integer","description":"Identifier of the clipboard history item to address."},"kind":{"type":"string","description":"Kind of resource to create."},"name":{"type":"string","description":"Display label for the shortcut."}},"required":["id","format","kind","data"],"type":"object"})"}, [this](const std::string& args) {
         const auto value = json::parse(args);
         std::string error;
         const bool ok = put_format(value.at("id").get<int64_t>(), value.at("format").get<uint32_t>(),
@@ -340,12 +384,74 @@ void ClipboardHistory::register_commands(CommandRegistry& commands) {
             value.at("data").get<std::string>(), &error);
         return CommandResult{static_cast<uint32_t>(ok ? OVL_OK : OVL_INVALID_ARGUMENT), ok ? "true" : "", std::move(error)};
     }, 0);
-    commands.register_command({"overlay.clipboard.format.delete", "Remove one clipboard format", 0}, [this](const std::string& args) {
+    commands.register_command({"overlay.clipboard.format.delete", "Remove one clipboard format", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"format":{"type":"integer","description":"Clipboard format identifier to modify or remove."},"id":{"type":"integer","description":"Identifier of the clipboard history item to address."}},"required":["id","format"],"type":"object"})"}, [this](const std::string& args) {
         const auto value = json::parse(args);
         std::string error;
         const bool ok = remove_format(value.at("id").get<int64_t>(), value.at("format").get<uint32_t>(), &error);
         return CommandResult{static_cast<uint32_t>(ok ? OVL_OK : OVL_INVALID_ARGUMENT), ok ? "true" : "", std::move(error)};
     }, 0);
+}
+
+json ClipboardHistory::read_content(int64_t id, uint32_t max_image_dimension) const {
+    std::vector<FormatData> formats;
+    json metadata;
+    {
+        std::lock_guard lock(mutex_);
+        SqliteStatement item(db_.get(), "SELECT id,copied_at,display_format FROM clipboard_items WHERE id=?");
+        if (!item.valid()) return nullptr;
+        sqlite3_bind_int64(item.get(), 1, id);
+        if (sqlite3_step(item.get()) != SQLITE_ROW) return nullptr;
+        metadata = {{"id", std::to_string(id)}, {"timeCopied", sqlite3_column_int64(item.get(), 1)},
+            {"displayFormat", reinterpret_cast<const char*>(sqlite3_column_text(item.get(), 2))},
+            {"hasText", false}, {"hasImage", false}, {"width", 0}, {"height", 0}, {"resized", false}, {"warnings", json::array()}};
+        SqliteStatement query(db_.get(), "SELECT format,name,kind,data FROM clipboard_formats WHERE item_id=? ORDER BY CASE WHEN name='PNG' THEN 0 WHEN format=17 THEN 1 WHEN format=8 THEN 2 ELSE 3 END");
+        if (!query.valid()) return nullptr;
+        sqlite3_bind_int64(query.get(), 1, id);
+        size_t total = 0;
+        while (sqlite3_step(query.get()) == SQLITE_ROW) {
+            const UINT format = sqlite3_column_int(query.get(), 0);
+            const std::string name = reinterpret_cast<const char*>(sqlite3_column_text(query.get(), 1));
+            if (format != CF_UNICODETEXT && format != CF_DIB && format != CF_DIBV5 && format != CF_BITMAP && name != "PNG" && name != "image/png" && name != "JFIF") continue;
+            const size_t size = sqlite3_column_bytes(query.get(), 3);
+            if (size > 64u * 1024 * 1024 || total + size > 128u * 1024 * 1024) {
+                metadata["warnings"].push_back("Clipboard format exceeds the bounded media read limit"); continue;
+            }
+            const auto* data = static_cast<const char*>(sqlite3_column_blob(query.get(), 3));
+            if (!data || !size) continue;
+            total += size;
+            formats.push_back({format, name, reinterpret_cast<const char*>(sqlite3_column_text(query.get(), 2)), std::string(data, size)});
+        }
+    }
+    json content = json::array();
+    for (const auto& format : formats) {
+        if (format.format == CF_UNICODETEXT) {
+            if (format.data.size() % sizeof(wchar_t)) { metadata["warnings"].push_back("Invalid UTF-16 clipboard text"); continue; }
+            std::wstring wide(format.data.size() / sizeof(wchar_t), L'\0');
+            std::memcpy(wide.data(), format.data.data(), format.data.size());
+            const size_t end = wide.find(L'\0');
+            if (end != std::wstring::npos) wide.resize(end);
+            if (wide.size() > 1000000) {
+                wide.resize(1000000);
+                if (wide.back() >= 0xd800 && wide.back() <= 0xdbff) wide.pop_back();
+                metadata["warnings"].push_back("Text truncated to one million UTF-16 code units");
+            }
+            if (!wide.empty()) { content.push_back({{"type", "text"}, {"text", utf8(wide.data(), static_cast<int>(wide.size()))}}); metadata["hasText"] = true; }
+        } else if (!metadata["hasImage"].get<bool>()) {
+            std::string png, error;
+            uint32_t width{}, height{}; bool resized{};
+            if (clipboard_image_png(format.data, format.format == CF_DIB || format.format == CF_DIBV5 || format.kind == "bitmap",
+                    max_image_dimension, png, width, height, resized, error)) {
+                content.push_back({{"type", "image"}, {"mimeType", "image/png"}, {"data", encode(png.data(), png.size())}});
+                metadata["hasImage"] = true; metadata["width"] = width; metadata["height"] = height; metadata["resized"] = resized;
+            } else metadata["warnings"].push_back(error);
+        }
+    }
+    if (content.empty()) {
+        metadata["warnings"].push_back("No supported text or image content was extracted; do not infer image contents from the list placeholder");
+        content.push_back({{"type", "text"}, {"text", "This clipboard item has no readable text or supported image. See metadata warnings."}});
+    }
+    return {{"content", std::move(content)}, {"metadata", std::move(metadata)}};
 }
 
 json ClipboardHistory::get(int64_t id) const {

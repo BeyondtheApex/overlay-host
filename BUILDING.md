@@ -56,6 +56,29 @@ local site data is available after building the Debug host (tested with Node.js
 node G:\ai\tests\profile_runtime_test.mjs G:\ai\build\overlay_host.exe
 ```
 
+Startup/Agent regressions use the actual rebuilt executable (building only core
+tests is insufficient):
+
+```bat
+cmake --build G:\ai\build --target overlay_host overlay_cef_lifecycle_tests overlay_core_tests overlay_agent_host_fixture --parallel 4
+G:\ai\build\overlay_cef_lifecycle_tests.exe
+node G:\ai\tests\acp_runtime_test.mjs G:\ai\build\overlay_host.exe
+```
+
+The ACP test uses a local protocol fixture: no installed Agent, login, or
+manually started service is needed. It checks automatic process launch, the
+real CEF page/settings, streamed Markdown, restart/session recovery, early
+shutdown during plugin loading, bridge error responses, and independent MCP
+clients with selected typed tools. It retains synthetic data/logs/screenshots.
+The CEF test covers browser creation canceled before the first message pump and
+shutdown with pending creates. The bridge and host must share the MSVC exception
+ABI (`_HAS_EXCEPTIONS=1`); CEF wrapper defaults must not leak into host code.
+
+Configure `-DOVERLAY_TEST_REAL_HOST=ON` to include these and the existing desktop
+runtime scenarios in CTest. They run serially and need ports 43127/9222 free.
+Physical mouse/keyboard and desktop pixel tests additionally require an
+unobstructed interactive desktop; don't interact with other windows during them.
+
 It requires ports 43127 and 9222 to be free, starts/stops its own host, and
 retains its isolated temporary root for inspection. It covers Profile and
 manager isolation, scene placement/pinning across restarts, independent View
@@ -96,3 +119,28 @@ native plugin ABI. Nodes support named parent/child relationships, reparenting,
 recursive visibility and destruction, matrix or TRS transforms, and stable
 ordering. Views support independent visibility, opacity, interaction and
 surface binding. Picking uses the same camera and world transforms as render.
+
+Command contracts belong to the code registering each command. Host modules
+set `CommandDescription::input_schema_json` alongside their handlers; native
+plugins set `ovl_command_description::input_schema_json`; script plugins pass
+`{inputSchema: ...}` to `overlay.commands.register`. Schemas use JSON Schema
+Draft 7. New non-IME commands must provide an explicit input schema, including
+an object with `additionalProperties: false` for commands without arguments.
+Share reusable schema fragments within the owning module or plugin rather
+than introducing a host lookup table keyed by command names.
+
+The generic registry validates the supplied contracts and publishes them in
+`overlay.commands.list`/`describe`. MCP reads these definitions and adapts
+their transport shape; it has no separate business schema catalog. Legacy
+plugins without schemas retain generic ABI compatibility (`boolean` for the
+boolean argument flag, otherwise unconstrained `{}`). This fallback is not
+field-level schema coverage. Core tests verify registration/reload ownership;
+the real-host ACP test verifies every loaded non-IME command has an explicit
+contract, checks rejected arguments, and repeats the audit after restart.
+
+See [plugin-command-contracts.md](docs/plugin-command-contracts.md) for purpose
+metadata, registration acknowledgements, runtime policies, bundled-package
+restore, scoped dispatch, and the exact input/output coverage boundary.
+`tests/plugin_boundary_runtime_test.mjs` additionally checks the expected
+registration set, malformed IPC quarantine, reentrant script calls, failure
+restart, dependency handling and persisted bundled disable/removal.

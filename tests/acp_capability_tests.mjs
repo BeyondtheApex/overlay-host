@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {activate} from '../plugins/acp/plugin.mjs';
+import {SessionStore} from '../plugins/acp/store.mjs';
+import {configureProvider,providerSettings} from '../plugins/acp/provider.mjs';
+const root=await mkdtemp(join(tmpdir(),'acp-capabilities-')),commands=new Map(),schemas=new Map(),record=join(root,'requests.jsonl');
+const overlay={commands:{register(name,summary,handler,schema){commands.set(name,handler);schemas.set(name,schema);}},host:{async call(name,args){
+  if(name==='overlay.profile.list')return {databasePath:join(root,'profile.db')};
+  if(name==='overlay.plugin.settings.register')return {};
+  if(name==='mcp.gateway.server.config')return {name:'overlay',command:'node',args:args.tools,env:[]};
+  if(name==='overlay.commands.list')return [{name:'view.move',summary:'Move',inputSchema:{type:'object'}},{name:'ime',inputSchema:{type:'object'},inputMethod:true},{name:'secret',inputSchema:{type:'object'},toolVisible:false}];
+  throw new Error(name);
+}}};
+const call=(name,args={})=>commands.get(name)(args),state=()=>call('acp.session.list');
+async function until(fn){for(let i=0;i<500;i++){const result=await fn();if(result)return result;await new Promise(resolve=>setTimeout(resolve,10));}throw new Error('Timed out');}
+let stop=await activate(overlay);
+try{
+  await call('acp.config.set',{command:process.execPath,args:[resolve('tests/fake_acp_agent.mjs')],cwd:root,env:{FAKE_FEATURES:'1',FAKE_RECORD:record}});
+  const s=call('acp.session.create',{cwd:root,additionalDirectories:[tmpdir()],tools:['view.move']});
+  assert.equal(call('acp.session.connect',{sessionId:s.sessionId}).status,'accepted');
+  await until(()=>state().session.connection==='ready' && !state().session.busy);
+  assert.equal(state().session.configOptions.length,3);assert.equal(state().session.availableCommands[0].name,'help','notifications arriving before session/new response are retained');
+  await assert.rejects(call('acp.session.option.set',{configId:'model',value:'invented'}),/选项/);
+  await call('acp.session.option.set',{configId:'model',value:'b'});
+  assert.equal(state().session.configOptions.find(x=>x.id==='reasoning').currentValue,'low','replace complete option list after dependent change');
+  await call('acp.session.option.set',{configId:'fast',value:true});assert.equal(state().session.configOptions[2].currentValue,true);
+  await assert.rejects(call('acp.session.option.set',{configId:'fast',value:'true'}),/布尔/);
+  assert.deepEqual((await call('acp.tools.catalog')).tools.map(x=>x.name),['view.move']);
+  call('acp.prompt',{text:'features'});await until(()=>call('acp.turn.status').turn.status==='completed');
+  assert.equal(state().session.plan[0].status,'in_progress');assert.equal(state().session.usage.used,100);assert.equal(state().session.title,'Agent title');
+  const tool=call('acp.session.history').messages.find(x=>x.role==='tool');
+  assert(!('output' in tool));assert(!('tool' in tool));assert.equal(tool.toolSummary.status,'completed');
+  const detail=call('acp.message.details',{messageId:tool.id});assert.equal(detail.output,'first\nsecond\n');assert.equal(detail.tool._meta.terminal_exit.exit_code,0);assert(detail.tool._meta.terminal_info);
+  assert.equal(call('acp.message.details',{messageId:tool.id,limit:5}).output,'cond\n');
+  call('acp.session.configure',{title:'User title'});call('acp.prompt',{text:'features'});await until(()=>call('acp.turn.status').turn.status==='completed');assert.equal(state().session.title,'User title');
+  assert.throws(()=>call('acp.session.configure',{cwd:tmpdir()}),/主工作目录/);
+  const providers=await call('acp.agent.providers.list');assert.equal(providers.providers[0].providerId,'test');
+  await assert.rejects(call('acp.agent.providers.set',{providerId:'test',apiType:'made-up',baseUrl:'https://example.test'}),/协议/);
+  await call('acp.agent.providers.set',{providerId:'test',apiType:'openai',baseUrl:'https://example.test'});
+  await call('acp.agent.providers.disable',{providerId:'test'});
+  await assert.rejects(call('acp.agent.authenticate',{methodId:'terminal'}),/登录/);
+  await call('acp.agent.authenticate',{methodId:'login'});await call('acp.agent.logout');
+  call('acp.prompt',{text:'hang'});await new Promise(resolve=>setTimeout(resolve,50));await call('acp.session.steer',{text:'new instruction'});call('acp.session.cancel');await until(()=>call('acp.turn.status').turn.status==='cancelled');
+  const fork=await call('acp.session.fork');assert.notEqual(fork.sessionId,s.sessionId);assert.equal(state().session.agentSessionId,'fork');assert(call('acp.session.history').messages.length>0);
+  call('acp.session.current.set',{sessionId:s.sessionId});
+  await call('acp.session.disconnect');call('acp.session.connect');await until(()=>state().session.connection==='ready' && !state().session.busy);
+  assert(!call('acp.session.history').messages.some(m=>m.content==='remote history'),'normal reload does not duplicate replay');
+  const listed=await call('acp.remote.list');assert.equal(listed.nextCursor,'next');
+  const imported=call('acp.remote.open',listed.sessions[0]?{agentSessionId:'imported',cwd:root,title:'Import'}:{});call('acp.session.connect');await until(()=>state().session.connection==='ready' && !state().session.busy);assert.equal(call('acp.session.history').messages[0].content,'remote history');
+  call('acp.prompt',{text:'image',attachments:[{kind:'image',name:'x.png',mimeType:'image/png',data:'eA=='}]});await until(()=>call('acp.turn.status').turn.status==='completed');
+  call('acp.prompt',{attachments:[{kind:'image',name:'only.png',mimeType:'image/png',data:'eA=='}]});await until(()=>call('acp.turn.status').turn.status==='completed');
+  call('acp.prompt',{text:'audio',attachments:[{kind:'audio',name:'x.wav',mimeType:'audio/wav',data:'eA=='}]});await until(()=>call('acp.turn.status').turn.status==='error');assert.match(call('acp.turn.status').turn.error,/附件/);
+  await call('acp.session.delete',{sessionId:imported.sessionId,remote:true});
+  await stop();stop=await activate(overlay);call('acp.session.current.set',{sessionId:s.sessionId});
+  assert.equal(call('acp.message.details',{messageId:tool.id}).output,'first\nsecond\n','output and final metadata survive restart');
+  const requests=(await readFile(record,'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(requests.find(x=>x.method==='initialize').params.clientCapabilities.session.configOptions.boolean,{});
+  assert.deepEqual(requests.find(x=>x.method==='session/new').params.additionalDirectories,[tmpdir()]);
+  assert(requests.some(x=>x.method==='session/set_config_option' && x.params.type==='boolean'));
+  assert(requests.some(x=>x.method==='session/prompt' && x.params.prompt[1]?.type==='image'));
+  assert(requests.some(x=>x.method==='session/prompt' && x.params.prompt.length===1 && x.params.prompt[0].type==='image'),'image-only prompt must not invent a caller instruction');
+  assert(requests.some(x=>x.method==='session/delete'));
+  await call('acp.config.set',{env:{FAKE_FEATURES:'1',FAKE_LEGACY:'1'}});call('acp.session.create');call('acp.session.connect');await until(()=>state().session.connection==='ready' && !state().session.busy);
+  await call('acp.session.option.set',{configId:'legacy:mode',value:'full'});assert.equal(state().session.modes.currentModeId,'full');
+  await call('acp.session.option.set',{configId:'legacy:model',value:'b'});assert.equal(state().session.models.currentModelId,'b');
+  await call('acp.config.set',{env:{FAKE_FEATURES:'1',FAKE_NO_ROOTS:'1'}});call('acp.session.create',{additionalDirectories:[tmpdir()]});call('acp.session.connect');await until(()=>!state().session.busy);assert.match(state().session.connectionError,/additionalDirectories/);
+  // Persistence must not skip tool metadata changes when visible text is equal.
+  const store=new SessionStore(join(root,'store'));await store.load();const message={id:'tool',role:'tool',content:'unchanged',revision:1,tool:{rawOutput:'first'},output:'a'};const sessions=new Map([['s',{id:'s',messages:[message]}]]);await store.save(sessions,'s');message.revision++;message.tool.rawOutput='second';message.output+='b';await store.save(sessions,'s');const loaded=await new SessionStore(join(root,'store')).load();assert.equal(loaded.sessions[0].messages[0].tool.rawOutput,'second');assert.equal(loaded.sessions[0].messages[0].output,'ab');
+  const providerConfig={command:'node',args:['codex-acp/dist/index.js'],env:{CODEX_HOME:root,CODEX_CONFIG:'{"keep":123}',SECRET:'unchanged'}};
+  const changed=configureProvider(providerConfig,{webSearch:'live',initialMode:'workspace-write'});assert.equal(JSON.parse(changed.env.CODEX_CONFIG).keep,123);assert.equal(changed.env.SECRET,'unchanged');assert.equal((await providerSettings(changed)).webSearch,'live');
+  for(const [name,schema] of schemas){assert(schema.outputSchema,`${name} output schema`);const visit=value=>{if(!value || typeof value!=='object')return;for(const [key,field] of Object.entries(value.properties ?? {}))assert(field.description,`${name}.${key} description`);for(const child of Object.values(value))if(child && typeof child==='object')visit(child);};visit(schema.inputSchema);}
+  console.log(`ACP capability tests passed: dynamic/grouped/boolean options, legacy fallback, roots, rich tools, restart, remote sessions, media, providers, auth, steering, ${schemas.size} documented contracts.`);
+}finally{await stop();await rm(root,{recursive:true,force:true,maxRetries:15,retryDelay:100});}

@@ -1,11 +1,15 @@
 #pragma once
 
 #include <overlay/abi.h>
+#include <overlay/command_scope.h>
 
 #include <functional>
+#include <memory>
 #include <shared_mutex>
 #include <string>
 #include <vector>
+
+namespace nlohmann::json_schema { class json_validator; }
 
 namespace overlay {
 
@@ -23,7 +27,11 @@ struct CommandDescription {
     std::string category;
     std::string parameters;
     std::string returns;
+    std::string input_schema_json;
+    std::string output_schema_json;
     bool user_action{true};
+    bool tool_visible{true};
+    bool input_method{};
 };
 
 using CommandHandler = std::function<CommandResult(const std::string& arguments_json)>;
@@ -32,9 +40,10 @@ class CommandRegistry final {
 public:
     using RegistrationId = uint64_t;
 
-    RegistrationId register_command(CommandDescription description, CommandHandler handler, ovl_id owner);
+    RegistrationId register_command(CommandDescription description, CommandHandler handler, ovl_id owner,
+                                    std::string* error = nullptr);
     bool unregister(RegistrationId registration);
-    CommandResult execute(const std::string& name, const std::string& arguments_json) const;
+    CommandResult execute(const std::string& name, const std::string& arguments_json, bool check_scope = true) const;
     std::vector<CommandDescription> list() const;
     bool contains(const std::string& name) const;
     uint64_t generation() const;
@@ -45,6 +54,8 @@ private:
         CommandDescription description;
         CommandHandler handler;
         ovl_id owner{};
+        std::shared_ptr<nlohmann::json_schema::json_validator> input_validator;
+        std::shared_ptr<nlohmann::json_schema::json_validator> output_validator;
     };
 
     mutable std::shared_mutex mutex_;

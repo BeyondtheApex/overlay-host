@@ -5,7 +5,8 @@
 namespace overlay {
 void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, InputCoordinator& input_coordinator, DesktopInputBridge& desktop_input, platform::OverlayWindow& window, platform::KeyboardCaptureHook& keyboard_capture, bool& desktop_enabled, NativeOutputManager& native_outputs) {
     control_plane.commands().register_command(
-        {"overlay.input.pointer", "Query pointer Output coordinates and direct scene hit; optionally exclude Views", 0},
+        {"overlay.input.pointer", "Query pointer Output coordinates and direct scene hit; optionally exclude Views", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"exclude":{"type":"array","items":{"type":"integer","minimum":1},"description":"View IDs to exclude from scene hit testing."}},"type":"object"})"},
         [&](const std::string& arguments) {
             using nlohmann::json;
             POINT point{};
@@ -52,12 +53,14 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
             return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.enabled.get", "Return desktop Overlay enabled state", 0},
+        {"overlay.enabled.get", "Return desktop Overlay enabled state", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&desktop_enabled](const std::string&) {
             return overlay::CommandResult{OVL_OK, nlohmann::json(desktop_enabled).dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.enabled.set", "Enable or disable the desktop Overlay", OVL_COMMAND_ARGUMENT_BOOL},
+        {"overlay.enabled.set", "Enable or disable the desktop Overlay", OVL_COMMAND_ARGUMENT_BOOL, {}, {}, {}, {},
+            R"({"type":"boolean"})"},
         [&desktop_enabled, &window, &desktop_input, &input_coordinator, &keyboard_capture,
          &control_plane](const std::string& arguments) {
             const bool enabled = nlohmann::json::parse(arguments).get<bool>();
@@ -80,14 +83,16 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
     overlay::register_host_hotkey_defaults(control_plane);
 
     control_plane.commands().register_command(
-        {"overlay.input.shared.set", "Set simultaneous overlay and foreground-app keyboard input", OVL_COMMAND_ARGUMENT_BOOL},
+        {"overlay.input.shared.set", "Set simultaneous overlay and foreground-app keyboard input", OVL_COMMAND_ARGUMENT_BOOL, {}, {}, {}, {},
+            R"({"type":"boolean"})"},
         [&input_coordinator](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             input_coordinator.set_shared_input(value.get<bool>());
             return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.input.shared.get", "Return simultaneous keyboard input state", 0},
+        {"overlay.input.shared.get", "Return simultaneous keyboard input state", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&input_coordinator](const std::string&) {
             return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
         }, 0);
@@ -99,7 +104,8 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
         return target->page;
     };
     control_plane.commands().register_command(
-        {"overlay.text.insert", "Insert text into the focused Overlay text field", 0},
+        {"overlay.text.insert", "Insert text into the focused Overlay text field", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"text":{"type":"string","description":"Plain text to submit; the caller controls the prompt contents."}},"required":["text"],"type":"object"})"},
         [&cef, text_target](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             if (!value.is_object() || !value.contains("text") || !value.at("text").is_string() ||
@@ -113,7 +119,8 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
                 nlohmann::json{{"page", *page}, {"phase", "accepted"}}.dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.text.paste", "Paste clipboard content into the focused Overlay text field", 0},
+        {"overlay.text.paste", "Paste clipboard content into the focused Overlay text field", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&cef, text_target](const std::string&) {
             const auto page = text_target();
             if (!page) return overlay::CommandResult{OVL_NOT_FOUND, {}, "no focused Overlay text field"};

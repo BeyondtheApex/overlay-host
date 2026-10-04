@@ -1,0 +1,11 @@
+{
+  "id": "acp",
+  "version": "0.1.0",
+  "kind": "script",
+  "entry": "plugin.mjs",
+  "backgroundService": true,
+  "optionalDependencies": [
+    "mcp-gateway",
+    "command-templates"
+  ]
+}

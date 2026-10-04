@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {activate as activateAcp} from '../plugins/acp/plugin.mjs';
+import {activate as activateTemplates} from '../plugins/command_templates/plugin.mjs';
+import {materializeAttachments} from '../plugins/acp/workflow.mjs';
+import {bindTool,toolDescription} from '../plugins/mcp_gateway/tools.mjs';
+import {validateForm} from '../plugins/command_templates/contracts.mjs';
+const root=await mkdtemp(join(tmpdir(),'overlay-delivery-'));
+const commands=new Map(),contracts=new Map(),delivered=[];let activeScope=null,askQuestion=false,failDelivery=false;
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+async function until(fn){for(let i=0;i<500;i++){const r=await fn();if(r)return r;await delay(10);}throw Error('timeout');}
+const resolve=(v,inputs,results={})=>{
+  if(Array.isArray(v))return v.map(x=>resolve(x,inputs,results));
+  if(v&&typeof v==='object'){
+    if(Object.keys(v).length===1&&Object.hasOwn(v,'$literal'))return v.$literal;
+    if(Object.keys(v).length===1&&(Object.hasOwn(v,'$input')||Object.hasOwn(v,'$result'))){let out=Object.hasOwn(v,'$input')?inputs:results;for(const k of (v.$input??v.$result).split('.').filter(Boolean))out=out[k];return out;}
+    return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,resolve(x,inputs,results)]));
+  }return v;
+};
+const call=async(n,a={})=>{
+  if(n==='overlay.profile.list')return {databasePath:join(root,'profile.db')};
+  if(n==='overlay.plugin.settings.register')return {};
+  if(n==='overlay.commands.describe')return {name:a.name};
+  if(n==='mcp.gateway.server.config'){
+    if(askQuestion){askQuestion=false;commands.get('acp.interaction.request')({binding:a.bindings['acp.interaction.request'].binding,question:'希望怎么处理？',choices:[{label:'概括',response:'请概括'},{label:'分析',response:'请分析'},{label:'翻译',response:'请翻译'}]});}
+    return {name:'overlay',command:'node',args:[],env:[]};
+  }
+  if(n==='overlay.command.sequence.run'){
+    const results={};for(const step of a.steps){if(a.allowedCommands&&!a.allowedCommands.includes(step.command))throw Error('scope denied');const value=await call(step.command,resolve(step.args??{},a.inputs,results));if(step.saveAs)results[step.saveAs]=value;}return {results};
+  }
+  if(n==='test.target'){if(failDelivery)throw Error('target unavailable');delivered.push(a);return {};}
+  if(commands.has(n))return commands.get(n)(a);
+  if(n.startsWith('overlay.'))return {};
+  throw Error('unexpected '+n);
+};
+const overlay={host:{call,context:()=>({allowedCommands:activeScope})},commands:{register(n,d,fn,metadata){commands.set(n,fn);contracts.set(n,metadata);}}};
+let stopTemplates,stopAcp;
+try{
+  stopTemplates=await activateTemplates(overlay);stopAcp=await activateAcp(overlay);
+  await call('acp.config.set',{command:process.execPath,args:[fileURLToPath(new URL('./fake_acp_agent.mjs',import.meta.url))],cwd:root,requestTimeoutMs:1000,turnTimeoutMs:2000});
+  const delivery={steps:[{command:'test.target',args:{$input:''}}],statusSteps:[{command:'test.target',args:{$input:''}}],replySteps:[{command:'acp.prompt',args:{sessionId:{$input:'sessionId'},expectedTurnId:{$input:'turnId'},text:{$input:'form.response'}}}],context:{tabId:'bound-target'}};
+  askQuestion=true;
+  const start=await call('acp.prompt',{newSession:true,makeCurrent:false,text:'initial',delivery});
+  await until(()=>delivered.find(x=>x.status==='waiting'));
+  const answer=delivered.find(x=>x.status==='waiting');assert.equal(answer.context.tabId,'bound-target');assert.equal(answer.interaction.choices.length,4);assert.equal(answer.text,'你好 initial');
+  assert.equal((await call('acp.session.list')).visible,false);assert.equal((await call('acp.session.current.get')).sessionId,null);
+  assert(!JSON.stringify(await call('acp.session.list')).includes('binding'));
+  const href=answer.interaction.choices[3].href;assert.match(href,/^overlay-action:\/\/.*\/3$/);
+  // Restart restores the session, destination and action; no duplicate scheduler.
+  await stopAcp();await stopTemplates();stopTemplates=await activateTemplates(overlay);stopAcp=await activateAcp(overlay);
+  const action=await call('command-templates.action.resolve',{id:answer.interaction.id});assert.equal(action.status,'open');assert(!('steps' in action));assert(!('context' in action));
+  await assert.rejects(call('command-templates.action.submit',{id:action.id,choiceId:'3',values:{unexpected:'x'}}),/Unknown form/);
+  const submitted=await Promise.all([call('command-templates.action.submit',{id:action.id,choiceId:'3',values:{response:'自定义回答'}}),call('command-templates.action.submit',{id:action.id,choiceId:'3',values:{response:'重复'}})]);
+  assert(submitted.every(x=>x.status==='submitting'||x.status==='submitted'));
+  await until(()=>delivered.find(x=>x.status==='completed'&&x.text==='你好 自定义回答'));
+  const history=await call('acp.session.history',{sessionId:start.sessionId});assert.equal(history.messages.filter(m=>m.role==='user').length,2);assert(!history.messages.some(m=>m.content==='重复'));
+  const last=delivered.at(-1);assert.equal(last.sessionId,start.sessionId);assert.equal(last.context.tabId,'bound-target');
+  await assert.rejects(call('acp.prompt',{sessionId:start.sessionId,expectedTurnId:start.turnId,text:'old'}),/旧回复/);
+  // Template execution errors are distinct from a successful Agent turn and can
+  // be retried without another model request.
+  failDelivery=true;await call('acp.prompt',{sessionId:start.sessionId,text:'delivery-fail'});
+  await until(async()=>{const s=await call('acp.session.list');return s.sessions.find(x=>x.id===start.sessionId).status==='idle';});
+  assert.equal((await call('acp.turn.status',{sessionId:start.sessionId})).turn.deliveryStatus,'error');
+  failDelivery=false;await call('acp.delivery.retry',{sessionId:start.sessionId});
+  await until(()=>delivered.find(x=>x.text==='你好 delivery-fail'));
+  await until(async()=>(await call('acp.session.list')).sessions.find(x=>x.id===start.sessionId).status==='idle');
+  const hanging=await call('acp.prompt',{sessionId:start.sessionId,text:'hang'});
+  const running=await until(()=>delivered.findLast(x=>x.turnId===hanging.turnId&&x.status==='running'&&x.controls?.length));
+  const cancel=running.controls[0];await call('command-templates.action.submit',{id:cancel.id,choiceId:'0'});
+  const cancelled=await until(()=>delivered.findLast(x=>x.status==='cancelled'));
+  assert.equal(cancelled.controls[0].choices[0].label,'重试本次请求');
+  await until(async()=>(await call('acp.session.list')).sessions.find(x=>x.id===start.sessionId).status==='idle');
+  await call('acp.prompt',{sessionId:start.sessionId,text:'permission'});
+  const permission=await until(()=>delivered.findLast(x=>x.status==='permission'));
+  await call('command-templates.action.submit',{id:permission.interaction.id,choiceId:'0'});
+  await until(async()=>(await call('acp.session.list')).sessions.find(x=>x.id===start.sessionId).status==='idle');
+  assert.equal((await call('acp.turn.status',{sessionId:start.sessionId})).turn.status,'completed');
+  // Saved scopes survive callbacks and cannot be broadened by a later local click.
+  activeScope=['test.target'];const scoped=await call('command-templates.action.create',{question:'scope',choices:[{label:'go'}],steps:[{command:'acp.prompt',args:{sessionId:start.sessionId,text:'forbidden'}}],allowedCommands:['test.target','acp.prompt']});activeScope=null;
+  await call('command-templates.action.submit',{id:scoped.id,choiceId:'0'});
+  await until(async()=>(await call('command-templates.action.resolve',{id:scoped.id})).status==='failed');
+  const before=history.messages.length;assert(!(await call('acp.session.history',{sessionId:start.sessionId})).messages.some(m=>m.content==='forbidden'));
+  assert.throws(()=>validateForm({values:{fixed:17},fields:[{name:'n',type:'number',label:'n',minimum:1,required:true}]},{n:'1'}),/Invalid value/);
+  assert.deepEqual(validateForm({values:{fixed:17},fields:[{name:'n',type:'number',label:'n',minimum:1,required:true}]},{n:2}),{fixed:17,n:2});
+  const command={name:'acp.interaction.request',summary:'Clarify',inputSchema:contracts.get('acp.interaction.request').inputSchema};
+  const bound=bindTool(command,{binding:'private'});assert(!('binding' in toolDescription(bound.command).inputSchema.properties));assert.deepEqual(bound.merge({question:'q'}),{question:'q',binding:'private'});assert.throws(()=>bound.merge({binding:'spoof'}),/override/);
+  // Large binary input crosses only chunk-sized host calls and is consumed on
+  // both success and failure. No filename or image placeholder substitution.
+  const bytes=Buffer.alloc(1800000,73),reads=[],released=[];
+  const buffers=async(n,a)=>{if(n==='overlay.buffer.query')return {size:bytes.length,mimeType:'image/png',generation:2};if(n==='overlay.buffer.read'){reads.push(a.length);return {buffer:{generation:2},base64:bytes.subarray(a.offset,a.offset+a.length).toString('base64')};}if(n==='overlay.buffer.release')released.push(a.id);};
+  const media=await materializeAttachments([{kind:'image',name:'large',bufferId:5,consumeBuffer:true}],buffers);assert.deepEqual(Buffer.from(media[0].data,'base64'),bytes);assert(Math.max(...reads)<=262144);assert.deepEqual(released,[5]);
+  await assert.rejects(materializeAttachments([{kind:'image',bufferId:6,data:'a',consumeBuffer:true}],buffers),/inline/);assert.deepEqual(released,[5,6]);
+  let oldest;
+  for(let i=0;i<260;i++){const action=await call('command-templates.action.create',{question:'',choices:[{label:'continue'}],steps:[{command:'test.target'}],transient:true});oldest??=action.id;}
+  await assert.rejects(call('command-templates.action.resolve',{id:oldest}),/不存在/);
+  assert(Object.keys(JSON.parse(await readFile(join(root,'plugins/data/command-templates/state.json'),'utf8')).actions).length<=256);
+  console.log('PASS ACP delivery, hidden page, caller templates, callback restart, custom form, double-click, stale guard, scope, redelivery, MCP binding and chunked media');
+}finally{await stopAcp?.();await stopTemplates?.();await rm(root,{recursive:true,force:true});}

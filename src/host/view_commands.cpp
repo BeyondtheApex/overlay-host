@@ -17,7 +17,8 @@ void register_view_commands(ControlPlane& control, InputCoordinator& input,
         }
         return {};
     };
-    control.commands().register_command({"overlay.view.transform", "Set full local View transform: matrix or position/rotation/scale (radians)", 0},
+    control.commands().register_command({"overlay.view.transform", "Set full local View transform: matrix or position/rotation/scale (radians)", 0, {}, {}, {}, {},
+        R"({"type":"object","required":["view"],"properties":{"view":{"type":"integer","minimum":1,"description":"Live View ID returned by creation or runtime inventory."},"matrix":{"type":"array","items":{"type":"number"},"minItems":16,"maxItems":16,"description":"Column-major 4\u00d74 local transform (16 numbers); translation is at indices 12, 13 and 14."},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Local position vector [x, y, z] in scene units."},"rotation":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Local Euler rotation [x, y, z] in radians, composed in Z-Y-X order; defaults to [0, 0, 0]."},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Local scale factors [x, y, z]."}},"additionalProperties":false})"},
         [&control, target, &tab_pages](const std::string& args) {
             const auto request = json::parse(args);
             const auto id = request.at("view").get<ovl_id>();
@@ -36,7 +37,8 @@ void register_view_commands(ControlPlane& control, InputCoordinator& input,
                     return control.execute("overlay.tab.placement.update", json{{"tab", tab}, {"matrix", m}}.dump());
             return control.execute("overlay.runtime.view.transform", json{{"view", id}, {"matrix", m}}.dump());
         }, 0);
-    control.commands().register_command({"overlay.view.move", "Move a user-adjustable View", 0},
+    control.commands().register_command({"overlay.view.move", "Move or resize a user-adjustable View", 0, {}, {}, {}, {},
+        R"({"type":"object","required":["view"],"properties":{"view":{"type":"integer","minimum":1,"description":"Live View ID returned by creation or runtime inventory."},"x":{"type":"number","description":"Local scene translation x (matrix index 12), in parent-node units."},"y":{"type":"number","description":"Local scene translation y (matrix index 13), in parent-node units; positive y points upward."},"dx":{"type":"number","description":"Change to local x translation in parent-node units; added to current x when x is omitted."},"dy":{"type":"number","description":"Change to local y translation in parent-node units; added to current y when y is omitted."},"width":{"type":"number","minimum":1,"maximum":8192,"description":"Local plane width measured as the first matrix column length, in parent-node scene units; preserves rotation."},"height":{"type":"number","minimum":1,"maximum":8192,"description":"Local plane height measured as the second matrix column length, in parent-node scene units; preserves rotation."},"dw":{"type":"number","description":"Change to local plane width in parent-node scene units; used only when width is omitted."},"dh":{"type":"number","description":"Change to local plane height in parent-node scene units; used only when height is omitted."}},"additionalProperties":false})"},
         [&control, target](const std::string& args) {
             const auto request = json::parse(args);
             const auto view_id = request.at("view").get<ovl_id>();
@@ -67,7 +69,8 @@ void register_view_commands(ControlPlane& control, InputCoordinator& input,
             }
             return control.execute("overlay.view.transform", json{{"view", view_id}, {"matrix", matrix}}.dump());
         }, 0);
-    control.commands().register_command({"overlay.view.update", "Update an adjustable View's display state", 0},
+    control.commands().register_command({"overlay.view.update", "Update an adjustable View's display state", 0, {}, {}, {}, {},
+        R"({"type":"object","required":["view"],"properties":{"view":{"type":"integer","minimum":1,"description":"Live View ID returned by creation or runtime inventory."},"visible":{"type":"boolean","description":"Whether this scene element participates in rendering."},"opacity":{"type":"number","minimum":0,"maximum":1,"description":"View opacity from 0 (transparent) to 1 (opaque)."},"topmost":{"type":"boolean","description":"Whether the View renders in the topmost Overlay layer."},"interactive":{"type":"boolean","description":"Whether this View accepts pointer hit testing and user interaction."}},"additionalProperties":false})"},
         [&control, target](const std::string& args) {
             const auto request = json::parse(args);
             const auto view_id = request.at("view").get<ovl_id>();
@@ -98,7 +101,8 @@ void register_view_commands(ControlPlane& control, InputCoordinator& input,
             if (result.code != OVL_OK) return result;
             return control.execute("overlay.view.state.save", json{{"view", view_id}}.dump());
         }, 0);
-    control.commands().register_command({"overlay.view.close", "Close the resource for a user-adjustable View", 0},
+    control.commands().register_command({"overlay.view.close", "Close the resource for a user-adjustable View", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"view":{"type":"integer","description":"Live View ID returned by creation or runtime inventory.","minimum":0}},"required":["view"],"type":"object"})"},
         [&control, target, &tab_pages](const std::string& args) {
             const auto view = target(json::parse(args).at("view").get<ovl_id>());
             if (view.is_null() || view.empty()) return CommandResult{OVL_NOT_FOUND, {}, "View not found"};
@@ -112,7 +116,8 @@ void register_view_commands(ControlPlane& control, InputCoordinator& input,
                 return control.execute("overlay.plugin.settings.close", json{{"id", view.at("owner")}}.dump());
             return control.execute("overlay.page.destroy", json{{"page", page}}.dump());
         }, 0);
-    control.commands().register_command({"overlay.view.hide.focused", "Hide the current focused View", 0},
+    control.commands().register_command({"overlay.view.hide.focused", "Hide the current focused View", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [&input, &control, target, &tab_pages](const std::string&) {
             const auto active = input.active_target();
             if (!active) return CommandResult{OVL_NOT_FOUND, {}, "no focused View"};

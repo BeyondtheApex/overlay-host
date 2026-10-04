@@ -6,7 +6,8 @@ namespace overlay {
 using json = nlohmann::json;
 ViewFrames::ViewFrames(ControlPlane& control, RenderCore& renderer) : control_(control), renderer_(renderer) {
     registrations_.push_back(control.commands().register_command(
-        {"overlay.view.frame.request", "Request a bounded asynchronous View thumbnail", 0},
+        {"overlay.view.frame.request", "Request a bounded asynchronous View thumbnail", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"maxHeight":{"type":"integer","description":"Maximum height in pixels for the requested View preview."},"maxWidth":{"type":"integer","description":"Maximum width in pixels for the requested View preview."},"view":{"type":"integer","description":"Live View ID returned by creation or runtime inventory.","minimum":0}},"required":["view"],"type":"object"})"},
         [this](const std::string& arguments) {
             expire();
             const auto value = json::parse(arguments);
@@ -23,7 +24,8 @@ ViewFrames::ViewFrames(ControlPlane& control, RenderCore& renderer) : control_(c
             return CommandResult{OVL_OK, json{{"request", id}, {"view", view}}.dump(), {}};
         }, 0));
     for (const bool cancel : {false, true}) registrations_.push_back(control.commands().register_command(
-        {cancel ? "overlay.view.frame.cancel" : "overlay.view.frame.poll", "Consume or cancel an owned thumbnail request", 0},
+        {cancel ? "overlay.view.frame.cancel" : "overlay.view.frame.poll", "Consume or cancel an owned thumbnail request", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"request":{"type":"integer","minimum":1,"description":"Request ID returned by overlay.view.frame.request; belongs to the calling plugin or client."}},"required":["request"],"type":"object"})"},
         [this, cancel](const std::string& arguments) {
             const auto id = json::parse(arguments).at("request").get<uint64_t>();
             const auto found = requests_.find(id);

@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import {turnView} from '../plugins/acp/turn-view.mjs';
+const m=(id,role,turnId='t')=>({id,role,turnId,content:id});
+const messages=[m('u','user'),m('preamble','assistant'),m('thought','thought'),m('tool1','tool'),m('update','assistant'),m('tool2','tool'),m('final','assistant')];
+const visible=view=>view.filter(x=>x.message).map(x=>x.message.id);
+assert.deepEqual(visible(turnView(messages,{id:'t',status:'running'})),messages.map(x=>x.id));
+assert.deepEqual(visible(turnView(messages,{id:'t',status:'completed',startedAt:1000,finishedAt:63000})),['u','final']);
+assert.match(turnView(messages,{id:'t',status:'completed',startedAt:1000,finishedAt:63000})[1].text,/1 分 2 秒/);
+assert.deepEqual(visible(turnView(messages,{id:'t',status:'completed'},new Map([['t',true]]))),messages.map(x=>x.id));
+assert.deepEqual(visible(turnView(messages.slice(0,-1),{id:'t',status:'error'})),['u'],'do not label intermediate commentary as a final answer after failure');
+assert.match(turnView(messages.slice(0,-1),{id:'t',status:'error'})[1].text,/失败/);
+const second=[m('u2','user','t2'),m('think2','thought','t2'),m('final2','assistant','t2')];
+assert.deepEqual(visible(turnView([...messages,...second],{id:'t2',status:'running'})),['u','final','u2','think2','final2']);
+assert.deepEqual(visible(turnView(messages.map(({turnId,...message})=>message))),['u','final'],'legacy messages use user boundaries');
+assert.deepEqual(visible(turnView(messages.slice(2))),['final'],'history slice starting inside a turn stays folded');
+assert.deepEqual(visible(turnView([m('plain','assistant')])),['plain']);
+console.log('ACP turn presentation passed: running/completed/error, legacy, paged history, independent turns and manual expansion.');

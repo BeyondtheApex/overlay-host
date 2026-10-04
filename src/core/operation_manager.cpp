@@ -62,15 +62,18 @@ uint64_t OperationManager::schedule_progress(std::string name, std::chrono::mill
         entry->id = next_id_++; entry->name = std::move(name); entries_.emplace(entry->id, entry);
     }
     for (const auto& old : retired) if (old->worker.joinable()) old->worker.join();
-    entry->worker = std::jthread([entry, delay, work = std::move(work)](std::stop_token stop) {
+    entry->worker = std::jthread([entry, delay, work = std::move(work), allowed = CommandScope::current()](std::stop_token stop) {
+        CommandScope scope(allowed);
         const auto until = std::chrono::steady_clock::now() + delay;
         while (!stop.stop_requested() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         if (stop.stop_requested()) { entry->state = State::Canceled; return; }
         entry->state = State::Running;
-        CommandResult result = work(stop, [entry](std::string value) {
+        CommandResult result;
+        try { result = work(stop, [entry](std::string value) {
             std::lock_guard lock(entry->result_mutex);
             entry->progress = std::move(value);
-        });
+        }); } catch (const std::exception& error) { result = {OVL_INTERNAL_ERROR, {}, error.what()}; }
+        catch (...) { result = {OVL_INTERNAL_ERROR, {}, "operation threw an unknown exception"}; }
         std::lock_guard result_lock(entry->result_mutex);
         entry->result = std::move(result);
         entry->state = stop.stop_requested() ? State::Canceled : (entry->result.code == OVL_OK ? State::Succeeded : State::Failed);

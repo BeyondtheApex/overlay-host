@@ -111,9 +111,6 @@ int overlay_main() {
     control_plane.plugin_catalog().set_root(paths.data / "plugins");
     control_plane.plugin_catalog().set_profile_root(
         paths.data / "profiles" / ("profile-" + profiles.active()) / "plugins");
-    control_plane.plugin_catalog().reserve_global_id("overlay_sample_plugin");
-    control_plane.plugin_catalog().reserve_global_id("workspace-manager");
-    control_plane.plugin_catalog().reserve_global_id("markdown-container");
     if (const auto catalog_error = control_plane.plugin_catalog().initialization_error(); !catalog_error.empty()) {
         std::cerr << "plugin registry load failed: " << catalog_error << "\n";
         return 6;
@@ -131,6 +128,7 @@ int overlay_main() {
         return 6;
     }
     overlay::ClipboardHistory clipboard_history;
+    clipboard_history.set_buffers(&control_plane.shared_buffers());
     clipboard_history.set_path(profiles.database_path());
     if (!clipboard_history.load(&workspace_error)) {
         std::cerr << "clipboard history load failed: " << workspace_error << "\n";
@@ -270,11 +268,6 @@ int overlay_main() {
         return 6;
     }
     overlay::ViewFrames view_frames(control_plane, renderer);
-    std::string restore_error;
-    if (!control_plane.plugin_catalog().restore(&restore_error) && !restore_error.empty()) {
-        std::cerr << "plugin package restore failed: " << restore_error << "\n";
-    }
-
     overlay::NativeOutputManager native_output_manager(
         control_plane, cef, input_coordinator, renderer, dom_regions, dom_regions_mutex,
         page_views, view_pages, surface_pages, page_sizes, popup_surfaces, ime_ranges_mutex, ime_ranges,
@@ -290,18 +283,6 @@ int overlay_main() {
     bool desktop_enabled = true;
     overlay::register_input_commands(control_plane, cef, input_coordinator, desktop_input, window, keyboard_capture, desktop_enabled, native_output_manager);
 
-    std::string plugin_error;
-    const auto plugin_root = executable_directory;
-    control_plane.plugins().set_storage_root(paths.data / "plugins");
-
-    if (!control_plane.plugins().load(plugin_root, "overlay_sample_plugin", "0.1.0", &plugin_error)) {
-        std::cerr << "sample page plugin not loaded: " << plugin_error << "\n";
-    }
-    plugin_error.clear();
-    const auto fyde_rhythm_root = executable_directory / "fyde_rhythm";
-    if (std::filesystem::exists(fyde_rhythm_root / "plugin.json") && !control_plane.plugins().load(fyde_rhythm_root, "fyde_rhythm", "3.1.0-overlay.1", &plugin_error)) {
-        std::cerr << "FydeRhythm input method not loaded: " << plugin_error << "\n";
-    }
     std::thread manager_plugin_loader = overlay::start_builtin_script_plugins(control_plane, executable_directory);
 #endif
     control_plane.set_main_thread_wake([&window] { window.wake(); });

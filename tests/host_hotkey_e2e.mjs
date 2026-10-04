@@ -50,6 +50,8 @@ try {
     'overlay.tab.cycle', 'overlay.workspace.cycle', 'overlay.page.reload'])
     assert(names.has(name), `missing command ${name}`);
   const shortcuts = await call('overlay.hotkey.list');
+  assert.equal(shortcuts.bindings.find(binding => binding.id === 'host.view.hide.ctrl-w')?.context, 'focus',
+    'hide-focused-View must not capture Ctrl+W outside Overlay');
   assert(shortcuts.bindings.length >= 1, 'host published no plugin defaults');
   const hostFocus = shortcuts.bindings.find(binding => binding.id === 'view-switcher.alt');
   const hostToggle = shortcuts.bindings.find(binding => binding.id === 'host.overlay.toggle.ctrl-tab');

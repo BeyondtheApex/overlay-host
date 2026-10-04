@@ -31,11 +31,13 @@ async function connect(match) {
 }
 const pointerSetup=`import ctypes,time\nfrom ctypes import wintypes\nu=ctypes.windll.user32\nu.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))\nu.FindWindowW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p]\nu.FindWindowW.restype=ctypes.c_void_p\nu.ClientToScreen.argtypes=[ctypes.c_void_p,ctypes.POINTER(wintypes.POINT)]\n`;
 const pointer=JSON.parse(execFileSync('python',['-c',pointerSetup+'p=wintypes.POINT()\nu.GetCursorPos(ctypes.byref(p))\nprint([p.x,p.y])'],{encoding:'utf8',windowsHide:true}));
+let lastClick;
 async function physicalClick(ui,view,selector) {
  const uv=await ui.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return [(r.x+r.width/2)/innerWidth,(r.y+r.height/2)/innerHeight]})()`);
  const g=geometry(await command('overlay.scene.query'),view);
  const p=corners(g),x=p[0][0]+uv[0]*(p[1][0]-p[0][0])+uv[1]*(p[3][0]-p[0][0]),
   y=p[0][1]+uv[0]*(p[1][1]-p[0][1])+uv[1]*(p[3][1]-p[0][1]);
+ lastClick={view,selector,uv,x,y};
  execFileSync('python',['-c',pointerSetup+`w=u.FindWindowW(None,'Overlay Host')\nassert w\np=wintypes.POINT(${Math.round(x)},${Math.round(y)})\nu.ClientToScreen(w,ctypes.byref(p))\nu.SetCursorPos(p.x,p.y)\ntime.sleep(.1)\nu.mouse_event(2,0,0,0,0)\ntime.sleep(.03)\nu.mouse_event(4,0,0,0,0)`],{windowsHide:true});
 }
 async function painted(view) {const s=await command('overlay.scene.query');const v=s.views.find(v=>v.id===view);return v?.visible&&v.output&&s.surfaces.find(s=>s.id===v.surface)?.generation>0;}
@@ -75,7 +77,7 @@ try {
  console.log('PASS rich rendering, initial slow scroll, interaction pause, toolbar resume, independent tab update');
  if(process.env.OVERLAY_TEST_NETWORK_IMAGE) {
   await command('markdown-container.tab.create',{tabId:'image',markdown:'![Remote](https://www.w3.org/Icons/w3c_home.png)',autoScroll:false});
-  await eventually(()=>toolbar.evaluate('document.querySelector(".tabs .active")?.textContent==="image"'),'image tab selected');
+  await eventually(()=>toolbar.evaluate('document.querySelector(".tabs .active .tab-select")?.textContent==="image"'),'image tab selected');
   await eventually(()=>ui.evaluate('document.querySelector("img")?.src.includes("www.w3.org") && document.querySelector("img").naturalWidth>0'),'HTTPS image',600)
    .catch(async e=>{console.log(await ui.evaluate('JSON.stringify({image:document.querySelector("img")?.outerHTML,complete:document.querySelector("img")?.complete,viewport:[innerWidth,innerHeight,document.visibilityState],bounds:document.querySelector("img")?.getBoundingClientRect(),resources:performance.getEntriesByType("resource").filter(e=>e.name.includes("w3c_home")).map(e=>({name:e.name,duration:e.duration,responseStatus:e.responseStatus}))})'));console.log(await ui.evaluate('Promise.race([fetch(document.querySelector("img").src).then(async r=>({status:r.status,headers:[...r.headers],size:(await r.arrayBuffer()).byteLength})).catch(e=>({error:String(e)})),new Promise(r=>setTimeout(()=>r("network timeout"),3000))])'));throw e;});
   // Reload the original URL after several host ticks.
@@ -93,6 +95,21 @@ try {
  const toolbarGeometry=geometry(await command('overlay.scene.query'),state.toolbarView);
  const toolbarCorners=corners(toolbarGeometry);
  assert(Math.abs(toolbarCorners[1][0]-toolbarCorners[0][0]-800)<.01);
+ assert(Math.abs(toolbarCorners[3][1]-toolbarCorners[0][1]-52)<.01,'toolbar retains its height after parent resize');
+ await eventually(()=>toolbar.evaluate('innerWidth===800 && innerHeight===52'),'toolbar viewport reflow');
+ for(const [width,height,angle] of [[360,760,0],[1050,180,0],[600,400,.25]]) {
+  await command('overlay.view.transform',{view:state.view,position:[0,0,100],rotation:[0,0,angle],scale:[width,height,1]});
+  const g=geometry(await command('overlay.scene.query'),state.toolbarView),p=corners(g);
+  assert(Math.abs(Math.hypot(p[1][0]-p[0][0],p[1][1]-p[0][1])-width)<.01,'toolbar tracks owner width');
+  assert(Math.abs(Math.hypot(p[3][0]-p[0][0],p[3][1]-p[0][1])-52)<.01,'toolbar height independent of aspect ratio/rotation');
+  await eventually(()=>toolbar.evaluate(`innerWidth===${width} && innerHeight===52`),'toolbar viewport size');
+  await command('markdown-container.autoscroll',false);
+  await physicalClick(toolbar,state.toolbarView,'[data-action="resume"]');
+  await eventually(async()=>(await command('markdown-container.status')).autoScroll,'resized toolbar hit testing');
+ }
+ await command('overlay.view.transform',{view:state.view,position:[100,-50,100],scale:[800,500,1]});
+ await eventually(()=>toolbar.evaluate('innerWidth===800 && innerHeight===52'),'restore toolbar viewport');
+ await command('markdown-container.autoscroll',false);
  assert(Math.abs((toolbarCorners[1][0]+toolbarCorners[0][0])/2-toolbarGeometry.output.width/2-100)<.01);
  await physicalClick(toolbar,state.toolbarView,'[data-action="resume"]');
  await eventually(async()=> (await command('markdown-container.status')).autoScroll,'moved toolbar input');
@@ -100,7 +117,13 @@ try {
  await physicalClick(ui,state.view,'a');
  await eventually(()=>ui.evaluate('document.querySelector("h1")?.textContent==="Destination /first"'),'link navigation');
  const assertExternal=async(path,restored=false)=>{
-  await eventually(()=>ui.evaluate(`location.pathname===${JSON.stringify(path)}`),'external URL '+path);
+  await eventually(()=>ui.evaluate(`location.pathname===${JSON.stringify(path)}`),'external URL '+path).catch(async error=>{
+   console.log('Navigation diagnostics',JSON.stringify({expected:path,page:await command('overlay.page.status',{page:state.page}),
+    pointer:await command('overlay.input.pointer'),focus:await command('overlay.focus.get'),
+    document:await ui.evaluate('({url:location.href,active:document.activeElement?.outerHTML,link:document.querySelector("a")?.outerHTML,rect:document.querySelector("a")?.getBoundingClientRect().toJSON(),viewport:[innerWidth,innerHeight]})')}));
+   const screenshot=await ui.call('Page.captureScreenshot',{format:'png'});await writeFile(join(root,'navigation-failure.png'),Buffer.from(screenshot.data,'base64'));
+   throw error;
+  });
   if(restored)assert(await ui.evaluate('window.navCached'),'history must exercise BackForwardCache');
   const ticks=await ui.evaluate('Promise.race([new Promise(resolve=>requestAnimationFrame(()=>resolve(true))),new Promise(resolve=>setTimeout(()=>resolve(false),800))])');
   assert(ticks,'restored external compositor must produce animation frames');
@@ -139,9 +162,13 @@ try {
   await eventually(()=>painted(editor.view),'editor first frame');
   await ui.evaluate('window.realClicks=0;document.addEventListener("pointerdown",()=>window.realClicks++)');
   await physicalClick(ui,state.view,'h1');
-  await eventually(()=>ui.evaluate('window.realClicks>0'),'click passes through editor into content');
+  // The current editor deliberately captures the target body as its move
+  // handle. Closing it must restore content input immediately.
+  assert.equal(await ui.evaluate('window.realClicks'),0,'active editor mask owns pointer input');
   assert.equal((await command('overlay.focus.get')).view,state.view);
   await command('view-editor.close');
+  await physicalClick(ui,state.view,'h1');
+  await eventually(()=>ui.evaluate('window.realClicks>0'),'content input after editor close');
  }
  // Hold the switcher open across late content, tab changes and scrolling.
  await command('markdown-container.update',{markdown:'',autoScroll:false});
@@ -180,6 +207,11 @@ try {
  await command('markdown-container.destroy');await eventually(async()=>!(await command('markdown-container.status')).page,'destroy');
  assert(!(await command('overlay.runtime.inventory')).pages.some(p=>p.owner==='markdown-container'));
  console.log('PASS loop, tab close, hide/show and full lifecycle cleanup');
+}catch(error){
+ const diagnostics={error:String(error),lastClick};
+ try{diagnostics.pointer=await command('overlay.input.pointer');diagnostics.focus=await command('overlay.focus.get');diagnostics.markdown=await command('markdown-container.status');}catch{}
+ diagnostics.documents=await Promise.all(connections.slice(0,2).map(c=>c.evaluate('({url:location.href,active:document.activeElement?.outerHTML,viewport:[innerWidth,innerHeight],entry:document.querySelector("#entry")?.getBoundingClientRect().toJSON()})').catch(e=>String(e))));
+ await writeFile(join(root,'failure.json'),JSON.stringify(diagnostics,null,2));console.log('Failure diagnostics:',JSON.stringify(diagnostics));throw error;
 }finally{
  await injectKeys([[164,true],[162,true],[160,true]]);
  execFileSync('python',['-c',pointerSetup+`u.mouse_event(4,0,0,0,0)\nu.SetCursorPos(${pointer[0]},${pointer[1]})`],{windowsHide:true});

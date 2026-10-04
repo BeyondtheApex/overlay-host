@@ -44,8 +44,10 @@ private:
     using json = nlohmann::json;
     CommandResult run_binding(const json& binding);
     CommandResult run_sequence(const json& steps, std::stop_token stop = {},
-                               OperationManager::Progress progress = {}, const std::string& caller = {});
-    CommandResult schedule_sequence(const json& steps, const std::string& binding_id = {});
+                               OperationManager::Progress progress = {}, const std::string& caller = {},
+                               const json& inputs = json::object());
+    CommandResult schedule_sequence(const json& steps, const std::string& binding_id = {},
+                                    const json& inputs = json::object());
     CommandResult invoke(const std::string& name, const json& arguments,
                          std::stop_token stop = {}, const std::string& caller = {});
     CommandResult validate_binding(const json& binding, const std::string& except = {},

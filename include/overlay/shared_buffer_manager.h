@@ -25,6 +25,8 @@ public:
     std::optional<std::vector<uint8_t>> read(uint64_t id, uint64_t offset, uint64_t length,
                                              std::string* error = nullptr) const;
     std::optional<Info> query(uint64_t id) const;
+    std::optional<Info> append(uint64_t id, uint64_t expected_size, const std::vector<uint8_t>& data,
+                               std::string* error = nullptr);
     std::vector<Info> list(const std::string& owner = {}) const;
     bool release(uint64_t id, std::string* error = nullptr);
     uint64_t bytes_used() const;

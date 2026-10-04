@@ -13,10 +13,12 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
                               {"downloadDirectory", settings.download_directory}}.dump();
     };
     control_plane.commands().register_command(
-        {"overlay.settings.get", "Get host runtime settings", 0},
+        {"overlay.settings.get", "Get host runtime settings", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [settings_json](const std::string&) { return overlay::CommandResult{OVL_OK, settings_json(), {}}; }, 0);
     control_plane.commands().register_command(
-        {"overlay.settings.update", "Update host and CEF runtime settings", 0},
+        {"overlay.settings.update", "Update host and CEF runtime settings", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"clipboardRetentionDays":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Days to retain clipboard history; zero disables automatic expiration."},"desktopViewBounds":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4,"description":"Normalized desktop bounds [left, top, right, bottom]; must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1."},"downloadDirectory":{"type":"string","description":"Directory used for downloaded files."},"excludeFromCapture":{"type":"boolean","description":"Whether Overlay windows should be excluded from supported screen-capture APIs."},"maxFrameRate":{"type":"integer","minimum":1,"maximum":240,"description":"Maximum rendering rate in frames per second (1\u2013240)."},"pluginIdleMinutes":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Minutes before idle plugin cleanup; zero disables the timeout."},"searchUrl":{"type":"string","description":"HTTP(S) search URL template containing the literal {query} placeholder."},"tabArchiveDays":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Days before inactive tabs are archived; zero disables automatic archival."},"tabIdleMinutes":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Minutes before idle browser tabs are suspended; zero disables suspension."}},"type":"object"})"},
         [&control_plane, &runtime_settings, &cef, &window, &output, &renderer, &native_output_manager,
          settings_json](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);

@@ -160,6 +160,8 @@ LRESULT KeyboardCaptureHook::handle_key(WPARAM message, const KBDLLHOOKSTRUCT& k
     const bool global = physical < 256 &&
         (global_masks_[physical] & (1u << mods)) != 0;
     const bool alt = physical == VK_MENU || physical == VK_LMENU || physical == VK_RMENU;
+    const bool modifier = physical == VK_SHIFT || physical == VK_CONTROL || alt ||
+        (physical >= VK_LSHIFT && physical <= VK_RMENU) || physical == VK_LWIN || physical == VK_RWIN;
     const bool system_switch = physical == VK_TAB && (mods & 4u) && !(mods & ~5u);
     const auto queue_key = [&](uint32_t source) {
         InputEvent event{};
@@ -172,13 +174,17 @@ LRESULT KeyboardCaptureHook::handle_key(WPARAM message, const KBDLLHOOKSTRUCT& k
         else if (event.code == VK_LMENU || event.code == VK_RMENU) event.code = VK_MENU;
         event.value_x = static_cast<int32_t>(scan_code);
         event.value_y = static_cast<int32_t>(snapshot_modifiers);
+        event.extra_information = key.dwExtraInfo;
         const auto now = GetTickCount64();
         event.timestamp = now - static_cast<DWORD>(static_cast<DWORD>(now) - key.time);
         try { return sink_(event); } catch (...) { return false; }
     };
     // Alt and Windows' Alt+Tab keep their system path unless explicitly bound.
     // Observing Alt is enough to finish Alt+letter holds without swallowing it.
-    if (paired || (down && !forwarded && (global || (enabled() && !alt && !system_switch)))) {
+    // A global modifier-only binding observes a key that still belongs to
+    // Windows. Swallowing Ctrl here breaks every unrelated Ctrl+C/V chord.
+    // Its ordinary Raw Input / native path still triggers the binding.
+    if (paired || (down && !forwarded && ((global && !modifier) || (enabled() && !alt && !system_switch)))) {
         const bool queued = queue_key(InputFlagCaptured);
         if (queued || paired) {
             swallowed_keys_.set(identity, down);

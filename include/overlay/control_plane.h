@@ -61,6 +61,7 @@ public:
     void bind_main_thread();
     void set_main_thread_wake(std::function<void()> wake);
     size_t drain_main_thread_tasks(size_t maximum = 64);
+    bool post_on_main(std::function<void()> task) const;
     CommandResult execute_on_main(const std::string& name, const std::string& arguments_json,
                                   std::stop_token stop = {}, const std::string& caller = {}) const;
     CommandResult invoke_on_main(std::function<CommandResult()> task,

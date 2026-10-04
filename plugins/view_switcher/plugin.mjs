@@ -1,6 +1,44 @@
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 
+// Result contracts are declared by this plugin alongside its input contracts.
+const commandResults = {
+  "action": {
+    "type": "boolean",
+    "description": "Boolean result of the requested action; inspect status for asynchronous errors."
+  },
+  "status": {
+    "type": "object",
+    "properties": {
+      "page": {
+        "type": "integer",
+        "description": "page host identifier; zero means the resource has not been created.",
+        "minimum": 0
+      },
+      "view": {
+        "type": "integer",
+        "description": "view host identifier; zero means the resource has not been created.",
+        "minimum": 0
+      },
+      "active": {
+        "type": "boolean",
+        "description": "Whether a switching session is open."
+      },
+      "error": {
+        "type": "string",
+        "description": "Latest asynchronous failure, or empty."
+      }
+    },
+    "required": [
+      "page",
+      "view",
+      "active",
+      "error"
+    ],
+    "additionalProperties": false
+  }
+};
+
 export async function activate(overlay) {
   const call = (name, args) => overlay.host.call(name, args);
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -127,10 +165,11 @@ export async function activate(overlay) {
       });
     }
     return Boolean(value);
-  }, {argumentType:'boolean'});
-  overlay.commands.register('view-switcher.next', 'Select the next View', next);
+  }, {argumentType:'boolean',outputSchema:commandResults.action,inputSchema:{type:'boolean'}});
+  overlay.commands.register('view-switcher.next', 'Select the next View', next,
+    {outputSchema:commandResults.action,inputSchema:{type:'object',additionalProperties:false}});
   overlay.commands.register('view-switcher.status', 'Inspect switcher readiness and last error', () =>
-    ({active:!!session,page,view,error:lastError}));
+    ({active:!!session,page,view,error:lastError}), {outputSchema:commandResults.status,inputSchema:{type:'object',additionalProperties:false}});
   // Register through the same owner-checked host API as every script plugin.
   await call('overlay.hotkey.default.register', {id:'view-switcher.alt',name:'Alt+S View switcher',
     key:83,modifiers:4,holdModifiers:4,context:'global',mode:'hold',

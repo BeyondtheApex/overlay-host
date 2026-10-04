@@ -1,5 +1,6 @@
 #include <overlay/hotkey_manager.h>
 #include <overlay/json_file.h>
+#include <overlay/command_scope.h>
 
 #include <algorithm>
 #include <limits>
@@ -33,31 +34,36 @@ bool binding_keys_overlap(uint32_t a, uint32_t b) {
     return binding_key_matches(a, b) || binding_key_matches(b, a);
 }
 
-json resolve_arguments(const json& value, const json& results) {
+json resolve_arguments(const json& value, const json& results, const json& inputs) {
     if (value.is_object()) {
-        if (value.size() == 1 && value.contains("$result")) {
-            if (!value.at("$result").is_string()) throw std::runtime_error("result reference must be a string");
-            const std::string reference = value.at("$result").get<std::string>();
-            const auto dot = reference.find('.');
-            const std::string name = reference.substr(0, dot);
-            if (!results.contains(name)) throw std::runtime_error("missing result: " + name);
-            json answer = results.at(name);
-            for (size_t start = dot; start != std::string::npos;) {
-                const size_t end = reference.find('.', start + 1);
-                const std::string field = reference.substr(start + 1, end - start - 1);
-                if (!answer.is_object() || !answer.contains(field)) throw std::runtime_error("missing result field: " + reference);
-                answer = answer.at(field);
-                start = end;
+        if (value.size() == 1 && value.contains("$literal")) return value.at("$literal");
+        if (value.size() == 1 && (value.contains("$result") || value.contains("$input"))) {
+            const char* key = value.contains("$input") ? "$input" : "$result";
+            if (!value.at(key).is_string()) throw std::runtime_error("reference must be a string");
+            const std::string reference = value.at(key).get<std::string>();
+            json answer = value.contains("$input") ? inputs : results;
+            size_t start = 0;
+            while (start < reference.size()) {
+                const size_t end = reference.find('.', start);
+                const std::string field = reference.substr(start, end - start);
+                if (answer.is_object() && answer.contains(field)) answer = json(answer.at(field));
+                else if (answer.is_array() && !field.empty() && field.find_first_not_of("0123456789") == std::string::npos) {
+                    const auto index = std::stoull(field);
+                    if (index >= answer.size()) throw std::runtime_error("array reference out of range: " + reference);
+                    answer = json(answer.at(index));
+                } else throw std::runtime_error("missing reference field: " + reference);
+                if (end == std::string::npos) break;
+                start = end + 1;
             }
             return answer;
         }
         json result = json::object();
-        for (auto it = value.begin(); it != value.end(); ++it) result[it.key()] = resolve_arguments(it.value(), results);
+        for (auto it = value.begin(); it != value.end(); ++it) result[it.key()] = resolve_arguments(it.value(), results, inputs);
         return result;
     }
     if (value.is_array()) {
         json result = json::array();
-        for (const auto& item : value) result.push_back(resolve_arguments(item, results));
+        for (const auto& item : value) result.push_back(resolve_arguments(item, results, inputs));
         return result;
     }
     return value;
@@ -84,6 +90,13 @@ CommandResult validate_steps(const json& steps, const CommandRegistry& commands,
         const auto& args = step.contains("args") ? step.at("args") : json::object();
         std::function<CommandResult(const json&)> check_refs = [&](const json& value) -> CommandResult {
             if (value.is_object()) {
+                if (value.contains("$literal")) return value.size() == 1 ? ok(true) : invalid("$literal must be the only field");
+                if (value.contains("$input")) {
+                    if (value.size() != 1 || !value.at("$input").is_string()) return invalid("$input must be a string reference");
+                    const auto ref = value.at("$input").get<std::string>();
+                    if (!ref.empty() && (ref.front() == '.' || ref.back() == '.' || ref.find("..") != std::string::npos)) return invalid("malformed input reference");
+                    return ok(true);
+                }
                 if (value.contains("$result")) {
                     if (value.size() != 1 || !value.at("$result").is_string())
                         return invalid("result reference must contain only a string $result");
@@ -109,7 +122,7 @@ CommandResult validate_steps(const json& steps, const CommandRegistry& commands,
         const auto checked = check_refs(args);
         if (checked.code != OVL_OK) return checked;
         if (description != catalog.end() && (description->flags & OVL_COMMAND_ARGUMENT_BOOL) &&
-            !args.is_boolean() && !(args.is_object() && args.size() == 1 && args.contains("$result")))
+            !args.is_boolean() && !(args.is_object() && args.size() == 1 && (args.contains("$result") || args.contains("$input") || args.contains("$literal"))))
             return invalid("boolean command needs a boolean argument or result reference at step " + std::to_string(index));
         if (step.contains("saveAs")) {
             if (!step.at("saveAs").is_string()) return invalid("saveAs must be a string");
@@ -439,7 +452,7 @@ CommandResult HotkeyManager::invoke(const std::string& name, const json& argumen
 }
 
 CommandResult HotkeyManager::run_sequence(const json& steps, std::stop_token stop,
-                                          OperationManager::Progress progress, const std::string& caller) {
+                                          OperationManager::Progress progress, const std::string& caller, const json& inputs) {
     if (!steps.is_array() || steps.empty() || steps.size() > 64) return invalid("sequence needs 1 to 64 steps");
     static thread_local unsigned depth = 0;
     if (depth >= 8) return invalid("command sequence nesting limit reached");
@@ -461,7 +474,7 @@ CommandResult HotkeyManager::run_sequence(const json& steps, std::stop_token sto
                 if (stop.stop_requested()) return {OVL_BUSY,
                     json{{"failedStep", index}, {"completed", completed}}.dump(), "sequence canceled"};
                 if (progress) progress(json{{"step", index}, {"repeat", count}, {"completed", completed}}.dump());
-                const json args = resolve_arguments(step.value("args", json::object()), results);
+                const json args = resolve_arguments(step.value("args", json::object()), results, inputs);
                 auto response = invoke(step.at("command").get<std::string>(), args, stop, caller);
                 if (response.code != OVL_OK) return {response.code,
                     json{{"failedStep", index}, {"completed", completed}}.dump(), response.error};
@@ -508,8 +521,8 @@ CommandResult HotkeyManager::run_sequence(const json& steps, std::stop_token sto
     }
 }
 
-CommandResult HotkeyManager::schedule_sequence(const json& steps, const std::string& binding_id) {
-    if (!operations_) return run_sequence(steps);
+CommandResult HotkeyManager::schedule_sequence(const json& steps, const std::string& binding_id, const json& inputs) {
+    if (!operations_) return run_sequence(steps, {}, {}, {}, inputs);
     // Keep the in-flight check and reservation atomic for a single binding.
     std::unique_lock lock(mutex_, std::defer_lock);
     if (!binding_id.empty()) {
@@ -523,8 +536,8 @@ CommandResult HotkeyManager::schedule_sequence(const json& steps, const std::str
     }
     const auto caller = caller_lookup_ ? caller_lookup_() : std::string{};
     const auto id = operations_->schedule_progress(binding_id.empty() ? "hotkey.sequence" : binding_id,
-        std::chrono::milliseconds(0), [this, steps, caller](std::stop_token stop, OperationManager::Progress progress) {
-            return run_sequence(steps, stop, std::move(progress), caller);
+        std::chrono::milliseconds(0), [this, steps, caller, inputs](std::stop_token stop, OperationManager::Progress progress) {
+            return run_sequence(steps, stop, std::move(progress), caller, inputs);
     });
     if (!id) return {OVL_BUSY, {}, "operation queue is full"};
     if (!binding_id.empty()) running_[binding_id] = id;
@@ -637,7 +650,8 @@ bool HotkeyManager::dispatch(const RoutedInputEvent& event) {
             binding = held->second;
             held_.erase(held);
             if (binding.value("mode", "press") == "hold" && std::any_of(held_.begin(), held_.end(),
-                [&](const auto& item) { return item.second.value("id", "") == binding.value("id", ""); })) return true;
+                [&](const auto& item) { return item.second.value("id", "") == binding.value("id", ""); }))
+                return !(modifier && binding.value("context", "global") == "global");
             release = true;
             if (const auto used = modifier_used_.find(key); used != modifier_used_.end()) {
                 delayed_modifier = true;
@@ -645,7 +659,8 @@ bool HotkeyManager::dispatch(const RoutedInputEvent& event) {
                 modifier_used_.erase(used);
             }
         } else {
-            if (held != held_.end() && !held->second.value("holdModifiers", 0u)) return true;
+            if (held != held_.end() && !held->second.value("holdModifiers", 0u))
+                return !(modifier && held->second.value("context", "global") == "global");
             if (event.flags & OVL_INPUT_FLAG_REPEAT) return held != held_.end();
             const auto& effective = effective_locked();
             for (auto it = effective.begin(); it != effective.end(); ++it) {
@@ -675,7 +690,8 @@ bool HotkeyManager::dispatch(const RoutedInputEvent& event) {
                 if (event.flags & InputFlagCaptured) captured_holds_.insert(key);
                 else captured_holds_.erase(key);
             }
-            if (already_held && !binding.value("holdModifiers", 0u)) return true;
+            if (already_held && !binding.value("holdModifiers", 0u))
+                return !(modifier && binding.value("context", "global") == "global");
             if (modifier &&
                 binding.value("mode", "press") != "hold") {
                 modifier_used_[key] = modifier_used_.size() != 0;
@@ -697,7 +713,9 @@ bool HotkeyManager::dispatch(const RoutedInputEvent& event) {
     }
     // A tap-only modifier's keydown was deliberately delivered to the text
     // target. Deliver its matching keyup too, even when the tap runs a command.
-    return !delayed_modifier;
+    // Global modifier holds (for example Ctrl-to-edit) observe the chord;
+    // native/CEF targets must still receive the modifier for copy/paste.
+    return !delayed_modifier && !(modifier && binding.value("context", "global") == "global");
 }
 
 CommandResult HotkeyManager::commit_overrides(json next, const json& request) {
@@ -799,25 +817,40 @@ CommandResult HotkeyManager::edit(const json& request, const std::string& action
     return commit_overrides(std::move(next), request);
 }
 
+namespace {
+nlohmann::json hotkey_edit_schema(const std::string& action) {
+    if (action == "put") return nlohmann::json::parse(R"({"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"expectedRevision":{"type":"integer","description":"Optional optimistic concurrency revision from overlay.hotkey.list; a stale value rejects the whole edit.","minimum":0},"binding":{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"name":{"type":"string","description":"Display label for the shortcut."},"key":{"type":"integer","description":"Windows virtual-key code of the trigger key (1\u2013255).","minimum":1,"maximum":255},"modifiers":{"type":"integer","description":"Required modifier bit mask: Shift=1, Control=2, Alt=4, Meta=8; defaults to 0.","minimum":0,"maximum":15},"mode":{"description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press.","enum":["press","toggle","hold"]},"context":{"description":"Required input context; defaults to global.","enum":["global","focus","overlay","text","composing","candidates"]},"enabled":{"type":"boolean","description":"Whether the binding is enabled; defaults to true."},"provider":{"type":"string","description":"Optional input-provider plugin ID that must be active."},"schema":{"type":"string","description":"Optional input-method schema ID that must be active."},"holdModifiers":{"type":"integer","description":"Modifier bits whose release ends a hold binding; must be a subset of modifiers.","minimum":0,"maximum":15},"command":{"type":"string","description":"Boolean command invoked by toggle or hold mode.","minLength":1},"stateCommand":{"type":"string","description":"Command returning the current boolean state for toggle mode.","minLength":1},"down":{"type":"boolean","description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"type":"boolean","description":"Boolean value sent when a hold binding ends; must differ from down."},"steps":{"type":"array","description":"Ordered sequence of 1 to 64 command steps. Each target remains subject to the caller execution scope.","items":{"type":"object","properties":{"command":{"type":"string","description":"Registered command to execute for this step.","minLength":1},"args":{"description":"Target command arguments, validated against that command after resolving nested {\"$result\":\"savedName.field\"} references. Omitted means {}."},"repeat":{"type":"integer","description":"Number of times to execute this step; defaults to 1.","minimum":1,"maximum":32},"saveAs":{"type":"string","description":"Optional name for this step result. Later steps can reference it with $result; periods are not allowed.","pattern":"^[^.]*$"}},"additionalProperties":false,"required":["command"]},"minItems":1,"maxItems":64},"source":{"type":"string","description":"Stored origin label; writes through the user override API normalize it to user."}},"additionalProperties":false,"required":["key"],"allOf":[{"if":{"properties":{"mode":{"const":"hold","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","down","up"],"oneOf":[{"properties":{"down":{"const":true,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":false,"description":"Boolean value sent when a hold binding ends; must differ from down."}}},{"properties":{"down":{"const":false,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":true,"description":"Boolean value sent when a hold binding ends; must differ from down."}}}]}},{"if":{"properties":{"mode":{"const":"toggle","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","stateCommand"]}},{"if":{"anyOf":[{"not":{"required":["mode"]}},{"properties":{"mode":{"const":"press","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]}]},"then":{"required":["steps"]}}],"description":"Complete shortcut binding; its id is supplied by the outer id field."}},"additionalProperties":false,"required":["id","binding"]})");
+    if (action == "remove") return nlohmann::json::parse(R"({"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"expectedRevision":{"type":"integer","description":"Optional optimistic concurrency revision from overlay.hotkey.list; a stale value rejects the whole edit.","minimum":0}},"additionalProperties":false,"required":["id"]})");
+    if (action == "reset") return nlohmann::json::parse(R"({"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"expectedRevision":{"type":"integer","description":"Optional optimistic concurrency revision from overlay.hotkey.list; a stale value rejects the whole edit.","minimum":0},"all":{"type":"boolean","description":"True resets every user override; otherwise reset only id."}},"additionalProperties":false,"anyOf":[{"required":["id"]},{"properties":{"all":{"const":true,"description":"Whether to apply the operation to every stored override."}},"required":["all"]}]})");
+    if (action == "enable") return nlohmann::json::parse(R"({"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"expectedRevision":{"type":"integer","description":"Optional optimistic concurrency revision from overlay.hotkey.list; a stale value rejects the whole edit.","minimum":0},"enabled":{"type":"boolean","description":"New enabled state for the selected binding."}},"additionalProperties":false,"required":["id","enabled"]})");
+    throw std::invalid_argument("unknown shortcut edit");
+}
+}
+
 void HotkeyManager::register_commands() {
-    commands_.register_command({"overlay.hotkey.list", "List host-managed shortcut bindings", 0},
+    commands_.register_command({"overlay.hotkey.list", "List host-managed shortcut bindings", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) { std::lock_guard lock(mutex_); return ok(status_locked()); }, 0);
-    commands_.register_command({"overlay.hotkey.get", "Get one shortcut binding", 0},
+    commands_.register_command({"overlay.hotkey.get", "Get one shortcut binding", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the shortcut binding to address."}},"required":["id"],"type":"object"})"},
         [this](const std::string& args) {
             const auto id = json::parse(args).at("id").get<std::string>();
             std::lock_guard lock(mutex_);
             const auto effective = effective_locked();
             return effective.contains(id) ? ok(effective.at(id)) : CommandResult{OVL_NOT_FOUND, {}, "binding not found"};
         }, 0);
-    commands_.register_command({"overlay.hotkey.validate", "Validate a shortcut binding", 0},
+    commands_.register_command({"overlay.hotkey.validate", "Validate a shortcut binding", 0, {}, {}, {}, {},
+        R"({"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"name":{"type":"string","description":"Display label for the shortcut."},"key":{"type":"integer","description":"Windows virtual-key code of the trigger key (1\u2013255).","minimum":1,"maximum":255},"modifiers":{"type":"integer","description":"Required modifier bit mask: Shift=1, Control=2, Alt=4, Meta=8; defaults to 0.","minimum":0,"maximum":15},"mode":{"description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press.","enum":["press","toggle","hold"]},"context":{"description":"Required input context; defaults to global.","enum":["global","focus","overlay","text","composing","candidates"]},"enabled":{"type":"boolean","description":"Whether the binding is enabled; defaults to true."},"provider":{"type":"string","description":"Optional input-provider plugin ID that must be active."},"schema":{"type":"string","description":"Optional input-method schema ID that must be active."},"holdModifiers":{"type":"integer","description":"Modifier bits whose release ends a hold binding; must be a subset of modifiers.","minimum":0,"maximum":15},"command":{"type":"string","description":"Boolean command invoked by toggle or hold mode.","minLength":1},"stateCommand":{"type":"string","description":"Command returning the current boolean state for toggle mode.","minLength":1},"down":{"type":"boolean","description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"type":"boolean","description":"Boolean value sent when a hold binding ends; must differ from down."},"steps":{"type":"array","description":"Ordered sequence of 1 to 64 command steps. Each target remains subject to the caller execution scope.","items":{"type":"object","properties":{"command":{"type":"string","description":"Registered command to execute for this step.","minLength":1},"args":{"description":"Target command arguments, validated against that command after resolving nested {\"$result\":\"savedName.field\"} references. Omitted means {}."},"repeat":{"type":"integer","description":"Number of times to execute this step; defaults to 1.","minimum":1,"maximum":32},"saveAs":{"type":"string","description":"Optional name for this step result. Later steps can reference it with $result; periods are not allowed.","pattern":"^[^.]*$"}},"additionalProperties":false,"required":["command"]},"minItems":1,"maxItems":64},"source":{"type":"string","description":"Stored origin label; writes through the user override API normalize it to user."}},"additionalProperties":false,"required":["id","key"],"allOf":[{"if":{"properties":{"mode":{"const":"hold","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","down","up"],"oneOf":[{"properties":{"down":{"const":true,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":false,"description":"Boolean value sent when a hold binding ends; must differ from down."}}},{"properties":{"down":{"const":false,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":true,"description":"Boolean value sent when a hold binding ends; must differ from down."}}}]}},{"if":{"properties":{"mode":{"const":"toggle","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","stateCommand"]}},{"if":{"anyOf":[{"not":{"required":["mode"]}},{"properties":{"mode":{"const":"press","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]}]},"then":{"required":["steps"]}}]})"},
         [this](const std::string& args) {
             const auto value = json::parse(args);
             return validate_binding(value, value.value("id", ""));
         }, 0);
     for (const std::string action : {"put", "remove", "reset", "enable"})
-        commands_.register_command({"overlay.hotkey." + action, "Edit a host-managed shortcut binding", 0},
+        commands_.register_command({"overlay.hotkey." + action, "Edit a host-managed shortcut binding", 0, {}, {}, {}, {},
+            hotkey_edit_schema(action).dump()},
             [this, action](const std::string& args) { return edit(json::parse(args), action); }, 0);
-    commands_.register_command({"overlay.hotkey.default.register", "Register a plugin default shortcut", 0},
+    commands_.register_command({"overlay.hotkey.default.register", "Register a plugin default shortcut", 0, {}, {}, {}, {},
+        R"({"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"name":{"type":"string","description":"Display label for the shortcut."},"key":{"type":"integer","description":"Windows virtual-key code of the trigger key (1\u2013255).","minimum":1,"maximum":255},"modifiers":{"type":"integer","description":"Required modifier bit mask: Shift=1, Control=2, Alt=4, Meta=8; defaults to 0.","minimum":0,"maximum":15},"mode":{"description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press.","enum":["press","toggle","hold"]},"context":{"description":"Required input context; defaults to global.","enum":["global","focus","overlay","text","composing","candidates"]},"enabled":{"type":"boolean","description":"Whether the binding is enabled; defaults to true."},"provider":{"type":"string","description":"Optional input-provider plugin ID that must be active."},"schema":{"type":"string","description":"Optional input-method schema ID that must be active."},"holdModifiers":{"type":"integer","description":"Modifier bits whose release ends a hold binding; must be a subset of modifiers.","minimum":0,"maximum":15},"command":{"type":"string","description":"Boolean command invoked by toggle or hold mode.","minLength":1},"stateCommand":{"type":"string","description":"Command returning the current boolean state for toggle mode.","minLength":1},"down":{"type":"boolean","description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"type":"boolean","description":"Boolean value sent when a hold binding ends; must differ from down."},"steps":{"type":"array","description":"Ordered sequence of 1 to 64 command steps. Each target remains subject to the caller execution scope.","items":{"type":"object","properties":{"command":{"type":"string","description":"Registered command to execute for this step.","minLength":1},"args":{"description":"Target command arguments, validated against that command after resolving nested {\"$result\":\"savedName.field\"} references. Omitted means {}."},"repeat":{"type":"integer","description":"Number of times to execute this step; defaults to 1.","minimum":1,"maximum":32},"saveAs":{"type":"string","description":"Optional name for this step result. Later steps can reference it with $result; periods are not allowed.","pattern":"^[^.]*$"}},"additionalProperties":false,"required":["command"]},"minItems":1,"maxItems":64},"source":{"type":"string","description":"Stored origin label; writes through the user override API normalize it to user."}},"additionalProperties":false,"required":["id","key"],"allOf":[{"if":{"properties":{"mode":{"const":"hold","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","down","up"],"oneOf":[{"properties":{"down":{"const":true,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":false,"description":"Boolean value sent when a hold binding ends; must differ from down."}}},{"properties":{"down":{"const":false,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":true,"description":"Boolean value sent when a hold binding ends; must differ from down."}}}]}},{"if":{"properties":{"mode":{"const":"toggle","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","stateCommand"]}},{"if":{"anyOf":[{"not":{"required":["mode"]}},{"properties":{"mode":{"const":"press","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]}]},"then":{"required":["steps"]}}]})"},
         [this](const std::string& args) {
             const auto owner = owner_lookup_ ? owner_lookup_() : std::string{};
             const auto binding = json::parse(args);
@@ -850,7 +883,8 @@ void HotkeyManager::register_commands() {
             std::lock_guard lock(mutex_);
             return ok(status_locked());
         }, 0);
-    commands_.register_command({"overlay.hotkey.default.remove", "Remove a plugin default shortcut", 0},
+    commands_.register_command({"overlay.hotkey.default.remove", "Remove a plugin default shortcut", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the shortcut binding to address."}},"required":["id"],"type":"object"})"},
         [this](const std::string& args) {
             const auto owner = owner_lookup_ ? owner_lookup_() : std::string{};
             const auto id = json::parse(args).at("id").get<std::string>();
@@ -859,7 +893,8 @@ void HotkeyManager::register_commands() {
             if (defaults_.erase(id)) ++availability_generation_;
             return ok(status_locked());
         }, 0);
-    commands_.register_command({"overlay.hotkey.capture.begin", "Capture one shortcut in the host", 0},
+    commands_.register_command({"overlay.hotkey.capture.begin", "Capture one shortcut in the host", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             std::lock_guard lock(mutex_);
             if (capture_error_) return CommandResult{OVL_BUSY, {},
@@ -872,7 +907,8 @@ void HotkeyManager::register_commands() {
             capture_pending_key_ = 0;
             return ok(json{{"capture", capture_id_}});
         }, 0);
-    commands_.register_command({"overlay.hotkey.capture.get", "Read a host key capture", 0},
+    commands_.register_command({"overlay.hotkey.capture.get", "Read a host key capture", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"capture":{"type":"integer","description":"Shortcut capture session ID returned by overlay.hotkey.capture.begin.","minimum":0}},"required":["capture"],"type":"object"})"},
         [this](const std::string& args) {
             const uint64_t id = json::parse(args).at("capture").get<uint64_t>();
             std::lock_guard lock(mutex_);
@@ -884,7 +920,8 @@ void HotkeyManager::register_commands() {
             }
             return ok(json{{"capture", id}, {"key", capture_value_}});
         }, 0);
-    commands_.register_command({"overlay.hotkey.capture.end", "End a host key capture", 0},
+    commands_.register_command({"overlay.hotkey.capture.end", "End a host key capture", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"capture":{"type":"integer","description":"Shortcut capture session ID returned by overlay.hotkey.capture.begin.","minimum":0}},"required":["capture"],"type":"object"})"},
         [this](const std::string& args) {
             const uint64_t id = json::parse(args).at("capture").get<uint64_t>();
             std::lock_guard lock(mutex_);
@@ -895,19 +932,22 @@ void HotkeyManager::register_commands() {
             capture_pending_key_ = 0;
             return ok(value);
         }, 0);
-    commands_.register_command({"overlay.hotkey.export", "Export host shortcut configuration", 0},
+    commands_.register_command({"overlay.hotkey.export", "Export host shortcut configuration", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             std::lock_guard lock(mutex_);
             return ok(json{{"version", 1}, {"revision", revision_}, {"overrides", overrides_}});
         }, 0);
-    commands_.register_command({"overlay.hotkey.import", "Import host shortcut configuration", 0},
+    commands_.register_command({"overlay.hotkey.import", "Import host shortcut configuration", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"expectedRevision":{"type":"integer","description":"Optional optimistic concurrency revision from overlay.hotkey.list; a stale value rejects the whole edit.","minimum":0},"overrides":{"type":"object","additionalProperties":{"anyOf":[{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"name":{"type":"string","description":"Display label for the shortcut."},"key":{"type":"integer","description":"Windows virtual-key code of the trigger key (1\u2013255).","minimum":1,"maximum":255},"modifiers":{"type":"integer","description":"Required modifier bit mask: Shift=1, Control=2, Alt=4, Meta=8; defaults to 0.","minimum":0,"maximum":15},"mode":{"description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press.","enum":["press","toggle","hold"]},"context":{"description":"Required input context; defaults to global.","enum":["global","focus","overlay","text","composing","candidates"]},"enabled":{"type":"boolean","description":"Whether the binding is enabled; defaults to true."},"provider":{"type":"string","description":"Optional input-provider plugin ID that must be active."},"schema":{"type":"string","description":"Optional input-method schema ID that must be active."},"holdModifiers":{"type":"integer","description":"Modifier bits whose release ends a hold binding; must be a subset of modifiers.","minimum":0,"maximum":15},"command":{"type":"string","description":"Boolean command invoked by toggle or hold mode.","minLength":1},"stateCommand":{"type":"string","description":"Command returning the current boolean state for toggle mode.","minLength":1},"down":{"type":"boolean","description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"type":"boolean","description":"Boolean value sent when a hold binding ends; must differ from down."},"steps":{"type":"array","description":"Ordered sequence of 1 to 64 command steps. Each target remains subject to the caller execution scope.","items":{"type":"object","properties":{"command":{"type":"string","description":"Registered command to execute for this step.","minLength":1},"args":{"description":"Target command arguments, validated against that command after resolving nested {\"$result\":\"savedName.field\"} references. Omitted means {}."},"repeat":{"type":"integer","description":"Number of times to execute this step; defaults to 1.","minimum":1,"maximum":32},"saveAs":{"type":"string","description":"Optional name for this step result. Later steps can reference it with $result; periods are not allowed.","pattern":"^[^.]*$"}},"additionalProperties":false,"required":["command"]},"minItems":1,"maxItems":64},"source":{"type":"string","description":"Stored origin label; writes through the user override API normalize it to user."}},"additionalProperties":false,"required":["id","key"],"allOf":[{"if":{"properties":{"mode":{"const":"hold","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","down","up"],"oneOf":[{"properties":{"down":{"const":true,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":false,"description":"Boolean value sent when a hold binding ends; must differ from down."}}},{"properties":{"down":{"const":false,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":true,"description":"Boolean value sent when a hold binding ends; must differ from down."}}}]}},{"if":{"properties":{"mode":{"const":"toggle","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","stateCommand"]}},{"if":{"anyOf":[{"not":{"required":["mode"]}},{"properties":{"mode":{"const":"press","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]}]},"then":{"required":["steps"]}}]},{"type":"object","properties":{"disabled":{"const":true,"description":"True disables the built-in binding without deleting its default definition."}},"additionalProperties":false,"required":["disabled"]}]},"description":"Dictionary keyed by shortcut binding ID, containing full user bindings or disabled tombstones."},"revision":{"type":"integer","description":"Revision recorded by the exported hotkey configuration; use expectedRevision for write conflict checking."},"version":{"const":1,"description":"Package version label; optional for selecting an installed package version."}},"required":["version","overrides"],"type":"object"})"},
         [this](const std::string& args) {
             const auto value = json::parse(args);
             if (!value.is_object() || value.value("version", 0) != 1 ||
                 !value.contains("overrides") || !value.at("overrides").is_object()) return invalid("invalid hotkey import");
             return commit_overrides(value.at("overrides"), value);
         }, 0);
-    commands_.register_command({"overlay.hotkey.apply", "Apply shortcut changes atomically", 0},
+    commands_.register_command({"overlay.hotkey.apply", "Apply shortcut changes atomically", 0, {}, {}, {}, {},
+        R"({"type":"object","properties":{"changes":{"type":"array","items":{"oneOf":[{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"binding":{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"name":{"type":"string","description":"Display label for the shortcut."},"key":{"type":"integer","description":"Windows virtual-key code of the trigger key (1\u2013255).","minimum":1,"maximum":255},"modifiers":{"type":"integer","description":"Required modifier bit mask: Shift=1, Control=2, Alt=4, Meta=8; defaults to 0.","minimum":0,"maximum":15},"mode":{"description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press.","enum":["press","toggle","hold"]},"context":{"description":"Required input context; defaults to global.","enum":["global","focus","overlay","text","composing","candidates"]},"enabled":{"type":"boolean","description":"Whether the binding is enabled; defaults to true."},"provider":{"type":"string","description":"Optional input-provider plugin ID that must be active."},"schema":{"type":"string","description":"Optional input-method schema ID that must be active."},"holdModifiers":{"type":"integer","description":"Modifier bits whose release ends a hold binding; must be a subset of modifiers.","minimum":0,"maximum":15},"command":{"type":"string","description":"Boolean command invoked by toggle or hold mode.","minLength":1},"stateCommand":{"type":"string","description":"Command returning the current boolean state for toggle mode.","minLength":1},"down":{"type":"boolean","description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"type":"boolean","description":"Boolean value sent when a hold binding ends; must differ from down."},"steps":{"type":"array","description":"Ordered sequence of 1 to 64 command steps. Each target remains subject to the caller execution scope.","items":{"type":"object","properties":{"command":{"type":"string","description":"Registered command to execute for this step.","minLength":1},"args":{"description":"Target command arguments, validated against that command after resolving nested {\"$result\":\"savedName.field\"} references. Omitted means {}."},"repeat":{"type":"integer","description":"Number of times to execute this step; defaults to 1.","minimum":1,"maximum":32},"saveAs":{"type":"string","description":"Optional name for this step result. Later steps can reference it with $result; periods are not allowed.","pattern":"^[^.]*$"}},"additionalProperties":false,"required":["command"]},"minItems":1,"maxItems":64},"source":{"type":"string","description":"Stored origin label; writes through the user override API normalize it to user."}},"additionalProperties":false,"required":["key"],"allOf":[{"if":{"properties":{"mode":{"const":"hold","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","down","up"],"oneOf":[{"properties":{"down":{"const":true,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":false,"description":"Boolean value sent when a hold binding ends; must differ from down."}}},{"properties":{"down":{"const":false,"description":"Boolean value sent when a hold binding starts; must differ from up."},"up":{"const":true,"description":"Boolean value sent when a hold binding ends; must differ from down."}}}]}},{"if":{"properties":{"mode":{"const":"toggle","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]},"then":{"required":["command","stateCommand"]}},{"if":{"anyOf":[{"not":{"required":["mode"]}},{"properties":{"mode":{"const":"press","description":"press runs steps; toggle negates stateCommand; hold sends down/up on press/release. Defaults to press."}},"required":["mode"]}]},"then":{"required":["steps"]}}],"description":"Complete shortcut binding; its id is supplied by the outer id field."},"action":{"const":"put","description":"Shortcut edit operation."}},"additionalProperties":false,"required":["id","binding","action"]},{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"action":{"const":"remove","description":"Shortcut edit operation."}},"additionalProperties":false,"required":["id","action"]},{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"all":{"type":"boolean","description":"True resets every user override; otherwise reset only id."},"action":{"const":"reset","description":"Shortcut edit operation."}},"additionalProperties":false,"anyOf":[{"required":["id"]},{"properties":{"all":{"const":true,"description":"Whether to apply the operation to every stored override."}},"required":["all"]}],"required":["action"]},{"type":"object","properties":{"id":{"type":"string","description":"Stable shortcut binding identifier; plugin defaults use the calling plugin ID followed by a period.","minLength":1},"enabled":{"type":"boolean","description":"New enabled state for the selected binding."},"action":{"const":"enable","description":"Shortcut edit operation."}},"additionalProperties":false,"required":["id","enabled","action"]}]},"maxItems":128,"description":"Atomic list of shortcut edits; either the complete list succeeds or no configuration change is saved."},"expectedRevision":{"type":"integer","description":"Optional optimistic concurrency revision from overlay.hotkey.list; a stale value rejects the whole edit.","minimum":0}},"additionalProperties":false,"required":["changes"]})"},
         [this](const std::string& args) {
             const auto request = json::parse(args);
             if (!request.is_object() || !request.contains("changes") || !request.at("changes").is_array() ||
@@ -943,7 +983,8 @@ void HotkeyManager::register_commands() {
             }
             return commit_overrides(std::move(next), request);
         }, 0);
-    commands_.register_command({"overlay.hotkey.run", "Run a binding without generating a key event", 0},
+    commands_.register_command({"overlay.hotkey.run", "Run a binding without generating a key event", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the shortcut binding to address."},"targetView":{"type":"integer","description":"Optional View to focus before running the binding."}},"required":["id"],"type":"object"})"},
         [this](const std::string& args) {
             const auto request = json::parse(args);
             const auto id = request.at("id").get<std::string>();
@@ -964,13 +1005,24 @@ void HotkeyManager::register_commands() {
             return ok(json{{"down", json::parse(down.json, nullptr, false)},
                            {"up", json::parse(up.json, nullptr, false)}});
         }, 0);
-    commands_.register_command({"overlay.command.sequence.run", "Run commands in order with result references", 0},
+    commands_.register_command({"overlay.command.sequence.run", "Run commands in order with result references", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"steps":{"type":"array","description":"Ordered sequence of 1 to 64 command steps. Each target remains subject to the caller execution scope.","items":{"type":"object","properties":{"command":{"type":"string","description":"Registered command to execute for this step.","minLength":1},"args":{"description":"Arguments resolved with $result (saved step), $input (execution inputs), or $literal (uninterpreted nested template). Arrays support numeric path segments. Target Schema is checked after resolution."},"repeat":{"type":"integer","description":"Number of times to execute this step; defaults to 1.","minimum":1,"maximum":32},"saveAs":{"type":"string","description":"Optional name for this step result. Later steps can reference it with $result; periods are not allowed.","pattern":"^[^.]*$"}},"additionalProperties":false,"required":["command"]},"minItems":1,"maxItems":64},"inputs":{"type":"object","description":"Execution input variables. Nested {\"$input\":\"path.0.field\"} references preserve JSON types; $literal protects nested templates.","additionalProperties":true},"allowedCommands":{"type":"array","description":"Optional saved command scope, intersected with the current scope; can only narrow permissions.","items":{"type":"string"},"uniqueItems":true}},"required":["steps"],"type":"object"})"},
         [this](const std::string& args) {
             const auto request = json::parse(args);
             if (!request.is_object() || !request.contains("steps")) return invalid("steps are required");
             const auto checked = validate_steps(request.at("steps"), commands_, true);
             if (checked.code != OVL_OK) return checked;
-            return schedule_sequence(request.at("steps"));
+            auto allowed = CommandScope::current();
+            if (request.contains("allowedCommands")) {
+                auto narrowed = std::make_shared<std::unordered_set<std::string>>();
+                for (const auto& name : request.at("allowedCommands")) {
+                    const auto command = name.get<std::string>();
+                    if (!allowed || allowed->contains(command)) narrowed->insert(command);
+                }
+                allowed = narrowed;
+            }
+            CommandScope scope(allowed);
+            return schedule_sequence(request.at("steps"), {}, request.value("inputs", json::object()));
         }, 0);
 }
 

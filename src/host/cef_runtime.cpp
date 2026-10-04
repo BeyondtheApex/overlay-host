@@ -33,6 +33,10 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#if defined(_MSC_VER) && !_HAS_EXCEPTIONS
+#error Overlay CEF bridge requires the same exception ABI as the host
+#endif
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <shellapi.h>
@@ -48,6 +52,19 @@ constexpr char kHostCallMessage[] = "overlay.host.call";
 constexpr char kHostResponseMessage[] = "overlay.host.response";
 constexpr char kHostEventMessage[] = "overlay.host.event";
 constexpr char kInputTraceMessage[] = "overlay.input.trace";
+
+// OnAfterCreated runs inside Chromium's browser construction. Closing there
+// can destroy services that the rest of construction still needs. A plugin
+// may fail (or be stopped) while CreateBrowser is pending, so always finish
+// construction before honoring its close request.
+class CloseBrowserTask final : public CefTask {
+public:
+    explicit CloseBrowserTask(CefRefPtr<CefBrowser> browser) : browser_(std::move(browser)) {}
+    void Execute() override { browser_->GetHost()->CloseBrowser(true); }
+private:
+    CefRefPtr<CefBrowser> browser_;
+    IMPLEMENT_REFCOUNTING(CloseBrowserTask);
+};
 
 class HostResponseTask final : public CefTask {
 public:
@@ -587,9 +604,10 @@ public:
         }
         if (name == kHostCallMessage && args && args->GetSize() > 0) {
             nlohmann::json request;
+            int64_t request_id = 0;
             try {
                 request = nlohmann::json::parse(args->GetString(0).ToString());
-                const auto request_id = request.value("id", 0);
+                request_id = request.value("id", int64_t{0});
                 if (!expose_host_api_ || !host_call_ || !frame || !frame->IsMain()) {
                     nlohmann::json response{{"id", request_id}, {"ok", false}, {"error", "host API is unavailable for this page"}};
                     auto reply = CefProcessMessage::Create(kHostResponseMessage);
@@ -616,6 +634,9 @@ public:
                     } catch (const std::exception& exception) {
                         response["ok"] = false;
                         response["error"] = exception.what();
+                    } catch (...) {
+                        response["ok"] = false;
+                        response["error"] = "host command failed";
                     }
                     auto reply = CefProcessMessage::Create(kHostResponseMessage);
                     reply->GetArgumentList()->SetString(0, response.dump());
@@ -644,7 +665,9 @@ public:
                     frame->SendProcessMessage(PID_RENDERER, reply);
                 }
             } catch (const std::exception& exception) {
-                nlohmann::json response{{"id", request.value("id", 0)}, {"ok", false}, {"error", exception.what()}};
+                // Do not parse the untrusted request again while handling a
+                // parse/type error (e.g. an array or a non-numeric request id).
+                nlohmann::json response{{"id", request_id}, {"ok", false}, {"error", exception.what()}};
                 auto reply = CefProcessMessage::Create(kHostResponseMessage);
                 reply->GetArgumentList()->SetString(0, response.dump());
                 if (frame) frame->SendProcessMessage(PID_RENDERER, reply);
@@ -659,7 +682,7 @@ public:
         browser_id_ = browser->GetIdentifier();
         browser_->GetHost()->WasHidden(!visible_);
         if (requested_zoom_) browser_->GetHost()->SetZoomLevel(*requested_zoom_);
-        if (close_requested_) browser_->GetHost()->CloseBrowser(true);
+        if (close_requested_) CefPostTask(TID_UI, new CloseBrowserTask(browser_));
     }
 
     bool DoClose(CefRefPtr<CefBrowser>) override { return false; }
@@ -693,6 +716,8 @@ public:
     }
 
     void OnPopupShow(CefRefPtr<CefBrowser>, bool show) override {
+        if (std::getenv("OVERLAY_INPUT_TRACE"))
+            std::cerr << "cef-popup page=" << page_id_ << " show=" << show << " visible=" << visible_ << '\n';
         popup_visible_ = show;
         if (popup_callback_) popup_callback_(page_id_, show, popup_rect_.x, popup_rect_.y,
                                              static_cast<uint32_t>(std::max(0, popup_rect_.width)),
@@ -700,6 +725,8 @@ public:
     }
 
     void OnPopupSize(CefRefPtr<CefBrowser> browser, const CefRect& rect) override {
+        if (std::getenv("OVERLAY_INPUT_TRACE"))
+            std::cerr << "cef-popup page=" << page_id_ << " rect=" << rect.x << ',' << rect.y << ',' << rect.width << ',' << rect.height << '\n';
         popup_rect_ = rect;
         if (popup_visible_ && popup_callback_) popup_callback_(page_id_, true, rect.x, rect.y,
             static_cast<uint32_t>(std::max(0, rect.width)), static_cast<uint32_t>(std::max(0, rect.height)));
@@ -755,8 +782,9 @@ public:
         }
     }
     void request_close() {
+        if (close_requested_) return;
         close_requested_ = true;
-        if (browser_) browser_->GetHost()->CloseBrowser(true);
+        if (browser_) CefPostTask(TID_UI, new CloseBrowserTask(browser_));
     }
     void set_zoom(double level) {
         requested_zoom_ = level;
@@ -1407,15 +1435,9 @@ void CefRuntime::shutdown() {
     host_calls_ready_.notify_one();
     if (host_call_worker_.joinable()) host_call_worker_.join();
     close_all_pages();
-    for (int iteration = 0; iteration < 500; ++iteration) {
-        bool pending = false;
-        for (const auto& client : clients_) {
-            if (client && !client->closed()) {
-                pending = true;
-                break;
-            }
-        }
-        if (!pending) break;
+    // Pending creates also need pumping: a null browser_ does not mean the
+    // client has closed. Only OnBeforeClose removes a successfully queued one.
+    for (int iteration = 0; iteration < 5000 && !clients_.empty(); ++iteration) {
         CefDoMessageLoopWork();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

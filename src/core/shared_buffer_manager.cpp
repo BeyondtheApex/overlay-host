@@ -46,6 +46,20 @@ std::optional<SharedBufferManager::Info> SharedBufferManager::query(uint64_t id)
     return found == entries_.end() ? std::nullopt : std::optional<Info>(found->second.info);
 }
 
+std::optional<SharedBufferManager::Info> SharedBufferManager::append(
+    uint64_t id, uint64_t expected_size, const std::vector<uint8_t>& data, std::string* error) {
+    std::lock_guard lock(mutex_);
+    const auto found=entries_.find(id);
+    if(found==entries_.end()) { if(error)*error="shared buffer not found";return std::nullopt; }
+    auto& entry=found->second;
+    if(entry.data.size()!=expected_size) { if(error)*error="buffer size changed; query before retrying";return std::nullopt; }
+    if(data.empty() || data.size()>262144 || data.size()>capacity_-bytes_used_) {
+        if(error)*error="buffer append requires 1..262144 bytes within available capacity";return std::nullopt;
+    }
+    entry.data.insert(entry.data.end(),data.begin(),data.end());bytes_used_+=data.size();
+    entry.info.size=entry.data.size();++entry.info.generation;return entry.info;
+}
+
 std::vector<SharedBufferManager::Info> SharedBufferManager::list(const std::string& owner) const {
     std::lock_guard lock(mutex_);
     std::vector<Info> result;

@@ -1,4 +1,62 @@
 import { startWebpageToolbars } from './webpage_toolbars.mjs';
+// Result contracts are declared by this plugin alongside its input contracts.
+const commandResults = {
+  "panel": {
+    "type": "object",
+    "properties": {
+      "panel": {
+        "type": "string",
+        "description": "Selected workspace manager panel.",
+        "enum": [
+          "browser",
+          "runtime",
+          "scene",
+          "plugins",
+          "shortcuts",
+          "settings",
+          "history",
+          "downloads",
+          "archive"
+        ]
+      }
+    },
+    "required": [
+      "panel"
+    ],
+    "additionalProperties": false
+  },
+  "opened": {
+    "type": "object",
+    "properties": {
+      "window": {
+        "type": "integer",
+        "description": "Native manager window ID.",
+        "minimum": 0
+      },
+      "panel": {
+        "type": "string",
+        "description": "Selected workspace manager panel.",
+        "enum": [
+          "browser",
+          "runtime",
+          "scene",
+          "plugins",
+          "shortcuts",
+          "settings",
+          "history",
+          "downloads",
+          "archive"
+        ]
+      }
+    },
+    "required": [
+      "window",
+      "panel"
+    ],
+    "additionalProperties": false
+  }
+};
+
 export async function activate(overlay: any) {
   startWebpageToolbars(overlay);
   const existing = await overlay.host.call('overlay.workspace.list');
@@ -29,8 +87,10 @@ export async function activate(overlay: any) {
     await overlay.host.call('overlay.page.event', {page: page.page, method: 'host.manager.changed', payload: {panel}});
     return {panel};
   };
-  overlay.commands.register('overlay.manager.panel.get', 'Get the selected manager panel', () => ({panel}));
-  overlay.commands.register('overlay.manager.panel.set', 'Select the manager panel', (args: any) => setPanel(args.panel));
+  overlay.commands.register('overlay.manager.panel.get', 'Get the selected manager panel', () => ({panel}),
+    {outputSchema:commandResults.panel,inputSchema:{type:'object',additionalProperties:false}});
+  overlay.commands.register('overlay.manager.panel.set', 'Select the manager panel', (args: any) => setPanel(args.panel),
+    {outputSchema:commandResults.panel,inputSchema:{type:'object',required:['panel'],properties:{panel:{description:"Manager panel ID from the supported panel enum.",type:'string',enum:[...panels]}},additionalProperties:false}});
   overlay.commands.register('overlay.manager.open', 'Open or restore the manager window', async (args: any) => {
     if (args?.panel) await setPanel(args.panel);
     const windows = await overlay.host.call('overlay.window.list');
@@ -44,5 +104,5 @@ export async function activate(overlay: any) {
     }
     await overlay.host.call('overlay.window.show', {window: output.window});
     return {window: output.window, panel};
-  });
+  }, {outputSchema:commandResults.opened,inputSchema:{type:'object',properties:{panel:{description:"Manager panel ID from the supported panel enum.",type:'string',enum:[...panels]}},additionalProperties:false}});
 }

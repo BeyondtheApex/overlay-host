@@ -212,6 +212,7 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
             event.flags = keyboard.Flags;
             event.code = keyboard.VKey;
             event.value_x = keyboard.MakeCode | ((keyboard.Flags & RI_KEY_E0) ? 0xe000 : 0);
+            event.extra_information = keyboard.ExtraInformation;
         }
         enqueue_input_event(event);
         return DefWindowProcW(window, message, wparam, lparam);

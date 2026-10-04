@@ -226,12 +226,14 @@ void BrowserWorkspaceController::tick(const std::unordered_set<uint64_t>& observ
 void BrowserWorkspaceController::register_commands() {
     const auto list = [this] { return workspace_json(); };
     control_plane_.commands().register_command(
-        {"overlay.browser.session", "Get the active profile's browser selection", 0},
+        {"overlay.browser.session", "Get the active profile's browser selection", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             return CommandResult{OVL_OK, json{{"activeWorkspace", control_plane_.workspaces().active_workspace()}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.workspace.select", "Persist the selected workspace (including an empty workspace)", 0},
+        {"overlay.workspace.select", "Persist the selected workspace (including an empty workspace)", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"required":["workspace"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             std::string error;
             if (!control_plane_.workspaces().select_workspace(json::parse(arguments).at("workspace").get<uint64_t>(), &error))
@@ -245,10 +247,12 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.workspace.list", "List host-owned workspaces and browser tabs", 0},
+        {"overlay.workspace.list", "List host-owned workspaces and browser tabs", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [list](const std::string&) { return CommandResult{OVL_OK, list(), {}}; }, 0);
     control_plane_.commands().register_command(
-        {"overlay.workspace.cycle", "Select the next or previous workspace", 0},
+        {"overlay.workspace.cycle", "Select the next or previous workspace", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"direction":{"type":"integer","description":"Cycle direction: 1 moves forward, -1 moves backward; defaults to 1."}},"type":"object"})"},
         [this](const std::string& arguments) {
             const int direction = json::parse(arguments).value("direction", 1);
             if (direction != 1 && direction != -1) return CommandResult{OVL_INVALID_ARGUMENT, {}, "direction must be 1 or -1"};
@@ -262,7 +266,8 @@ void BrowserWorkspaceController::register_commands() {
             return control_plane_.execute("overlay.workspace.select", json{{"workspace", workspaces[index].id}}.dump());
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.workspace.create", "Create a browser workspace", 0},
+        {"overlay.workspace.create", "Create a browser workspace", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"name":{"type":"string","description":"Display label for the shortcut."}},"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::string error;
@@ -271,7 +276,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, json{{"workspace", item->id}, {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.history.list", "List recent browser history", 0},
+        {"overlay.history.list", "List recent browser history", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             json result = json::array();
             for (const auto& item : history_.recent())
@@ -279,14 +285,16 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.history.clear", "Clear browser history", 0},
+        {"overlay.history.clear", "Clear browser history", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             std::string error;
             if (!history_.clear(&error)) return CommandResult{OVL_INTERNAL_ERROR, {}, error};
             return CommandResult{OVL_OK, "[]", {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.archive.list", "List archived browser tabs", 0},
+        {"overlay.archive.list", "List archived browser tabs", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) {
             json result = json::array();
             for (const auto& tab : control_plane_.workspaces().archived_tabs())
@@ -295,7 +303,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.archive.restore", "Restore an archived tab to its workspace", 0},
+        {"overlay.archive.restore", "Restore an archived tab to its workspace", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0}},"required":["tab"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const uint64_t tab_id = json::parse(arguments).at("tab").get<uint64_t>();
             const auto tab = control_plane_.workspaces().tab(tab_id);
@@ -308,17 +317,20 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.download.list", "List recent browser downloads", 0},
+        {"overlay.download.list", "List recent browser downloads", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{},"type":"object"})"},
         [this](const std::string&) { return CommandResult{OVL_OK, cef_.downloads_json(), {}}; }, 0);
     control_plane_.commands().register_command(
-        {"overlay.download.cancel", "Cancel an active browser download", 0},
+        {"overlay.download.cancel", "Cancel an active browser download", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"id":{"type":"integer","description":"Identifier of the download to address."}},"required":["id"],"type":"object"})"},
         [this](const std::string& arguments) {
             const int64_t id = json::parse(arguments).at("id").get<int64_t>();
             return cef_.cancel_download(id) ? CommandResult{OVL_OK, "{}", {}} :
                 CommandResult{OVL_NOT_FOUND, {}, "download is no longer active"};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.download.open", "Open a completed download", 0},
+        {"overlay.download.open", "Open a completed download", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"id":{"type":"integer","description":"Identifier of the download to address."}},"required":["id"],"type":"object"})"},
         [this](const std::string& arguments) {
             std::string error;
             if (!cef_.open_download(json::parse(arguments).at("id").get<int64_t>(), &error))
@@ -326,7 +338,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.workspace.rename", "Rename a browser workspace", 0},
+        {"overlay.workspace.rename", "Rename a browser workspace", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"name":{"type":"string","description":"Display label for the shortcut."},"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"required":["workspace","name"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::string error;
@@ -335,7 +348,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.workspace.remove", "Remove a browser workspace and its tabs", 0},
+        {"overlay.workspace.remove", "Remove a browser workspace and its tabs", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"required":["workspace"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             std::vector<TabRecord> removed;
@@ -350,7 +364,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.create", "Create a browser Page in a workspace", 0},
+        {"overlay.tab.create", "Create a browser Page in a workspace", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"title":{"type":"string","description":"Display title for the new window, tab or session."},"url":{"type":"string","description":"URL to load or navigate to."},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."},"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"required":["workspace","url"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             const uint64_t workspace = value.at("workspace").get<uint64_t>();
@@ -393,7 +408,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, json{{"tab", tab->id}, {"page", page}, {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.select", "Select a browser tab", 0},
+        {"overlay.tab.select", "Select a browser tab", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."},"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"required":["workspace","tab"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             const uint64_t workspace = value.at("workspace").get<uint64_t>(), tab = value.at("tab").get<uint64_t>();
@@ -412,7 +428,8 @@ void BrowserWorkspaceController::register_commands() {
                                               {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.cycle", "Select the next or previous tab in a workspace", 0},
+        {"overlay.tab.cycle", "Select the next or previous tab in a workspace", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"direction":{"type":"integer","description":"Cycle direction: 1 moves forward, -1 moves backward; defaults to 1."},"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."},"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"type":"object"})"},
         [this](const std::string& arguments) {
             const auto request = json::parse(arguments);
             const int direction = request.value("direction", 1);
@@ -431,7 +448,8 @@ void BrowserWorkspaceController::register_commands() {
                 {"height", request.value("height", 672u)}}.dump());
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.move", "Move or reorder a browser tab", 0},
+        {"overlay.tab.move", "Move or reorder a browser tab", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"order":{"type":"integer","description":"Sibling drawing order; larger values are ordered after lower values."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0},"workspace":{"type":"integer","description":"Workspace ID from the current profile.","minimum":0}},"required":["tab"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto request = json::parse(arguments);
             const auto tab_id = request.at("tab").get<uint64_t>();
@@ -446,7 +464,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.archive", "Archive a browser tab and release its running Page", 0},
+        {"overlay.tab.archive", "Archive a browser tab and release its running Page", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0}},"required":["tab"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto tab_id = json::parse(arguments).at("tab").get<uint64_t>();
             const auto tab = control_plane_.workspaces().tab(tab_id);
@@ -471,7 +490,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, list(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.pin", "Pin or unpin a Tab's primary View in the desktop scene", 0},
+        {"overlay.tab.pin", "Pin or unpin a Tab's primary View in the desktop scene", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"pinned":{"type":"boolean","description":"Whether the browser tab is pinned to the desktop Overlay."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."}},"required":["tab","pinned"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             const uint64_t tab_id = value.at("tab").get<uint64_t>();
@@ -496,7 +516,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, json{{"tab", tab_id}, {"pinned", pinned}, {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.placement.update", "Update a Tab's 3D placement and persist it", 0},
+        {"overlay.tab.placement.update", "Update a Tab's 3D placement and persist it", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"height":{"type":"integer","description":"Height of the target rectangle or viewport in pixels."},"interactive":{"type":"boolean","description":"Whether this View accepts pointer hit testing and user interaction."},"matrix":{"items":{"type":"number"},"maxItems":16,"minItems":16,"type":"array","description":"Column-major 4\u00d74 local transform (16 numbers); translation is at indices 12, 13 and 14."},"opacity":{"type":"number","description":"View opacity from 0 (transparent) to 1 (opaque)."},"order":{"type":"integer","description":"Sibling drawing order; larger values are ordered after lower values."},"position":{"items":{"type":"number"},"maxItems":3,"minItems":3,"type":"array","description":"Local position vector [x, y, z] in scene units."},"rotation":{"items":{"type":"number"},"maxItems":3,"minItems":3,"type":"array","description":"Local Euler rotation [x, y, z] in radians, composed in Z-Y-X order; defaults to [0, 0, 0]."},"scale":{"items":{"type":"number"},"maxItems":3,"minItems":3,"type":"array","description":"Local scale factors [x, y, z]."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0},"visible":{"type":"boolean","description":"Whether this scene element participates in rendering."},"width":{"type":"integer","description":"Width of the target rectangle or viewport in pixels."}},"required":["tab"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const auto value = json::parse(arguments);
             const uint64_t tab_id = value.at("tab").get<uint64_t>();
@@ -505,8 +526,9 @@ void BrowserWorkspaceController::register_commands() {
             std::string error;
             const ovl_id page = ensure_page(tab_id, value.value("width", 948u), value.value("height", 672u), &error);
             if (!page) return CommandResult{OVL_INTERNAL_ERROR, {}, error};
-            json update = value;
-            update["page"] = page;
+            json update{{"page", page}};
+            for (const char* field : {"matrix", "position", "rotation", "scale", "order", "visible", "opacity", "interactive"})
+                if (value.contains(field)) update[field] = value.at(field);
             const auto changed = control_plane_.execute("overlay.page.update", update.dump());
             if (changed.code != OVL_OK) return changed;
             const auto info = control_plane_.execute("overlay.page.scene", json{{"page", page}}.dump());
@@ -520,7 +542,8 @@ void BrowserWorkspaceController::register_commands() {
             return CommandResult{OVL_OK, json{{"tab", tab_id}, {"pinned", record->pinned}, {"workspaces", json::parse(list())}}.dump(), {}};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.navigate", "Navigate a browser tab", 0},
+        {"overlay.tab.navigate", "Navigate a browser tab", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"ignoreCache":{"type":"boolean","description":"Whether reloading bypasses the browser cache; defaults to false."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0},"url":{"type":"string","description":"URL to load or navigate to."}},"required":["tab","url"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto value = json::parse(arguments);
             const uint64_t tab = value.at("tab").get<uint64_t>();
@@ -544,10 +567,14 @@ void BrowserWorkspaceController::register_commands() {
             cef_.reload_page(page, request.value("ignoreCache", false));
         return ok ? CommandResult{OVL_OK, json{{"tab", tab}}.dump(), {}} : CommandResult{OVL_NOT_FOUND, {}, "tab page is not available"};
     };
-    control_plane_.commands().register_command({"overlay.tab.back", "Go back in a browser tab", 0}, [navigation](const std::string& a) { return navigation(a, -1); }, 0);
-    control_plane_.commands().register_command({"overlay.tab.forward", "Go forward in a browser tab", 0}, [navigation](const std::string& a) { return navigation(a, 1); }, 0);
-    control_plane_.commands().register_command({"overlay.tab.reload", "Reload a browser tab", 0}, [navigation](const std::string& a) { return navigation(a, 0); }, 0);
-    control_plane_.commands().register_command({"overlay.page.reload", "Reload a managed Page", 0},
+    control_plane_.commands().register_command({"overlay.tab.back", "Go back in a browser tab", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"ignoreCache":{"type":"boolean","description":"Whether reloading bypasses the browser cache; defaults to false."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0}},"required":["tab"],"type":"object"})"}, [navigation](const std::string& a) { return navigation(a, -1); }, 0);
+    control_plane_.commands().register_command({"overlay.tab.forward", "Go forward in a browser tab", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"ignoreCache":{"type":"boolean","description":"Whether reloading bypasses the browser cache; defaults to false."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0}},"required":["tab"],"type":"object"})"}, [navigation](const std::string& a) { return navigation(a, 1); }, 0);
+    control_plane_.commands().register_command({"overlay.tab.reload", "Reload a browser tab", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"ignoreCache":{"type":"boolean","description":"Whether reloading bypasses the browser cache; defaults to false."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0}},"required":["tab"],"type":"object"})"}, [navigation](const std::string& a) { return navigation(a, 0); }, 0);
+    control_plane_.commands().register_command({"overlay.page.reload", "Reload a managed Page", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"ignoreCache":{"type":"boolean","description":"Whether reloading bypasses the browser cache; defaults to false."},"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"required":["page"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto request = json::parse(arguments);
             const auto page = request.at("page").get<ovl_id>();
@@ -556,7 +583,8 @@ void BrowserWorkspaceController::register_commands() {
                 CommandResult{OVL_NOT_FOUND, {}, "Page is not available"};
         }, 0);
     control_plane_.commands().register_command(
-        {"overlay.tab.close", "Close a browser tab", 0},
+        {"overlay.tab.close", "Close a browser tab", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"ignoreCache":{"type":"boolean","description":"Whether reloading bypasses the browser cache; defaults to false."},"tab":{"type":"integer","description":"Browser tab ID in the current profile.","minimum":0}},"required":["tab"],"type":"object"})"},
         [this, list](const std::string& arguments) {
             const uint64_t tab = json::parse(arguments).at("tab").get<uint64_t>();
             const auto record = control_plane_.workspaces().tab(tab);

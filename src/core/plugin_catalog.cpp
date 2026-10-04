@@ -22,6 +22,15 @@ using nlohmann::json;
 
 namespace {
 
+// Catalog readers remain available while activation calls back into the host.
+// Mutators reject reentry until the current transaction has regained its lock.
+struct LifecycleUnlock {
+    std::mutex& mutex;
+    bool& active;
+    LifecycleUnlock(std::mutex& mutex, bool& active) : mutex(mutex), active(active) { active = true; mutex.unlock(); }
+    ~LifecycleUnlock() { mutex.lock(); active = false; }
+};
+
 bool valid_component(const std::string& value) {
     const std::filesystem::path path(value);
     return !value.empty() && value != "." && value != ".." && path.filename() == path;
@@ -82,6 +91,48 @@ std::filesystem::path find_archive_package_root(const std::filesystem::path& sta
 
 PluginCatalog::PluginCatalog(PluginManager& native_plugins, ScriptPluginManager& script_plugins)
     : native_plugins_(native_plugins), script_plugins_(script_plugins) {}
+
+bool PluginCatalog::sync_distribution(const std::filesystem::path& file, std::string* error) {
+    std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
+    const auto before = packages_;
+    try {
+        json distribution;
+        if (!read_json_file(file, distribution, error)) return false;
+        const auto root = std::filesystem::weakly_canonical(file.parent_path());
+        for (const auto& item : distribution.at("packages")) {
+            const auto relative = std::filesystem::path(item.at("path").get<std::string>());
+            const auto path = std::filesystem::weakly_canonical(root / relative);
+            if (relative.is_absolute() || path.lexically_relative(root).generic_string().starts_with(".."))
+                throw std::runtime_error("bundled package path escapes distribution");
+            if (!std::filesystem::exists(path / "plugin.json") && item.value("optional", false)) continue;
+            json manifest;
+            if (!read_json_file(path / "plugin.json", manifest, error)) { packages_ = before; return false; }
+            const auto id = manifest.at("id").get<std::string>();
+            const auto version = manifest.at("version").get<std::string>();
+            const auto kind = manifest.at("kind").get<std::string>();
+            if (!valid_component(id) || !valid_component(version) || (kind != "native" && kind != "script"))
+                throw std::runtime_error("invalid bundled plugin manifest");
+            if (std::find(removed_bundles_.begin(), removed_bundles_.end(), id) != removed_bundles_.end()) continue;
+            auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
+                return package.scope == "global" && package.id == id;
+            });
+            if (found == packages_.end()) {
+                packages_.push_back({id, version, kind, path, item.value("enabled", true), true,
+                    manifest.value("backgroundService", false), "global", true});
+            } else if (found->bundled) {
+                // Preserve enabled state and all user-installed overrides.
+                found->version = version;
+                found->kind = kind;
+                found->path = path;
+                found->background_service = manifest.value("backgroundService", false);
+            }
+        }
+        if (save_registry("global", error)) return true;
+    } catch (const std::exception& exception) { if (error) *error = exception.what(); }
+    packages_ = before;
+    return false;
+}
 
 void PluginCatalog::set_root(std::filesystem::path root) {
     std::lock_guard lock(mutex_);
@@ -144,6 +195,7 @@ bool PluginCatalog::load_registry(const std::string& scope, std::string* error) 
             return true;
         }
         if (value.at("version") != 1) throw std::runtime_error("unsupported plugin registry schema version");
+        if (scope == "global") removed_bundles_ = value.value("removedBundles", std::vector<std::string>{});
         std::vector<Package> loaded;
         for (const auto& item : value.value("packages", json::array())) {
             Package package;
@@ -160,6 +212,7 @@ bool PluginCatalog::load_registry(const std::string& scope, std::string* error) 
             package.enabled = item.value("enabled", false);
             package.background_service = item.value("backgroundService", false);
             package.scope = scope;
+            package.bundled = item.value("bundled", false);
             if (package.kind != "native" && package.kind != "script") throw std::runtime_error("unsupported package kind");
             loaded.push_back(std::move(package));
         }
@@ -187,9 +240,11 @@ bool PluginCatalog::save_registry(const std::string& scope, std::string* error) 
         json packages = json::array();
         for (const Package& package : packages_) if (package.scope == scope) packages.push_back({{"id", package.id}, {"version", package.version},
             {"kind", package.kind}, {"enabled", package.enabled}, {"linked", package.linked},
-            {"backgroundService", package.background_service},
+            {"backgroundService", package.background_service}, {"bundled", package.bundled},
             {"path", package.path.string()}});
-        return write_json_file(root / "registry.json", json{{"version", 1}, {"packages", packages}}, error);
+        json registry{{"version", 1}, {"packages", packages}};
+        if (scope == "global") registry["removedBundles"] = removed_bundles_;
+        return write_json_file(root / "registry.json", registry, error);
     } catch (const std::exception& exception) {
         if (error) *error = "failed to save plugin registry: " + std::string(exception.what());
         return false;
@@ -197,14 +252,51 @@ bool PluginCatalog::save_registry(const std::string& scope, std::string* error) 
 }
 
 bool PluginCatalog::activate(Package& package, std::string* error) {
-    if (package.kind == "native") {
-        native_plugins_.set_storage_root(root_for(package.scope));
-        return native_plugins_.load(package.path, package.id, package.version, error);
+    const auto running = package.kind == "native" ? native_plugins_.list() : script_plugins_.list();
+    if (std::find(running.begin(), running.end(), package.id) != running.end()) {
+        if (package.kind != "script" || script_plugins_.failure(package.id).empty()) return true;
+        if (!deactivate(package.id, error)) return false;
     }
-    return script_plugins_.load(package.path, package.id, package.version, error);
+    if (std::find(activation_stack_.begin(), activation_stack_.end(), package.id) != activation_stack_.end()) {
+        if (error) *error = "plugin dependency cycle at " + package.id;
+        return false;
+    }
+    activation_stack_.push_back(package.id);
+    struct Pop { std::vector<std::string>& stack; ~Pop() { stack.pop_back(); } } pop{activation_stack_};
+    json manifest;
+    if (!read_json_file(package.path / "plugin.json", manifest, error) || !manifest.is_object()) return false;
+    for (const auto key : {"dependencies", "optionalDependencies"}) {
+        if (!manifest.contains(key)) continue;
+        if (!manifest.at(key).is_array()) { if (error) *error = std::string(key) + " must be an array of plugin IDs"; return false; }
+        for (const auto& dependency : manifest.at(key)) {
+            if (!dependency.is_string()) { if (error) *error = "plugin dependency must be an ID string"; return false; }
+            const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& other) {
+                return other.id == dependency.get<std::string>() && other.enabled && !shadowed(other);
+            });
+            if (found == packages_.end()) {
+                if (std::string_view(key) == "optionalDependencies") continue;
+                if (error) *error = "required plugin is absent or disabled: " + dependency.get<std::string>();
+                return false;
+            }
+            std::string dependency_error;
+            if (!activate(*found, &dependency_error) && std::string_view(key) == "dependencies") {
+                if (error) *error = dependency_error;
+                return false;
+            }
+        }
+    }
+    const auto snapshot = package;
+    const auto storage_root = root_for(package.scope);
+    LifecycleUnlock unlock(mutex_, lifecycle_active_);
+    if (package.kind == "native") {
+        native_plugins_.set_storage_root(storage_root);
+        return native_plugins_.load(snapshot.path, snapshot.id, snapshot.version, error);
+    }
+    return script_plugins_.load(snapshot.path, snapshot.id, snapshot.version, error);
 }
 
 bool PluginCatalog::deactivate(const std::string& id, std::string* error) {
+    LifecycleUnlock unlock(mutex_, lifecycle_active_);
     const auto native_ids = native_plugins_.list();
     if (std::find(native_ids.begin(), native_ids.end(), id) != native_ids.end()) {
         return native_plugins_.stop(id, error);
@@ -216,9 +308,28 @@ bool PluginCatalog::deactivate(const std::string& id, std::string* error) {
     return true;
 }
 
+bool PluginCatalog::has_running_dependents(const std::string& id, std::string* error) const {
+    const auto native = native_plugins_.runtime_info();
+    for (const auto& package : packages_) {
+        if (package.id == id || !package.enabled || shadowed(package)) continue;
+        const bool active = package.kind == "script" ? script_plugins_.running(package.id) :
+            std::any_of(native.begin(), native.end(), [&](const auto& runtime) { return runtime.id == package.id; });
+        if (!active) continue;
+        json manifest;
+        if (!read_json_file(package.path / "plugin.json", manifest, error)) return true;
+        const auto dependencies = manifest.value("dependencies", json::array());
+        if (std::find(dependencies.begin(), dependencies.end(), json(id)) != dependencies.end()) {
+            if (error) *error = "plugin is required by running package: " + package.id;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool PluginCatalog::install(const std::filesystem::path& source, std::string id, std::string version,
                             std::string kind, bool enable, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     const auto& root = root_for(scope);
     if (std::filesystem::is_regular_file(source) && source.extension() == ".zip") {
@@ -247,6 +358,7 @@ bool PluginCatalog::install(const std::filesystem::path& source, std::string id,
 bool PluginCatalog::link(const std::filesystem::path& source, std::string id, std::string version,
                          std::string kind, bool enable, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     return install_locked(source, std::move(id), std::move(version), std::move(kind), enable, true, error, scope);
 }
@@ -374,6 +486,7 @@ bool PluginCatalog::install_locked(const std::filesystem::path& source, std::str
 
 bool PluginCatalog::enable(const std::string& id, const std::string& version, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
         return package.scope == scope && package.id == id && (version.empty() || package.version == version);
@@ -425,6 +538,7 @@ bool PluginCatalog::enable(const std::string& id, const std::string& version, st
 
 bool PluginCatalog::disable(const std::string& id, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     auto previous = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
         return package.scope == scope && package.id == id && package.enabled;
@@ -435,6 +549,7 @@ bool PluginCatalog::disable(const std::string& id, std::string* error, const std
     }
     const auto previous_index = static_cast<size_t>(std::distance(packages_.begin(), previous));
     std::string stop_error;
+    if (previous != packages_.end() && !shadowed(*previous) && has_running_dependents(id, error)) return false;
     if (previous != packages_.end() && !shadowed(*previous) && !deactivate(id, &stop_error)) {
         if (error) *error = stop_error;
         return false;
@@ -472,34 +587,37 @@ bool PluginCatalog::disable(const std::string& id, std::string* error, const std
 
 bool PluginCatalog::start_runtime(const std::string& id, const std::string& version, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-        return package.scope == scope && package.id == id && (version.empty() || package.version == version);
+        return package.scope == scope && package.id == id && (version.empty() ? package.enabled : package.version == version);
     });
     if (found == packages_.end()) { if (error) *error = "installed plugin version not found"; return false; }
     if (!found->enabled) { if (error) *error = "plugin is disabled"; return false; }
     if (shadowed(*found)) { if (error) *error = "profile plugin is shadowed by a global plugin"; return false; }
     const auto native = native_plugins_.list();
-    const auto script = script_plugins_.list();
     if ((found->kind == "native" && std::find(native.begin(), native.end(), id) != native.end()) ||
-        (found->kind == "script" && std::find(script.begin(), script.end(), id) != script.end())) return true;
+        (found->kind == "script" && script_plugins_.running(id))) return true;
     return activate(*found, error);
 }
 
 bool PluginCatalog::stop_runtime(const std::string& id, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
-        return package.scope == scope && package.id == id;
+        return package.scope == scope && package.id == id && package.enabled;
     });
     if (found == packages_.end()) { if (error) *error = "installed plugin not found"; return false; }
     if (!found->enabled) { if (error) *error = "plugin is disabled"; return false; }
     if (shadowed(*found)) return true;
+    if (has_running_dependents(id, error)) return false;
     return deactivate(id, error);
 }
 
 bool PluginCatalog::remove(const std::string& id, const std::string& version, std::string* error, const std::string& scope) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
     if (scope != "global" && scope != "profile") { if (error) *error = "invalid plugin scope"; return false; }
     const auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
         return package.scope == scope && package.id == id && (version.empty() || package.version == version);
@@ -511,6 +629,7 @@ bool PluginCatalog::remove(const std::string& id, const std::string& version, st
     const Package removed = *found;
     const size_t removed_index = static_cast<size_t>(std::distance(packages_.begin(), found));
     if (removed.enabled && !shadowed(removed)) {
+        if (has_running_dependents(id, error)) return false;
         std::string stop_error;
         if (!deactivate(id, &stop_error)) { if (error) *error = stop_error; return false; }
     }
@@ -555,8 +674,10 @@ bool PluginCatalog::remove(const std::string& id, const std::string& version, st
             return false;
         }
     }
+    if (removed.bundled) removed_bundles_.push_back(removed.id);
     packages_.erase(packages_.begin() + removed_index);
     if (!save_registry(scope, error)) {
+        if (removed.bundled) removed_bundles_.pop_back();
         packages_.insert(packages_.begin() + removed_index, removed);
         if (!removed.linked) {
             std::error_code move_error;
@@ -576,27 +697,33 @@ bool PluginCatalog::remove(const std::string& id, const std::string& version, st
 
 bool PluginCatalog::restore(std::string* error) {
     std::lock_guard lock(mutex_);
+    if (lifecycle_active_) { if (error) *error = "plugin lifecycle transaction is busy"; return false; }
+    bool ok = true;
+    std::string failures;
     for (Package& package : packages_) if (package.enabled && !shadowed(package)) {
+        std::string failure;
         if (!std::filesystem::is_directory(package.path) || !std::filesystem::exists(package.path / "plugin.json") ||
-            !activate(package, error)) return false;
+            !activate(package, &failure)) {
+            ok = false;
+            failures += package.id + ": " + (failure.empty() ? "package files missing" : failure) + "; ";
+        }
     }
-    return true;
+    if (error) *error = failures;
+    return ok;
 }
 
 std::string PluginCatalog::to_json() const {
-    const auto native_ids = native_plugins_.list();
-    const auto script_ids = script_plugins_.list();
-    const std::unordered_set<std::string> active_native(native_ids.begin(), native_ids.end());
-    const std::unordered_set<std::string> active_script(script_ids.begin(), script_ids.end());
+    std::unordered_set<std::string> active_native;
+    for (const auto& item : native_plugins_.runtime_info()) active_native.insert(item.id);
     std::lock_guard lock(mutex_);
     json value = json::array();
     for (const Package& package : packages_) {
         const bool active = package.enabled && !shadowed(package) && (package.kind == "native"
             ? active_native.contains(package.id)
-            : active_script.contains(package.id));
+            : script_plugins_.running(package.id));
         value.push_back({{"id", package.id}, {"version", package.version},
             {"kind", package.kind}, {"enabled", package.enabled}, {"active", active},
-            {"linked", package.linked}, {"backgroundService", package.background_service},
+            {"linked", package.linked}, {"backgroundService", package.background_service}, {"bundled", package.bundled},
             {"path", package.path.string()}, {"scope", package.scope}, {"shadowed", shadowed(package)}});
     }
     return value.dump();

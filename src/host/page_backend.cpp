@@ -6,7 +6,8 @@
 #include <nlohmann/json.hpp>
 namespace overlay {
 void PageBackend::bind() {
-    control_plane.commands().register_command({"overlay.page.zoom.set", "Set Page zoom level (-10 to 10; factor = 1.2^level)", 0},
+    control_plane.commands().register_command({"overlay.page.zoom.set", "Set Page zoom level (-10 to 10; factor = 1.2^level)", 0, {}, {}, {}, {},
+        R"({"type":"object","required":["page","level"],"properties":{"page":{"type":"integer","minimum":1,"description":"Live Page ID returned by Page creation or runtime inventory."},"level":{"type":"number","minimum":-10,"maximum":10,"description":"CEF zoom level, from -10 to 10; zero is the default zoom."}},"additionalProperties":false})"},
         [this](const std::string& args) {
             const auto value = nlohmann::json::parse(args);
             const auto level = value.at("level").get<double>();
@@ -29,11 +30,14 @@ void PageBackend::bind() {
         return ok ? CommandResult{OVL_OK, nlohmann::json{{"page", page}}.dump(), {}} :
             CommandResult{OVL_NOT_FOUND, {}, "Page browser is unavailable"};
     };
-    control_plane.commands().register_command({"overlay.page.back", "Go back in a managed Page", 0},
+    control_plane.commands().register_command({"overlay.page.back", "Go back in a managed Page", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"required":["page"],"type":"object"})"},
         [page_navigation](const std::string& arguments) { return page_navigation(arguments, -1); }, 0);
-    control_plane.commands().register_command({"overlay.page.forward", "Go forward in a managed Page", 0},
+    control_plane.commands().register_command({"overlay.page.forward", "Go forward in a managed Page", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"required":["page"],"type":"object"})"},
         [page_navigation](const std::string& arguments) { return page_navigation(arguments, 1); }, 0);
-    control_plane.commands().register_command({"overlay.page.event", "Send an event to an owned Page", 0},
+    control_plane.commands().register_command({"overlay.page.event", "Send an event to an owned Page", 0, {}, {}, {}, {},
+        R"({"additionalProperties":false,"properties":{"method":{"type":"string","description":"Page-defined method or event name; the target page owns the payload contract."},"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0},"payload":{"type":"object","description":"Arbitrary JSON value interpreted by the target page method; its contract belongs to that page."}},"required":["page","method"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto request = nlohmann::json::parse(arguments);
             const auto page = request.at("page").get<ovl_id>();
@@ -48,7 +52,8 @@ void PageBackend::bind() {
             return CommandResult{OVL_OK, "true", {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.page.devtools.show", "Open CEF DevTools for a managed Page", 0},
+        {"overlay.page.devtools.show", "Open CEF DevTools for a managed Page", 0, {}, {}, {}, {},
+            R"({"type":"object","properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"additionalProperties":false,"required":["page"]})"},
         [this](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             std::string command_error;
@@ -58,7 +63,8 @@ void PageBackend::bind() {
                 {"endpoint", "http://127.0.0.1:9222"}}.dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.page.devtools.close", "Close CEF DevTools for a managed Page", 0},
+        {"overlay.page.devtools.close", "Close CEF DevTools for a managed Page", 0, {}, {}, {}, {},
+            R"({"additionalProperties":false,"properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"required":["page"],"type":"object"})"},
         [this](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             std::string command_error;
@@ -67,7 +73,8 @@ void PageBackend::bind() {
             return overlay::CommandResult{OVL_OK, nlohmann::json{{"page", value.at("page")}, {"open", false}}.dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.page.status", "Query CEF browser and DevTools state for a Page", 0},
+        {"overlay.page.status", "Query CEF browser and DevTools state for a Page", 0, {}, {}, {}, {},
+            R"({"type":"object","properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"additionalProperties":false,"required":["page"]})"},
         [this](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             overlay::CefRuntime::PageStatus status;
@@ -81,7 +88,8 @@ void PageBackend::bind() {
                 {"url", status.url}, {"zoomLevel", status.zoom_level}}.dump(), {}};
         }, 0);
     control_plane.commands().register_command(
-        {"overlay.page.input.regions", "Query composed DOM input regions for a managed Page", 0},
+        {"overlay.page.input.regions", "Query composed DOM input regions for a managed Page", 0, {}, {}, {}, {},
+            R"({"type":"object","properties":{"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0}},"additionalProperties":false,"required":["page"]})"},
         [this](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             const ovl_id page = value.at("page").get<ovl_id>();
