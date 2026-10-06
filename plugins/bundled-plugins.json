@@ -8,6 +8,10 @@
       "optional": true
     },
     {
+      "path": "live_captions",
+      "optional": true
+    },
+    {
       "path": "workspace_manager"
     },
     {

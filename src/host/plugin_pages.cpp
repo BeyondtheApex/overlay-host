@@ -557,14 +557,27 @@ void PluginPages::bind() {
         R"({"additionalProperties":false,"properties":{"interactive":{"type":"boolean","description":"Whether this View accepts pointer hit testing and user interaction."},"matrix":{"type":"array","items":{"type":"number"},"minItems":16,"maxItems":16,"description":"Column-major 4\u00d74 local transform (16 numbers); translation is at indices 12, 13 and 14."},"opacity":{"type":"number","description":"View opacity from 0 (transparent) to 1 (opaque)."},"page":{"type":"integer","description":"Live Page ID returned by Page creation or runtime inventory.","minimum":0},"policy":{"type":"string","description":"Presentation policy: auto follows the owning input context, shown forces visible, hidden forces hidden."},"topmost":{"type":"boolean","description":"Whether the View renders in the topmost Overlay layer."},"visible":{"type":"boolean","description":"Whether this scene element participates in rendering."}},"required":["page"],"type":"object"})"},
         [this](const std::string& args) { return update(json::parse(args)); }, 0);
     control_plane.commands().register_command({"overlay.plugin.settings.register", "Register a plugin-owned settings URL", 0, {}, {}, {}, {},
-        R"({"additionalProperties":false,"properties":{"url":{"type":"string","description":"URL to load or navigate to."}},"required":["url"],"type":"object"})"},
+        R"({"additionalProperties":false,"properties":{"url":{"type":"string","description":"Plugin settings document URL."},"openCommand":{"type":"string","description":"Optional command owned by this plugin that presents its settings View."},"closeCommand":{"type":"string","description":"Optional command owned by this plugin that hides its settings View."}},"required":["url"],"type":"object"})"},
         [this](const std::string& args) {
             const auto owner = control_plane.current_caller();
             if (owner.empty()) return CommandResult{OVL_INVALID_ARGUMENT, {}, "plugin identity is required"};
-            const auto url = json::parse(args).at("url").get<std::string>();
+            const auto value = json::parse(args);
+            const auto url = value.at("url").get<std::string>();
             if (!url.starts_with("ovl-plugin://" + owner + "/") && !url.starts_with("https://"))
                 return CommandResult{OVL_INVALID_ARGUMENT, {}, "settings must use the plugin origin or HTTPS"};
+            const auto open = value.value("openCommand", "");
+            const auto close = value.value("closeCommand", "");
+            if (open.empty() != close.empty())
+                return CommandResult{OVL_INVALID_ARGUMENT, {}, "settings commands must be supplied together"};
+            const auto commands = control_plane.commands().list();
+            for (const auto& name : {open, close}) {
+                if (!name.empty() && !std::any_of(commands.begin(), commands.end(), [&](const auto& command) {
+                    return command.name == name && command.owner == owner;
+                })) return CommandResult{OVL_INVALID_ARGUMENT, {}, "settings command must belong to the registering plugin"};
+            }
             settings[owner].url = url;
+            settings[owner].open_command = open;
+            settings[owner].close_command = close;
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     control_plane.commands().register_command({"overlay.plugin.settings.open", "Open plugin settings", 0, {}, {}, {}, {},
@@ -762,6 +775,8 @@ nlohmann::json PluginPages::list() const {
 CommandResult PluginPages::open_settings(const std::string& owner) {
     if (!settings.contains(owner)) return {OVL_NOT_FOUND, {}, "plugin has no registered settings page"};
     auto& config = settings.at(owner);
+    if (!config.open_command.empty())
+        return control_plane.execute_on_main(config.open_command, "{}", {}, owner);
     if (config.page) {
         CefRuntime::PageStatus status;
         if (cef.query_page(config.page, &status)) {
@@ -790,6 +805,8 @@ CommandResult PluginPages::open_settings(const std::string& owner) {
 
 CommandResult PluginPages::close_settings(const std::string& owner) {
     const auto found = settings.find(owner);
+    if (found != settings.end() && !found->second.close_command.empty())
+        return control_plane.execute_on_main(found->second.close_command, "{}", {}, owner);
     if (found == settings.end() || !found->second.page) return {OVL_NOT_FOUND, {}, "settings page is not open"};
     return control_plane.execute("overlay.page.destroy", json{{"page", found->second.page}}.dump());
 }

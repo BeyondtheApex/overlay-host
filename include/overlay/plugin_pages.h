@@ -46,7 +46,11 @@ private:
         bool candidates{};
         std::string schema;
     };
-    struct Settings { std::string url; ovl_id page{}; ovl_id window{}; };
+    struct Settings {
+        std::string url;
+        ovl_id page{}, window{};
+        std::string open_command, close_command;
+    };
     void present(ovl_id page, bool requested);
     void position();
     nlohmann::json list() const;

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.25)
+project(meeting_native_consumer C)
+find_package(meeting_native 1 CONFIG REQUIRED)
+add_executable(consumer ../../examples/pcm.c)
+target_link_libraries(consumer PRIVATE meeting_native::meeting_native)

@@ -144,3 +144,10 @@ restore, scoped dispatch, and the exact input/output coverage boundary.
 `tests/plugin_boundary_runtime_test.mjs` additionally checks the expected
 registration set, malformed IPC quarantine, reentrant script calls, failure
 restart, dependency handling and persisted bundled disable/removal.
+
+The optional native live-caption plugin lives in plugins/live_captions.
+Use its standalone Release build and tools/install.mjs to link it into a running
+host, or configure OVERLAY_BUILD_LIVE_CAPTIONS=ON after preparing its pinned
+dependencies. Its runtime package is staged as live_captions beside the host
+and discovered by the optional bundled-package entry. Models remain explicit
+external paths. Its README and VALIDATION.md describe setup and real-host tests.

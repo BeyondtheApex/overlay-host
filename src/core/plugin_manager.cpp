@@ -34,9 +34,13 @@ struct DynamicLibrary {
 
     bool open(const std::filesystem::path& path, std::string& error) {
 #if defined(_WIN32)
-        handle = LoadLibraryW(path.c_str());
+        // Resolve private runtime DLLs beside the plugin, without changing the
+        // process working directory or adding a global DLL search directory.
+        handle = LoadLibraryExW(path.c_str(), nullptr,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!handle) {
-            error = "LoadLibrary failed for " + path.string();
+            error = "LoadLibrary failed for " + path.string() + " (Windows error " +
+                    std::to_string(GetLastError()) + ")";
             return false;
         }
 #else

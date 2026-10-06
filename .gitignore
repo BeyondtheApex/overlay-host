@@ -23,3 +23,8 @@ build_cef_release/
 /plugins/.tmp-markdown-node_modules/
 
 /plugins/acp/node_modules/
+
+*.pyc
+*.pyo
+*.pyd
+__pycache__/

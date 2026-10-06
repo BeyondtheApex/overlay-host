@@ -1,0 +1,53 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>实时字幕 · 设置</title><link rel="stylesheet" href="style.css"></head><body>
+<div class="shell" data-ovl-input="capture"><header><div class="brand">声</div><div class="grow"><h1>字幕设置</h1><p>独立音频通道 · 本地实时识别</p></div><button id="close" class="icon">收起</button></header>
+<div id="message" role="status" hidden></div>
+<main class="settings"><fieldset id="fields" style="border:0;padding:0;margin:0;min-width:0">
+<section><div class="toolbar" style="padding:0;margin-bottom:8px"><h2 class="grow">音频设备</h2><button id="refresh">刷新设备</button></div>
+<p class="help">选择 1–8 个设备。麦克风采集输入，扬声器回环采集该设备正在播放的声音。每个通道独立识别，不依赖会议软件。</p><div id="devices">正在读取设备…</div></section>
+<section><h2>模型与计算</h2>
+<label class="field"><span>语音识别模型 · GGUF</span><input id="asrModel" placeholder="ASR 模型的完整路径" spellcheck="false"></label>
+<label class="field"><span>说话人模型 · GGUF</span><input id="diarModel" placeholder="说话人模型的完整路径" spellcheck="false"></label>
+<div class="row"><label class="field"><span>推理设备</span><select id="gpu"><option value="0">Vulkan GPU 0（默认）</option><option value="1">Vulkan GPU 1</option><option value="2">Vulkan GPU 2</option><option value="3">Vulkan GPU 3</option><option value="-1">CPU</option></select></label>
+<label class="field"><span>语言</span><select id="language"><option value="">自动识别 / 多语言</option><option value="zh">中文</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option><option value="de">德语</option><option value="fr">法语</option><option value="es">西班牙语</option><option value="ru">俄语</option><option value="custom">其他语言代码…</option></select><input id="languageCode" hidden aria-label="语言代码" placeholder="例如 pt、it、ar"></label></div>
+<label class="check"><input type="checkbox" id="diarization">自动区分说话人</label>
+<p class="help">每个通道最多区分 8 人，点击字幕中的名字可重命名。归属不确定的文字照常显示；同一通道的重叠讲话可能无法全部转录。</p>
+<details><summary>识别与性能参数</summary><div class="row">
+<label class="field"><span>CPU 线程数</span><input type="number" id="cpuThreads" min="1" max="16"></label>
+<label class="field"><span>静音断句间隔（ms）</span><input type="number" id="endpointMs" min="320" max="3000" step="10"></label>
+<label class="field"><span>说话人分析块（4–13 帧）</span><input type="number" id="diarChunk" min="4" max="13"></label>
+<label class="field"><span>热词加权（0–10）</span><input type="number" id="boost" min="0" max="10" step="0.5"></label></div>
+<p class="help">默认 2 个 CPU 线程，13 帧分析块。较小的块更快更新归属，但会增加计算调用。Vulkan 负责主要模型推理，CPU 负责音频处理与调度。</p>
+<label class="field"><span>会议热词 · 每行一个，最多 128 行</span><textarea id="hotwords" rows="4" placeholder="人名、项目名、专业术语"></textarea></label></details></section>
+<section><h2>可选云端增强</h2><p class="help">本地实时字幕始终工作。两个服务可分别启用、关闭或留空；失败时保留本地结果。开启云 ASR 会上传所选设备的音频，开启 LLM 会上传字幕和有限上下文。密钥由 Windows 当前用户加密保存在本机。</p>
+<div class="service-box"><label class="check"><input id="cloudEnabled" type="checkbox">启用云端 ASR · 本地先显示，云端随后修订</label><div id="cloudFields" class="service-fields" hidden>
+<label class="field"><span>接口协议</span><select id="cloudProtocol"><option value="dashscope">DashScope / Fun-ASR 实时 WebSocket</option><option value="transcriptions">兼容 /audio/transcriptions 的分块补充识别</option></select></label>
+<label class="field"><span>完整接口 URL</span><input id="cloudEndpoint" placeholder="wss://dashscope.aliyuncs.com/api-ws/v1/inference" spellcheck="false" autocomplete="off"></label>
+<div class="row"><label class="field"><span>模型名称</span><input id="cloudModel" placeholder="fun-asr-realtime" spellcheck="false"></label><label class="field"><span>服务语言代码（留空由服务处理）</span><input id="cloudLanguage" placeholder="zh / en" maxlength="32"></label></div>
+<label class="field"><span>API Key（本机服务可留空；已保存时留空保留）</span><input id="cloudKey" type="password" autocomplete="new-password" spellcheck="false"><small id="cloudKeyState"></small></label><label class="check"><input id="cloudClearKey" type="checkbox">删除已保存的 ASR 密钥</label>
+<div class="row"><label class="field"><span>超时（ms）</span><input id="cloudTimeout" type="number" min="1000" max="60000" step="1000"></label><label class="field" id="chunkField"><span>HTTP 分块长度（秒）</span><input id="cloudChunk" type="number" min="3" max="30"></label></div>
+<label class="check" id="semanticField"><input id="cloudSemantic" type="checkbox">请求语义断句（Fun-ASR；云端定稿可能稍晚）</label>
+<label class="check"><input id="cloudSentenceSpeakers" type="checkbox">按云端断句稳定说话人，减少句内跳色</label>
+<p class="help">收到定稿后按句汇总本地声纹证据；持续换人和重叠仍保留，不确定时使用默认颜色。不改文字、不等待云端才显示字幕。HTTP 仅使用服务返回的带时间分段，不把整块录音当一句。</p>
+<p class="help" id="cloudHelp">实时协议连续发送音频。选用的模型须支持单声道 PCM 16 kHz；词时间戳用于分人对齐。</p></div></div>
+<div class="service-box"><label class="check"><input id="llmEnabled" type="checkbox">启用 LLM · 格式校对 / 辅助合并</label><div id="llmFields" class="service-fields" hidden>
+<label class="field"><span>完整 Chat Completions 兼容接口 URL</span><input id="llmEndpoint" placeholder="https://你的服务/v1/chat/completions" spellcheck="false" autocomplete="off"></label>
+<div class="row"><label class="field"><span>模型名称</span><input id="llmModel" placeholder="服务提供的模型 ID" spellcheck="false"></label><label class="field"><span>处理模式</span><select id="llmMode"><option value="context">上下文纠错：允许推断术语，不要求候选依据</option><option value="merge">保守合并：有候选依据才修词</option><option value="format">仅标点与格式，保留原字词</option></select></label></div>
+<label class="field"><span>API Key（本机服务可留空；已保存时留空保留）</span><input id="llmKey" type="password" autocomplete="new-password" spellcheck="false"><small id="llmKeyState"></small></label><label class="check"><input id="llmClearKey" type="checkbox">删除已保存的 LLM 密钥</label>
+<div class="row"><label class="field"><span>超时（ms）</span><input id="llmTimeout" type="number" min="1000" max="60000" step="1000"></label><label class="field"><span>输出 token 上限</span><input id="llmTokens" type="number" min="256" max="8192" step="256"></label></div>
+<p class="help">远程 LLM 会在整个请求超过此值时取消，包括生成和读取回复。2,000 ms 很容易超时；DeepSeek 等服务建议先设 30,000–60,000 ms。修改配置需先结束本次采集。</p>
+<div class="row"><label class="field"><span>前文最多段数（0 = 不发送前文）</span><input id="llmContextTurns" type="number" min="0" max="64"></label><label class="field"><span>前文时间范围（秒）</span><input id="llmContextSeconds" type="number" min="10" max="600"></label><label class="field"><span>前文字符上限（不是 token 数）</span><input id="llmContextChars" type="number" min="256" max="24000" step="1"></label></div>
+<p class="help">默认选取目标之前 120 秒内最近 12 个原始定稿片段（不按合并后的行计数），前文共不超过 6000 字符，按时间正序发送。另带目标原文、本地/云端候选和会议热词；输出 token 上限不控制输入长度。不等待后文；上下文纠错模式允许结合领域知识修正两边都识别错的内容。较长前文可能帮助判断术语，也会增加请求量和延迟。</p>
+<p class="help">上下文纠错会自动采用模型推断，不要求正确词出现在候选中，也不限制改字比例；模型仍可能猜错，原文和理由可在来源详情查看并恢复本地/云端版。保守合并保留原有数字、否定和删改保护。修订仍绑定原文版本。只支持文本 Chat Completions 协议，接口须接受 max_tokens 参数。</p></div></div>
+</section>
+<section><h2>显示与保存</h2><div class="row">
+<label class="field"><span>字幕字号</span><input id="fontSize" type="number" min="12" max="40"></label>
+<label class="field"><span>背景不透明度</span><input id="opacity" type="number" min="0.3" max="1" step="0.05"></label>
+<label class="field"><span>界面保留段数</span><input id="historyLimit" type="number" min="100" max="2000" step="100"></label></div>
+<label class="check"><input id="showPartial" type="checkbox">实时显示尚未定稿的文字</label>
+<label class="check"><input id="compact" type="checkbox">紧凑字幕布局 · 减少留白，正文不显示身份标签</label>
+<label class="check"><input id="showTimestamps" type="checkbox">显示时间</label>
+<label class="check"><input id="topmost" type="checkbox">Overlay 置顶</label>
+<label class="check"><input id="saveTranscript" type="checkbox">自动保存完整会话文字</label>
+<p class="help">仅保存文字，不保存原始音频。界面段数上限不影响已保存的历史；关闭自动保存后，导出范围仅为界面保留内容。使用宿主 View 编辑器可移动、缩放窗口。</p></section>
+</fieldset></main><footer class="config-actions"><small id="state">配置保存在本机</small><button id="disableCloud" hidden>关闭云 ASR</button><button id="disableLlm" hidden>关闭 LLM</button><button id="stop" hidden>停止识别</button><button id="save">保存配置</button><button id="saveStart" class="primary">保存并开始</button></footer></div>
+<script type="module" src="settings.js"></script></body></html>

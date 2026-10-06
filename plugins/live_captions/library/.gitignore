@@ -1,0 +1,10 @@
+/build/
+/build-consumer/
+/tools/format-runtime/
+/tools/wheels/
+/dist/
+/results/*.events.jsonl
+/results/*.memory.jsonl
+/results/*.log
+/tests/audio/
+/third_party/llama-patched.staging/

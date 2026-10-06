@@ -1,0 +1,11 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>实时字幕</title><link rel="stylesheet" href="style.css"></head>
+<body class="captions compact"><div class="shell" data-ovl-input="capture">
+<header><h1>字幕</h1><button id="start" class="primary">开始</button><button id="stop" disabled>停止</button><span id="status" class="badge"><i class="dot"></i><span>准备就绪</span></span><span id="elapsed" class="badge grow">00:00:00</span><button id="settings" class="icon">设置</button><button id="hide" class="icon" title="隐藏窗口，识别继续">收起</button></header>
+<p id="selectionStatus" hidden></p>
+<div id="message" role="status" hidden></div><details class="channel-details"><summary id="serviceSummary">通道与服务</summary><div id="channels" class="channels"></div><button id="disableServices" hidden title="立即停止音频与文本上传，本地识别继续">关闭增强</button></details>
+<main id="transcript" aria-label="会议字幕"><div class="empty"><strong>等待声音，随时开始</strong><p>在设置中选择麦克风和扬声器。每个设备独立识别，说话人会自动分色。</p><p>文字先显示，说话人归属随后更新。</p></div></main>
+<button id="follow" hidden>↓ 回到最新字幕</button>
+<footer class="footer"><span id="count" class="grow">本地处理 · 音频不落盘</span><button id="copy">复制</button><select id="format" aria-label="导出格式"><option>txt</option><option>srt</option><option>json</option></select><button id="export">导出</button><button id="clear">清空</button></footer>
+</div><dialog id="rename"><form id="renameForm"><h2>说话人名称</h2><p class="help">名称用于本次会话的详情和导出，不插入字幕正文。</p><input id="speakerName" maxlength="60" autocomplete="off" aria-label="说话人名称"><div class="dialog-actions"><button type="button" id="cancelRename">取消</button><button type="submit" class="primary">保存</button></div></form></dialog>
+<dialog id="versions"><h2>字幕来源与修订</h2><p class="help">合并行保留各原始片段；选择片段后可比较版本。版本选择作用于该原始片段，不改变行合并。</p><label class="field" id="versionPartField"><span>原始片段</span><select id="versionPart"></select></label><h3>当前显示</h3><pre id="versionCurrent"></pre><h3>本地原文</h3><pre id="versionLocal"></pre><h3>云端候选</h3><pre id="versionCloud"></pre><p id="versionNotes" class="help"></p><details><summary>身份名称 · 仅详情和导出</summary><div id="versionSpeakers" class="row"></div></details><div class="dialog-actions"><button id="useLocal">保留本地</button><button id="useCloud">采用云端</button><button id="useAuto">自动合并</button><button id="closeVersions">关闭</button></div></dialog>
+<script type="module" src="captions.js"></script></body></html>

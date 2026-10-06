@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.25)
+project(captions_evaluation LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+get_filename_component(CAPTIONS_ROOT ../.. ABSOLUTE)
+add_executable(mn_eval_bench "${CAPTIONS_ROOT}/library/tools/bench.cpp")
+target_include_directories(mn_eval_bench PRIVATE "${CAPTIONS_ROOT}/library/include")
+target_compile_options(mn_eval_bench PRIVATE /utf-8 /EHsc)
+target_link_libraries(mn_eval_bench PRIVATE "${CAPTIONS_ROOT}/build/library/Release/meeting_native.lib" pdh psapi)
+foreach(dll meeting_native ggml ggml-base ggml-cpu ggml-vulkan)
+  add_custom_command(TARGET mn_eval_bench POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CAPTIONS_ROOT}/build/bin/Release/${dll}.dll" "$<TARGET_FILE_DIR:mn_eval_bench>")
+endforeach()

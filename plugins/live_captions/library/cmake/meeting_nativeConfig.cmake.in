@@ -1,0 +1,3 @@
+@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/meeting_nativeTargets.cmake")
+check_required_components(meeting_native)

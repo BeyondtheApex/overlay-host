@@ -16,6 +16,7 @@ option(OVERLAY_BUILD_TESTS "Build core tests" ON)
 option(OVERLAY_BUILD_SAMPLE_PLUGIN "Build the native sample plugin" ON)
 option(OVERLAY_BUILD_HOST "Build the native host executable" ON)
 option(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE "Build the separately supplied FydeRhythm native adapter" OFF)
+option(OVERLAY_BUILD_LIVE_CAPTIONS "Build the native Vulkan live-caption plugin (prepared dependencies required)" OFF)
 if(OVERLAY_BUILD_HOST AND NOT WIN32)
     message(FATAL_ERROR "The host currently implements Windows + CEF + D3D12 only; no second platform is implemented")
 endif()
@@ -298,6 +299,14 @@ if(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/plugin.json" "$<TARGET_FILE_DIR:overlay_host>/fyde_rhythm/plugin.json"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/fyde_rhythm/web" "$<TARGET_FILE_DIR:overlay_host>/fyde_rhythm/web"
             VERBATIM)
+    endif()
+endif()
+
+if(OVERLAY_BUILD_LIVE_CAPTIONS)
+    set(CAPTIONS_PACKAGE_DIR "${CMAKE_BINARY_DIR}/live_captions" CACHE PATH "Deployable caption plugin directory")
+    add_subdirectory(plugins/live_captions)
+    if(TARGET overlay_host)
+        add_dependencies(overlay_host live_captions_package)
     endif()
 endif()
 
