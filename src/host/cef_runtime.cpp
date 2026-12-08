@@ -527,6 +527,7 @@ public:
 
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus,
                                    int, const CefString&) override {
+        page_frame_valid_ = popup_frame_valid_ = false;
         renderer_crashed_ = true;
         if (browser && browser->GetHost()) browser->Reload();
     }
@@ -718,6 +719,7 @@ public:
     void OnPopupShow(CefRefPtr<CefBrowser>, bool show) override {
         if (std::getenv("OVERLAY_INPUT_TRACE"))
             std::cerr << "cef-popup page=" << page_id_ << " show=" << show << " visible=" << visible_ << '\n';
+        popup_frame_valid_ = false;
         popup_visible_ = show;
         if (popup_callback_) popup_callback_(page_id_, show, popup_rect_.x, popup_rect_.y,
                                              static_cast<uint32_t>(std::max(0, popup_rect_.width)),
@@ -727,6 +729,7 @@ public:
     void OnPopupSize(CefRefPtr<CefBrowser> browser, const CefRect& rect) override {
         if (std::getenv("OVERLAY_INPUT_TRACE"))
             std::cerr << "cef-popup page=" << page_id_ << " rect=" << rect.x << ',' << rect.y << ',' << rect.width << ',' << rect.height << '\n';
+        if (popup_rect_.width != rect.width || popup_rect_.height != rect.height) popup_frame_valid_ = false;
         popup_rect_ = rect;
         if (popup_visible_ && popup_callback_) popup_callback_(page_id_, true, rect.x, rect.y,
             static_cast<uint32_t>(std::max(0, rect.width)), static_cast<uint32_t>(std::max(0, rect.height)));
@@ -737,7 +740,6 @@ public:
                             PaintElementType type,
                             const RectList& dirty_rects,
                             const CefAcceleratedPaintInfo& info) override {
-        (void)dirty_rects;
         if (!callback_) return;
         CefAcceleratedFrame frame;
         frame.browser_id = page_id_;
@@ -752,13 +754,29 @@ public:
         frame.shared_texture_handle = reinterpret_cast<void*>(info.shared_texture_handle);
         frame.format = static_cast<uint32_t>(info.format);
         frame.sequence = sequence_++;
-        callback_(frame);
+        bool& previous = type == PET_POPUP ? popup_frame_valid_ : page_frame_valid_;
+        damage_.clear();
+        // Damage is expressed in content pixels. Fall back to the coded image
+        // when a frame has a translated or scaled capture region.
+        const auto& content = info.extra.content_rect;
+        const auto& visible = info.extra.visible_rect;
+        const bool same_coordinates = content.x == 0 && content.y == 0 && visible.x == 0 && visible.y == 0 &&
+            (!info.extra.has_source_size || (info.extra.source_size.width == content.width &&
+                                              info.extra.source_size.height == content.height));
+        if (previous && same_coordinates) {
+            damage_.reserve(dirty_rects.size());
+            for (const auto& rect : dirty_rects)
+                damage_.push_back({rect.x, rect.y, rect.width, rect.height});
+        }
+        frame.dirty_rects = damage_;
+        previous = callback_(frame);
     }
 
     void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void*, int, int) override {
     }
 
     void resize(uint32_t width, uint32_t height) {
+        if (width_ != width || height_ != height) page_frame_valid_ = false;
         width_ = width;
         height_ = height;
         if (browser_) {
@@ -771,6 +789,7 @@ public:
     }
     void set_visible(bool visible) {
         if (visible_ == visible) return;
+        page_frame_valid_ = popup_frame_valid_ = false;
         visible_ = visible;
         if (browser_) {
             auto host = browser_->GetHost();
@@ -831,6 +850,8 @@ private:
     CefRefPtr<CefBrowser> browser_;
     int64_t browser_id_{0};
     uint64_t sequence_{1};
+    std::vector<SurfaceDamageRect> damage_;
+    bool page_frame_valid_{}, popup_frame_valid_{};
     CefRect popup_rect_;
     bool popup_visible_{};
     bool renderer_crashed_{};
@@ -1023,7 +1044,7 @@ bool CefRuntime::initialize(const BrowserStoragePaths& storage, std::string* err
     CefSettings settings;
     settings.no_sandbox = true;
     settings.windowless_rendering_enabled = true;
-    settings.log_severity = LOGSEVERITY_VERBOSE;
+    settings.log_severity = std::getenv("OVERLAY_CEF_VERBOSE") ? LOGSEVERITY_VERBOSE : LOGSEVERITY_WARNING;
     // Keep DevTools available through the standard Chrome DevTools Protocol.
     // Creating a native DevTools window is unsafe for this no-activate overlay.
     settings.remote_debugging_port = 9222;
@@ -1224,7 +1245,7 @@ bool CefRuntime::set_focus(int64_t page_id, bool focused) {
 }
 
 bool CefRuntime::send_key_event(int64_t page_id, uint32_t virtual_key, uint32_t scan_code,
-                                bool key_up, uint32_t modifiers, uint32_t character) {
+                                bool key_up, uint32_t modifiers, uint32_t character, bool is_system_key) {
     for (const auto& client : clients_) if (client && client->page_id() == page_id && client->browser()) {
         CefKeyEvent event{};
         event.type = character ? KEYEVENT_CHAR : (key_up ? KEYEVENT_KEYUP : KEYEVENT_RAWKEYDOWN);
@@ -1233,6 +1254,7 @@ bool CefRuntime::send_key_event(int64_t page_id, uint32_t virtual_key, uint32_t 
         event.native_key_code = static_cast<int>(scan_code);
         event.character = static_cast<char16_t>(character);
         event.unmodified_character = static_cast<char16_t>(character);
+        event.is_system_key = is_system_key;
         client->browser()->GetHost()->SendKeyEvent(event);
         return true;
     }
@@ -1481,7 +1503,7 @@ bool CefRuntime::send_mouse_move(int64_t, int, int, bool, int) { return false; }
 bool CefRuntime::send_mouse_click(int64_t, int, int, int, bool, int) { return false; }
 bool CefRuntime::send_mouse_wheel(int64_t, int, int, int, int) { return false; }
 bool CefRuntime::set_focus(int64_t, bool) { return false; }
-bool CefRuntime::send_key_event(int64_t, uint32_t, uint32_t, bool, uint32_t, uint32_t) { return false; }
+bool CefRuntime::send_key_event(int64_t, uint32_t, uint32_t, bool, uint32_t, uint32_t, bool) { return false; }
 bool CefRuntime::send_ime_composition(int64_t, const std::string&, int, int, bool) { return false; }
 bool CefRuntime::paste_page(int64_t) { return false; }
 bool CefRuntime::cancel_ime_composition(int64_t) { return false; }

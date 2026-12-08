@@ -65,6 +65,7 @@ int main() {
         const auto attachment=nlohmann::json::parse(exported.json).at("attachments").at(0);
         assert(!attachment.contains("data") && attachment.at("kind")=="image" && attachment.at("consumeBuffer")==true);
         const auto buffer_id=attachment.at("bufferId").get<uint64_t>();
+        assert(nlohmann::json::parse(exported.json).at("bufferIds")==nlohmann::json::array({buffer_id}));
         const auto bytes=buffers.read(buffer_id,0,buffers.query(buffer_id)->size);
         assert(bytes && std::string(bytes->begin(),bytes->end())==png);
         assert(buffers.release(buffer_id));

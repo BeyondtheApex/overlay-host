@@ -92,7 +92,7 @@ try {
   await writeFile(join(storeDir,'sessions.json'),JSON.stringify({current:'legacy',sessions:[{id:'legacy',messages:Array.from({length:250},(_,i)=>({role:'user',content:'message '+i}))}]}));
   const store=new SessionStore(storeDir),loaded=await store.load();assert.equal(loaded.sessions[0].messages.length,250);
   await store.save(new Map(loaded.sessions.map(session=>[session.id,session])),'legacy');
-  assert.equal((await new SessionStore(storeDir).load()).sessions[0].messages.length,250);
+  await store.close();const restoredStore=new SessionStore(storeDir);assert.equal((await restoredStore.load()).sessions[0].messages.length,250);await restoredStore.close();
   const closed=new AcpConnection({},()=>{},()=>{});closed.close();await assert.rejects(closed.request('test',{}),/closed/);
   const blocks=[];appendBlocks(blocks,'**hello**\n\n'+'x'.repeat(100000),'assistant','m');assert.ok(blocks.every(block=>block.text.length<=4096));
   const offsets=Array.from({length:1001},(_,i)=>i*50);assert.equal(visibleRange(offsets,0,500)[0],0);assert.ok(visibleRange(offsets,20000,500)[0]>300);

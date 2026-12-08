@@ -1,21 +1,23 @@
 # 可编程桌面场景合成宿主：需求与实现规范
 
-版本：0.7 · 日期：2026-09-27 · 状态：Windows CEF/D3D12 实现基线；插件提供页面资源，宿主提供页面后端、3D 场景、合成输出和 ABI。CEF renderer 已注入跨 Frame DOM 输入区域桥接，InputRouter、原生/JS/TS 插件快捷键和 CEF 键盘适配已接入；系统 TSF/IME 焦点、多 pass 和跨后端能力仍未实现。
+版本：0.8 · 日期：2026-12-08 · 状态：Windows CEF/D3D11 实现基线；插件提供页面资源，宿主提供页面后端、3D 场景、合成输出和 ABI。CEF renderer 已注入跨 Frame DOM 输入区域桥接，InputRouter、原生/JS/TS 插件快捷键和 CEF 键盘适配已接入；系统 TSF/IME 焦点、多 pass 和跨后端能力仍未实现。
 
 本规范根据本次需求讨论整理，用来约束设计、编码、插件 SDK 和验收。实现状态以本文件的“当前实现边界”和 `desktop-overlay-acceptance.md` 的证据为准；未标记为已实现的接口仍属于目标设计，不得当作现成功能。
 
-**当前方向：全 C++ 原生宿主，CEF OSR 是核心 Web 渲染后端；带有可直接调用系统与宿主 ABI 的 JS／TS 插件运行时，Surface 来源可由 CEF 页面、图片、视频、网络服务或原生模块提供，Slang shader＋`slang-rhi` 支撑平台无关的 3D 场景与自有多 pass 合成，统一输入，独立 DLL 插件，单实例宿主及可动态扩展的控制面。** CEF 页面渲染为宿主 Surface，再进入 3D 场景和桌面 Output；插件不是网页脚本，可直接使用宿主暴露的系统 ABI。管理界面可以是覆盖层中的一个 CEF 页面；CLI 只是控制面的一个外部客户端，后续管理页、脚本插件、SDK、IPC 和其他协议复用同一核心 API。
+**当前方向：全 C++ 原生宿主，CEF OSR 是核心 Web 渲染后端；带有可直接调用系统与宿主 ABI 的 JS／TS 插件运行时，Surface 来源可由 CEF 页面、图片、视频、网络服务或原生模块提供，Windows 原生 D3D11 合成平台无关的 3D 场景，统一输入，独立 DLL 插件，单实例宿主及可动态扩展的控制面。** CEF 页面渲染为宿主 Surface，再进入 3D 场景和桌面 Output；插件不是网页脚本，可直接使用宿主暴露的系统 ABI。管理界面可以是覆盖层中的一个 CEF 页面；CLI 只是控制面的一个外部客户端，后续管理页、脚本插件、SDK、IPC 和其他协议复用同一核心 API。
 
 ### 当前实现边界（输入与正交置顶策略更新于 2026-10-01）
 
-- 已实现：CEF OSR 页面、插件原生 C ABI、插件通过 `create_page` 提供 URL/资源、Surface/Node/View/Camera/Output 场景对象、Slang-RHI D3D12 场景绘制、CEF D3D11 资源桥接、DirectComposition 预乘透明覆盖层、TCP JSON-lines 控制面和 CLI。
-- 示例页面位于 `plugins/sample/page.html`，由示例插件在入口中传给宿主；宿主源码不包含页面 URL 或 DOM。页面停止时由插件所有权记录触发 CEF page、Surface 纹理和场景实体回收。
+- 已实现：CEF OSR 页面、插件原生 C ABI、插件通过 `create_page` 提供 URL/资源、Surface/Node/View/Camera/Output 场景对象、D3D11 场景绘制、CEF 脏区纹理复制、DirectComposition 预乘透明覆盖层、TCP JSON-lines 控制面和 CLI。
+- 页面资源由所属插件传给宿主；宿主源码不包含插件页面 URL 或 DOM。页面停止时由插件所有权记录触发 CEF page、Surface 纹理和场景实体回收。
 - 已补齐：3D Node 树支持命名父子节点、递归可见性、重挂载、变换/旋转/缩放/矩阵更新、层级排序、递归销毁；View 支持独立隐藏、透明度、交互开关和 Surface 重新绑定；控制面、CLI 和原生插件 ABI 均使用同一套对象状态；Scene 提供基于 Camera 逆投影的 3D 面片拾取。
+- 全局渲染不透明度：Settings 提供 0–100% 滑块和恢复 100% 按钮，与其他参数共用顶部唯一的“保存设置”；恢复按钮只修改待保存值；`overlay.settings.get/update` 使用 `globalOpacity`（数值 0–1，默认 1）。全应用 `settings.json` 持久化，旧配置默认 1，非法类型、非有限值或越界值拒绝写入，保存失败保留原值。D3D11 混合单元在所有 View、焦点边框及辅助层合成完成后，对最终 RGB 和 alpha 同时乘该值，覆盖桌面及独立原生窗口；保持 View 原有透明度、遮挡关系与输入策略，100% 跳过额外绘制。设置变化即使没有 Scene/Surface 更新也触发重绘。0% 会隐藏管理窗口，可通过 CLI 执行 `overlay.settings.update`，参数 `{"globalOpacity":1}` 恢复。
 - 覆盖层输出尺寸不再写死为 1280x720：Windows 启动时读取虚拟桌面边界，窗口、DirectComposition swapchain、RenderCore 和正交 Camera 使用同一尺寸。Page/Surface 的 viewport 和场景中的面片尺寸仍由插件请求独立决定，1280x720 面片在 2560x1440 输出中占据半宽半高是正常布局，不是输出裁剪。
-- 桌面 View 可见区域：Settings 中两个双端区间滑块分别控制左右和上下留白，以整个虚拟桌面输出为百分比基准，松开或键盘调整后保存。`overlay.settings.update` 接受 `desktopViewBounds: [left, top, right, bottom]`，取值 0–1，默认 `[0,0,1,1]`；要求 left < right、top < bottom。边界持久保存在全应用 settings.json，启动即应用。该设置更新桌面 Output 的 clip，保持 Camera 投影、View 位置和大小不变；GPU 全帧透明清屏后统一 scissor，覆盖普通、焦点、topmost、工具栏、popup、IME 等所有桌面层。Scene 拾取和 Win32 鼠标穿透共用同一向内取整的像素矩形，拖出边界立即释放 capture。独立原生管理窗口保留完整区域，始终可以调整设置；不按显示器分别配置。
+- 桌面 View 可见区域：Settings 中两个双端区间滑块分别控制左右和上下留白，以整个虚拟桌面输出为百分比基准，修改后通过顶部“保存设置”与其他参数一起提交。`overlay.settings.update` 接受 `desktopViewBounds: [left, top, right, bottom]`，取值 0–1，默认 `[0,0,1,1]`；要求 left < right、top < bottom。边界持久保存在全应用 settings.json，启动即应用。该设置更新桌面 Output 的 clip，保持 Camera 投影、View 位置和大小不变；GPU 全帧透明清屏后统一 scissor，覆盖普通、焦点、topmost、工具栏、popup、IME 等所有桌面层。Scene 拾取和 Win32 鼠标穿透共用同一向内取整的像素矩形，拖出边界立即释放 capture。独立原生管理窗口保留完整区域，始终可以调整设置；不按显示器分别配置。
 - 输入策略：覆盖层 HWND 保持 `WS_EX_NOACTIVATE`，按 DOM 命中切换鼠标穿透。未聚焦桌面 View 时由 `RIDEV_INPUTSINK` 接收 Raw Input，不阻止系统投递；聚焦桌面 View 后，`WH_KEYBOARD_LL` 在回调内先将按键复制到 `OverlayWindow` 的固定容量 SPSC 队列，再返回非零拦截。钩子在专用消息线程安装、运行和卸载，捕获开关为原子变量；回调不分配队列存储、不获取 UI 队列锁，也不执行插件、CEF 或文本编辑，因此下层软件的放行不等待宿主渲染和帧率休眠。被拦截的键不会产生可依赖的 `WM_INPUT` 副本，不能等待 Raw Input 或 IME 异步处理后才决定拦截。队列拒绝新按键时保留系统路径；按键重复和释放跟随首次按下的捕获状态，避免焦点切换时给下层窗口留下半个按键序列。
 - 输入合并：Raw Input 仍在主线程收集；主循环将其与专用线程捕获的按键按系统输入时间稳定合并，再进入原有路由。时间来自 `GetMessageTime` / `KBDLLHOOKSTRUCT.time`，避免将处理时刻误作发生时刻。插件和 CEF 仍在主线程消费，专用线程降低的是钩子放行/入队延迟，不承诺文本上屏不受 UI 帧耗时影响。
-- 同时输入命令：`overlay.input.shared.set` 的完整参数是 JSON 布尔值 `true` 或 `false`（不是 `{"enabled": true}`），默认 `false`，重复设置相同值不切换。`true` 时桌面 View 与 DOM 输入框保持逻辑焦点，关闭新按键捕获；Raw Input 仍投递到 Overlay，Windows 同时向当前前台应用正常投递键盘输入。点击下层应用不清除 View／文本焦点，点击 Overlay 不夺走下层应用的 OS 焦点。`false` 恢复独占捕获；如果最近一次点击在 View 外，同时清除旧焦点。`overlay.input.shared.get` 无参数，返回当前布尔值；set 也返回最终布尔值。页面销毁仍按既有生命周期清理焦点。
+- 同时键盘输入命令：`overlay.input.shared.set` 的完整参数是 JSON 布尔值 `true` 或 `false`（不是 `{"enabled": true}`），状态由持久化 `sharedInput` 恢复，重复设置相同值不切换。`true` 时桌面 View 与 DOM 输入框保持逻辑焦点，关闭新按键捕获；Raw Input 仍投递到 Overlay，Windows 同时向当前前台应用正常投递键盘输入。点击下层应用不清除 View／文本焦点，点击 Overlay 不夺走下层应用的 OS 焦点。`false` 恢复独占捕获；如果最近一次点击在 View 外，同时清除旧焦点。`overlay.input.shared.get` 无参数，返回当前布尔值；set 也返回最终布尔值。页面销毁仍按既有生命周期清理焦点。
+- 同时鼠标输入（2026-10-10）：`overlay.settings.update` 的 `sharedMouseInput` 独立控制鼠标共享，`sharedInput` 只控制键盘共享；`overlay.input.shared.set/get` 保持键盘布尔命令语义，不改变鼠标设置。覆盖层 HWND 始终向系统穿透，下层窗口按 Windows 原有路径接收悬浮、点击、拖动和滚轮；Overlay 从现有 `RIDEV_INPUTSINK` 鼠标数据独立执行 Scene 拾取并投递 CEF，DOM 的 `capture`／`passthrough` 均可接收这份输入。View 本身仍须可见、有首帧、非零透明度且 `interactive:true`；多个重叠 Overlay View 仍按现有场景层次选择一个目标。共享路径不再消费 HWND 的普通鼠标消息，避免重复投递；支持左／右／中键、双击和横纵滚轮。拖动只保存 Overlay 内的按下目标，不调用 `SetCapture`，不抢占下层窗口的系统焦点或鼠标 capture；离开 View 后释放仍交给按下目标，离开桌面 clip 则取消该拖动并清理悬浮。开关切换和禁用 Overlay 清理旧拖动；关闭共享恢复原有 DOM 命中／独占鼠标策略。管理面板 Settings 提供“鼠标同时交互”和“键盘同时输入”两个独立复选框，修改仅编辑草稿，统一通过顶部“保存设置”提交两个布尔字段。两值与其他设置一起保存在全应用 settings.json，启动在显示覆盖层、加载插件前分别恢复；只共享鼠标时保留独占键盘策略，点击 View 外（含桌面 clip 外）清理旧键盘焦点；只共享键盘时保留原有鼠标命中／捕获策略。鼠标开关切换不改变键盘捕获，键盘开关切换不改变鼠标穿透或逻辑拖动。`overlay.input.shared.set` 复用同一保存与应用路径，CLI／快捷键改变键盘设置也持久化。旧的合并设置没有 `sharedMouseInput` 时从 `sharedInput` 恢复鼠标状态，下一次保存写出独立字段。写入失败保留旧配置和当前两种输入状态；`overlay.settings.get`、`overlay.input.status` 和键盘共享命令与各自实际输入状态保持一致。
 - 命令参数类型：`ovl_command_description.flags` 的 `OVL_COMMAND_ARGUMENT_BOOL` 声明命令接收完整 JSON 布尔值；`overlay.commands.list` 和 `ControlPlane::describe()` 暴露 `argumentType: "boolean"`，未声明类型的旧命令显示 `"json"`。后续快捷键可据此在按下／释放时传 `true`／`false`，点击切换时先读状态再传相反值；当前不在宿主中实现快捷键绑定。
 - 正交置顶：每个 View 可显式声明 `topmost`。正交 Camera 的层次固定为普通 View → 焦点 View（含焦点边框）→ 显式 topmost View；置顶层不做深度测试，同层仍按 Node `order` 和 View id 排列。渲染与拾取共用层次规则；透视 Camera 不提升焦点或 topmost 层，隐藏、零透明度及不可交互的拾取规则保持不变。置顶是当前 Output 内的场景层，不改变原生 HWND 层级。
 - 插件注册置顶：原生 `ovl_page_create_request.flags` 可使用 `OVL_PAGE_TOPMOST`，与 `OVL_PAGE_BACKGROUND` 按位组合；未改变 ABI 结构布局。JSON `overlay.page.create` 接受 `"topmost": true`；已有 View 可用 `overlay.scene.view.update` 的 `topmost` 字段，设为 `false` 取消。`overlay.plugin.page.view.update` 同样接受该字段，并为后台呈现保存声明，使候选 View 销毁后重建仍然置顶。Fyde IME 已通过原生页面创建标志主动注册；后续未提供 `topmost` 的 View 更新不会清除声明。
@@ -39,9 +41,9 @@
 - 用户后续明确指令优先于本规范。架构变化应同步修订本文件及验收清单。
 - 本规范取代先前 Zen/Gecko 集成方向。`zen-gpu-surface-investigation.md` 仅为历史研究，不是当前实现要求。
 - 第一阶段以 Windows 为目标；平台、图形输出和资源接口需允许未来扩展 macOS、Linux、XR，但不要求一次实现所有平台。
-- 当前宿主只实现 Windows + CEF + D3D12；其他 OS 的宿主构建明确失败，避免把核心可单独编译误称为另一平台可运行。路径解析位于 Windows 启动适配器；核心 Profile 模型不依赖 Win32。后续平台需提供自身启动路径、窗口/输入和呈现实现。
+- 当前宿主只实现 Windows + CEF + D3D11；其他 OS 的宿主构建明确失败，避免把核心可单独编译误称为另一平台可运行。路径解析位于 Windows 启动适配器；核心 Profile 模型不依赖 Win32。后续平台需提供自身启动路径、窗口/输入和呈现实现。
 - 调研和本规范不构成完成证明。功能状态与证据在 `desktop-overlay-acceptance.md` 中记录。
-- AI 设计与编码遵守 `ai-work-rules.md`：精简核心、避免过度工程化，在修改前评估类和文件负担；不预建未来功能。
+- AI 设计与编码遵守 [项目开发约束](../AGENT.md)：精简核心、避免过度工程化，在修改前评估类和文件负担；不预建未来功能。
 
 ## 1. 产品目标与非目标
 
@@ -73,12 +75,7 @@
 - 原生宿主、输入、场景合成与平台适配使用 C++23，构建明确要求该标准。JS／TS 插件运行时是宿主的一部分，提供版本化的系统、插件和场景 ABI；CEF OSR 是首要 Web Surface 后端，其他 Surface 后端通过同一来源接口扩展。
 - 不因可用的 agent 库而引入 Rust 主干。后续 Rust 模块可以通过版本化 C ABI 接入；独立进程通过 IPC 接入。
 - 锁定 CEF 发行版本、平台和架构；使用匹配的 SDK、库和资源。依赖升级作为有验证记录的变更。
-- 图形架构从第一版确定采用 Slang shader＋`shader-slang/slang-rhi`，不把 Scene、渲染图、普通 pass 或公共插件 SDK 绑定 D3D11、D3D12、Vulkan、Metal 等单一 API。
-- Slang 负责 shader 编译、反射和目标代码；`slang-rhi` 负责 GPU 设备、纹理、pipeline、命令和同步抽象。场景、损伤传播、多 pass 依赖、资源调度和最终合成路径由宿主自行实现。
-- RenderCore 内部直接使用 `slang-rhi`，按项目需要组织渲染逻辑，无需再完整包装或重写一套通用 RHI。选型已经确定；待验证的是实际 GPU 链路和后端能力。
-- 持续跟进 Slang／`slang-rhi` 上游更新，适配接口变化并执行相关回归。每个构建记录确定的依赖版本／提交以便复现；版本记录随升级更新，不要求长期冻结依赖。
-- 新实现使用 `slang-rhi`，不采用旧 `gfx`。Slang 官方已明确 `gfx` 正在弃用并由 `slang-rhi` 接替，依据见第 14 节。
-- Windows 原型优先评估 RHI 的 D3D12 后端＋CEF 原生纹理互操作＋DirectComposition 输出。D3D11 若参与，仅属于 CEF 资源桥接或明确选定的后端细节，不成为整个引擎的接口模型。后端最终以 GPU 导入、同步和透明输出原型结果确定。
+- Windows RenderCore 使用原生 D3D11 和 Shader Model 5。页面接收、场景绘制和 DirectComposition 输出共用宿主设备。场景对象和公共插件 ABI 保持平台无关。
 - Windows 优先交付不等于架构平台绑定；其他后端可后续交付，但从第一版明确能力查询、平台资源边界和可移植 shader 子集。
 - 现成库可以用于辅助，不得让库替代本规范中的 GPU 输出、原生输入或独立页面模型。
 
@@ -203,11 +200,17 @@ CEF 是首要且必需的 Web 内容后端；以下约束适用于宿主中的 C
 
 ### 5.2 自有合成管线
 
+Windows 的 CEF 回调打开本次借用的共享句柄。页面和弹窗分别维护宿主自有的 D3D11 纹理。连续帧按像素脏矩形复制；首帧、尺寸或格式改变、上一帧接收失败、弹窗重开或脏区信息不可用时复制完整纹理。回调返回前等待该次 GPU 复制完成。
+
+桌面和原生窗口按各自的像素和布局修订号合成，直接绘制到 D3D11 DirectComposition 交换链。全局不透明度、桌面焦点及交换链重建也参与相应输出的失效判断。缩略图请求异步回读指定 Surface，可以独立于 Output 工作。
+
+页面像素更新按 Surface 关联的可见 View 标记 Output。同一 Surface 可触发多个 Output，其他窗口保留上一帧。结构、全局不透明度以及窗口可见性变化仍会触发重新合成。桌面一帧没有可绘制内容时隐藏置顶 HWND。桌面逻辑启用状态与 HWND 可见性独立，后续页面产帧能重新显示它。
+
 ```text
 CEF／插件／图片等 Surface
-  → 平台资源导入桥 → 应用持有的 RHI 纹理
+  → 平台资源导入桥 → 应用持有的 Surface 纹理
   → 平台无关 3D 场景、摄像机与多 pass 渲染图
-  → Slang shader＋RHI 命令
+  → Windows D3D11 绘制
   → 透明最终结果
   → 平台 Output／Presentation 适配
 ```
@@ -225,18 +228,11 @@ CEF／插件／图片等 Surface
 - 本地资源已就绪时，创建／变更应进入下一个可执行场景帧；网络加载、CEF 出帧或 shader 编译等异步准备不承诺一帧完成，但必须提供就绪状态。
 - 静态无变化场景应允许休眠或停止不必要的渲染工作，不用持续空转来制造“实时”。
 
-### 5.2.1 Slang、RHI 与平台边界
+### 5.2.1 Windows 后端与平台边界
 
-- 分离三部分：`SurfaceSourceBridge` 导入外部画面，`RenderCore` 直接通过 `slang-rhi` 执行自有场景／渲染图，`PresentationBackend` 对接平台合成器或 XR。
-- 普通几何、透明混合、裁剪和模糊等 shader 用 Slang 编写。高级平台特性通过明确 capability 声明，不把最低公共子集作为唯一上限，也不假定所有目标实现相同能力。
-- 为每个构建记录 Slang 与 `slang-rhi` 的具体版本／提交、编译选项和已验证的后端能力；接口声明与实际运行验证分别记录。
-- RenderCore 内部可以直接持有和调用 `slang-rhi` C++ 对象；内部接口随上游升级一同调整。Scene 的语义保持平台无关，Win32、DirectComposition 和具体 GPU API 类型集中在后端／互操作模块。
-- 对外通用 DLL 插件 SDK 使用本项目的版本化 C ABI、句柄与函数表，不暴露 `slang-rhi` C++ 接口和类布局；这一兼容边界不要求宿主内部再造 RHI。
-- RHI 的普通窗口 Surface 与桌面透明 Output 解耦；可在平台层创建 composition swapchain，再包装其资源供 RHI 使用，但创建、同步、呈现和重建必须整体验证。
-- 外部资源的 wait／signal、资源状态、队列所有权和销毁边界纳入调度器。插件或平台桥接不能绕过 RHI 的状态记录悄悄写入资源。
-- 同一 Slang shader 和场景 pass 应能针对多个目标编译；M1 还应对第二后端执行最小渲染 smoke 验证。目标编译成功不等于 GPU 互操作或透明桌面呈现成功；分别记录验证状态。
-- 依赖修补如确有必要，限制在独立适配或上游可维护的小补丁中并记录，不把第三方 RHI 的演进传播到普通插件 ABI。
-- 上游更新纳入正常维护：更新依赖版本记录，适配内部调用，检查 shader／pipeline 缓存兼容性，回归受影响的 CEF 导入、同步、多 pass、透明输出和插件接口。新版本已覆盖的本地适配可随之简化或移除。
+- `RenderCore` 管理 HLSL 着色器、Surface 纹理和场景绘制。桌面与独立窗口各自管理交换链与呈现。
+- Scene 与通用 DLL 插件使用项目的版本化 C ABI 和不透明句柄。GPU 对象及设备同步由宿主渲染与呈现模块管理。
+- 以下 shader 插件、渲染图与跨后端内容属于后续设计。既有版本的 Slang-RHI 选型记录见版本历史。
 
 ### 5.2.2 Shader 插件与缓存
 
@@ -475,7 +471,7 @@ overlay events --jsonl
 - 支持可复现构建、版本标识和最小诊断信息；不将开发机绝对路径编入插件协议。
 - 基础 SDK、平台后端和业务插件分层。新增服务或命令不应要求修改核心枚举和重新发布 CLI。
 - 修改代码前检查目标类／文件职责、依赖和状态负担；必要拆分在增加功能前完成。采用短名称、浅目录和直接的数据流，避免上帝类、重复框架及过度碎片化。
-- 检查放在输入边界与真正失效处；内部依靠明确不变量和所有权，避免重复防御、无意义兜底及未来功能的预付成本。详细工作规则见 `ai-work-rules.md`。
+- 检查放在输入边界与真正失效处；内部依靠明确不变量和所有权，避免重复防御、无意义兜底及未来功能的预付成本。详细工作规则见 [项目开发约束](../AGENT.md)。
 
 ## 12. 分阶段交付
 

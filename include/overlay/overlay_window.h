@@ -49,6 +49,7 @@ public:
     void wake();
     void wait_for_work(uint32_t milliseconds);
     void update_mouse_passthrough();
+    void set_shared_mouse(bool enabled);
     std::vector<InputEvent> drain_input_events();
     bool enqueue_input_event(const InputEvent& event);
     // Single hook-thread producer, single main-thread consumer; never waits
@@ -75,6 +76,7 @@ private:
     std::function<void(uint32_t, uintptr_t, intptr_t)> mouse_callback_;
     std::function<void()> clipboard_callback_;
     bool mouse_passthrough_{false};
+    bool shared_mouse_{false};
     bool capture_protected_{false};
 };
 

@@ -1,11 +1,15 @@
 #include <overlay/settings_commands.h>
 #include <nlohmann/json.hpp>
+#include <cmath>
 namespace overlay {
-void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& runtime_settings, CefRuntime& cef, platform::OverlayWindow& window, platform::DirectCompositionOutput& output, RenderCore& renderer, NativeOutputManager& native_output_manager) {
+void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& runtime_settings, CefRuntime& cef, platform::OverlayWindow& window, platform::DirectCompositionOutput& output, RenderCore& renderer, NativeOutputManager& native_output_manager, DesktopInputBridge& desktop_input, InputCoordinator& input) {
     const auto settings_json = [&runtime_settings] {
         const auto settings = runtime_settings.snapshot();
         return nlohmann::json{{"maxFrameRate", settings.max_frame_rate},
+                              {"globalOpacity", settings.global_opacity},
                               {"excludeFromCapture", settings.exclude_from_capture},
+                              {"sharedInput", settings.shared_input},
+                              {"sharedMouseInput", settings.shared_mouse_input},
                               {"desktopViewBounds", settings.desktop_view_bounds.bounds},
                               {"searchUrl", settings.search_url}, {"tabIdleMinutes", settings.tab_idle_minutes},
                               {"tabArchiveDays", settings.tab_archive_days}, {"pluginIdleMinutes", settings.plugin_idle_minutes},
@@ -18,12 +22,29 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
         [settings_json](const std::string&) { return overlay::CommandResult{OVL_OK, settings_json(), {}}; }, 0);
     control_plane.commands().register_command(
         {"overlay.settings.update", "Update host and CEF runtime settings", 0, {}, {}, {}, {},
-            R"({"additionalProperties":false,"properties":{"clipboardRetentionDays":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Days to retain clipboard history; zero disables automatic expiration."},"desktopViewBounds":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4,"description":"Normalized desktop bounds [left, top, right, bottom]; must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1."},"downloadDirectory":{"type":"string","description":"Directory used for downloaded files."},"excludeFromCapture":{"type":"boolean","description":"Whether Overlay windows should be excluded from supported screen-capture APIs."},"maxFrameRate":{"type":"integer","minimum":1,"maximum":240,"description":"Maximum rendering rate in frames per second (1\u2013240)."},"pluginIdleMinutes":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Minutes before idle plugin cleanup; zero disables the timeout."},"searchUrl":{"type":"string","description":"HTTP(S) search URL template containing the literal {query} placeholder."},"tabArchiveDays":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Days before inactive tabs are archived; zero disables automatic archival."},"tabIdleMinutes":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Minutes before idle browser tabs are suspended; zero disables suspension."}},"type":"object"})"},
-        [&control_plane, &runtime_settings, &cef, &window, &output, &renderer, &native_output_manager,
+            R"({"additionalProperties":false,"properties":{"clipboardRetentionDays":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Days to retain clipboard history; zero disables automatic expiration."},"desktopViewBounds":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4,"description":"Normalized desktop bounds [left, top, right, bottom]; must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1."},"downloadDirectory":{"type":"string","description":"Directory used for downloaded files."},"excludeFromCapture":{"type":"boolean","description":"Whether Overlay windows should be excluded from supported screen-capture APIs."},"globalOpacity":{"type":"number","minimum":0,"maximum":1,"description":"Opacity of the final Slang-rendered output across desktop and native windows; 0 is invisible, 1 is unchanged."},"maxFrameRate":{"type":"integer","minimum":1,"maximum":240,"description":"Maximum rendering rate in frames per second (1\u2013240)."},"pluginIdleMinutes":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Minutes before idle plugin cleanup; zero disables the timeout."},"sharedMouseInput":{"type":"boolean","description":"Whether Overlay and underlying system windows receive simultaneous mouse input; persisted independently of keyboard sharing."},"sharedInput":{"type":"boolean","description":"Whether Overlay and the foreground system window receive simultaneous keyboard input; persisted independently of mouse sharing."},"searchUrl":{"type":"string","description":"HTTP(S) search URL template containing the literal {query} placeholder."},"tabArchiveDays":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Days before inactive tabs are archived; zero disables automatic archival."},"tabIdleMinutes":{"type":"integer","minimum":0,"maximum":4294967295,"description":"Minutes before idle browser tabs are suspended; zero disables suspension."}},"type":"object"})"},
+        [&control_plane, &runtime_settings, &cef, &window, &output, &renderer, &native_output_manager, &desktop_input, &input,
          settings_json](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
             const auto previous = runtime_settings.snapshot();
             auto desired = previous;
+            if (value.contains("sharedInput")) {
+                if (!value.at("sharedInput").is_boolean())
+                    return CommandResult{OVL_INVALID_ARGUMENT, {}, "sharedInput must be a boolean"};
+                desired.shared_input = value.at("sharedInput").get<bool>();
+            }
+            if (value.contains("sharedMouseInput")) {
+                if (!value.at("sharedMouseInput").is_boolean())
+                    return CommandResult{OVL_INVALID_ARGUMENT, {}, "sharedMouseInput must be a boolean"};
+                desired.shared_mouse_input = value.at("sharedMouseInput").get<bool>();
+            }
+            if (value.contains("globalOpacity")) {
+                if (!value.at("globalOpacity").is_number())
+                    return CommandResult{OVL_INVALID_ARGUMENT, {}, "globalOpacity must be a number"};
+                desired.global_opacity = value.at("globalOpacity").get<float>();
+                if (!std::isfinite(desired.global_opacity) || desired.global_opacity < 0.0f || desired.global_opacity > 1.0f)
+                    return CommandResult{OVL_INVALID_ARGUMENT, {}, "globalOpacity must be between 0 and 1"};
+            }
             if (value.contains("desktopViewBounds")) {
                 const auto& bounds = value.at("desktopViewBounds");
                 if (!bounds.is_array() || bounds.size() != 4 ||
@@ -89,7 +110,8 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
             }
             if (!value.contains("maxFrameRate") && !value.contains("excludeFromCapture") && !value.contains("searchUrl") &&
                 !value.contains("tabIdleMinutes") && !value.contains("tabArchiveDays") && !value.contains("pluginIdleMinutes") &&
-                !value.contains("downloadDirectory") && !value.contains("clipboardRetentionDays") && !value.contains("desktopViewBounds"))
+                !value.contains("downloadDirectory") && !value.contains("clipboardRetentionDays") && !value.contains("desktopViewBounds") &&
+                !value.contains("globalOpacity") && !value.contains("sharedInput") && !value.contains("sharedMouseInput"))
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, "no supported settings were provided"};
             std::string settings_error;
             auto restore_capture = [&] {
@@ -117,6 +139,9 @@ void register_settings_commands(ControlPlane& control_plane, RuntimeSettings& ru
                 restore_capture();
                 return overlay::CommandResult{OVL_INVALID_ARGUMENT, {}, std::move(settings_error)};
             }
+            renderer.set_global_opacity(desired.global_opacity);
+            desktop_input.set_shared_mouse(desired.shared_mouse_input);
+            input.set_shared_input(desired.shared_input);
             if (desired.desktop_view_bounds != previous.desktop_view_bounds)
                 for (const auto& destination : control_plane.scene().snapshot().outputs)
                     if (destination.kind == "desktop.overlay")

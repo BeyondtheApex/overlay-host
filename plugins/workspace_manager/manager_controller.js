@@ -8,7 +8,7 @@
     const [packages, setPackages] = useState([]);
     const [scripts, setScripts] = useState([]);
     const [nativePlugins, setNativePlugins] = useState([]);
-    const [settings, setSettings] = useState({maxFrameRate: 60, excludeFromCapture: false,
+    const [settings, setSettings] = useState({maxFrameRate: 60, globalOpacity: 1, excludeFromCapture: false, sharedInput: false, sharedMouseInput: false,
       searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30, pluginIdleMinutes: 30,
       clipboardRetentionDays: 7, desktopViewBounds: [0, 0, 1, 1]});
     const [profiles, setProfiles] = useState({profiles: []});
@@ -24,6 +24,7 @@
     const [packageForm, setPackageForm] = useState({source: '', id: '', version: '', kind: 'script', scope: 'global'});
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
+    const [settingsSaving, setSettingsSaving] = useState(false);
     const setPanel = useCallback(next => {
       setPanelLocal(next);
       api.hostCall('overlay.manager.panel.set', {panel: next}).catch(error => setError(message(error)));
@@ -201,16 +202,21 @@
       } finally { setBusy(false); }
     }), [api, packageForm, refresh, run]);
 
-    const saveDesktopBounds = useCallback(bounds => run(async () => {
-      const next = await api.updateSettings({desktopViewBounds: bounds});
-      setSettings(current => ({...current, desktopViewBounds: next.desktopViewBounds}));
-    }), [api, run]);
-
     const saveSettings = useCallback(() => run(async () => {
+      if (settingsSaving) return;
+      setError('');
       const maxFrameRate = Number(settings.maxFrameRate);
       if (!Number.isInteger(maxFrameRate)) throw new Error('Maximum frame rate must be a whole number.');
       if (maxFrameRate < 1 || maxFrameRate > 240)
         throw new Error('Maximum frame rate must be between 1 and 240 FPS.');
+      const globalOpacity = settings.globalOpacity ?? 1;
+      if (!Number.isFinite(globalOpacity) || globalOpacity < 0 || globalOpacity > 1)
+        throw new Error('Global render opacity must be between 0 and 100%.');
+      const desktopViewBounds = settings.desktopViewBounds || [0, 0, 1, 1];
+      if (!Array.isArray(desktopViewBounds) || desktopViewBounds.length !== 4 ||
+          !desktopViewBounds.every(v => Number.isFinite(v) && v >= 0 && v <= 1) ||
+          desktopViewBounds[0] >= desktopViewBounds[2] || desktopViewBounds[1] >= desktopViewBounds[3])
+        throw new Error('Desktop bounds must be ordered left/top/right/bottom values between 0 and 1.');
       if (!/^https?:\/\//i.test(settings.searchUrl || '') || !settings.searchUrl.includes('{query}'))
         throw new Error('Search URL must use http or https and contain {query}.');
       const tabIdleMinutes = Number(settings.tabIdleMinutes);
@@ -225,20 +231,24 @@
         throw new Error('Plugin idle time must be between 1 and 10080 minutes.');
       if (!Number.isInteger(clipboardRetentionDays) || clipboardRetentionDays < 1 || clipboardRetentionDays > 3650)
         throw new Error('Clipboard history must be retained for 1 to 3650 days.');
-      const next = await api.updateSettings({
-        maxFrameRate,
+      const desired = {
+        maxFrameRate, globalOpacity, desktopViewBounds,
         excludeFromCapture: Boolean(settings.excludeFromCapture),
+        sharedInput: Boolean(settings.sharedInput),
+        sharedMouseInput: Boolean(settings.sharedMouseInput),
         searchUrl: settings.searchUrl, tabIdleMinutes, tabArchiveDays, pluginIdleMinutes, clipboardRetentionDays,
         downloadDirectory: settings.downloadDirectory || ''
-      });
-      setSettings(next || {maxFrameRate, excludeFromCapture: Boolean(settings.excludeFromCapture), searchUrl: settings.searchUrl,
-        tabIdleMinutes, tabArchiveDays, pluginIdleMinutes, clipboardRetentionDays,
-        downloadDirectory: settings.downloadDirectory || ''});
-    }), [api, run, settings]);
+      };
+      setSettingsSaving(true);
+      try {
+        const next = await api.updateSettings(desired);
+        setSettings(current => current === settings ? (next || desired) : current);
+      } finally { setSettingsSaving(false); }
+    }), [api, run, settings, settingsSaving]);
 
     return {
       active, activeTab, address, archive, busy, closeTab, clearHistory, createWorkspace, downloads, error, history, installPackage,
-      nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, saveDesktopBounds, scripts, selectTab,
+      nativePlugins, navigate, packages, packageForm, panel, removePackage, removeWorkspace, saveSettings, settingsSaving, scripts, selectTab,
       selectWorkspace, selected, setAddress, setPackageForm, setWorkspaceName, tabCommand, createTab,
       cancelDownload, disablePackage, openDownload, inventory, pinTab, restoreArchived, updatePlacement, updateView, updatePluginPage,
       stopRuntime, restartRuntime, closeIndependentPage, closePluginSettings, updateResourceTransform, updateResourceOpacity,

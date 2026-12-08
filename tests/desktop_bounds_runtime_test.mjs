@@ -77,8 +77,6 @@ const bounds = [.25, .25, .75, .75];
 try {
   await start();
   for (const w of await command('overlay.window.list')) await command('overlay.window.hide', {window: w.window || w.id});
-  const inv = await command('overlay.runtime.inventory');
-  for (const v of inv.views.filter(v => v.owner === 'overlay_sample_plugin' && v.canHide)) await command('overlay.view.update', {view: v.id, visible: false});
   const output = (await command('overlay.scene.outputs.list')).find(o => o.kind === 'desktop.overlay');
   const page = await command('overlay.page.create', {url, width, height, topmost: true});
   await command('overlay.page.attach', {page: page.page, output: output.id, width, height, x: 0, y: 0, interactive: true, order: 100});
@@ -131,11 +129,13 @@ try {
   await manager.call('Input.dispatchMouseEvent', {type: 'mousePressed', x: x(.25), y, button: 'left', clickCount: 1});
   for (const p of [.22, .18, .12]) await manager.call('Input.dispatchMouseEvent', {type: 'mouseMoved', x: x(p), y, button: 'left', buttons: 1});
   await manager.call('Input.dispatchMouseEvent', {type: 'mouseReleased', x: x(.12), y, button: 'left', clickCount: 1});
-  const changed = await eventually(async () => { const b = (await command('overlay.settings.get')).desktopViewBounds; return b[0] > .1 && b[0] < .15 && b; }, 'slider autosaves');
+  assert.deepEqual((await command('overlay.settings.get')).desktopViewBounds, bounds);
+  await manager.evaluate('document.querySelector("#settings-save").click()');
+  const changed = await eventually(async () => { const b = (await command('overlay.settings.get')).desktopViewBounds; return b[0] > .1 && b[0] < .15 && b; }, 'header saves bounds');
   assert.deepEqual(changed.slice(1), bounds.slice(1));
   const shot = await manager.call('Page.captureScreenshot', {format: 'png'});
   await writeFile(resolve('build/desktop-bounds-settings.png'), Buffer.from(shot.data, 'base64'));
-  console.log('PASS two paired Settings sliders, native settings outside clip, drag auto-save');
+  console.log('PASS two paired Settings sliders, native settings outside clip, explicit header save');
   for (const invalid of [[.8, 0, .2, 1], [0, .5, 1, .5], [-.1, 0, 1, 1], [0, 0, 1]]) {
     await assert.rejects(command('overlay.settings.update', {desktopViewBounds: invalid}));
   }

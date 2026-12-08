@@ -93,22 +93,24 @@ void CefInputAdapter::handle_native_message(ovl_id page, HWND hwnd, uint32_t mes
         state.composing = false;
         return;
     }
-    if (message == WM_CHAR) {
+    if (message == WM_CHAR || message == WM_SYSCHAR) {
         const wchar_t character = static_cast<wchar_t>(wparam);
-        if (!state.pending_commit_chars.empty()) {
+        if (message == WM_CHAR && !state.pending_commit_chars.empty()) {
             if (state.pending_commit_chars.front() == character) {
                 state.pending_commit_chars.erase(state.pending_commit_chars.begin());
                 return;
             }
             state.pending_commit_chars.clear();
         }
-        cef_.send_key_event(page, 0, 0, false, 0, static_cast<uint32_t>(wparam));
+        cef_.send_key_event(page, 0, 0, false, cef_modifiers(), static_cast<uint32_t>(wparam),
+                            message == WM_SYSCHAR);
         return;
     }
     const bool key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
     const uint32_t scan_code = static_cast<uint32_t>((lparam >> 16) & 0xff) |
         ((lparam & (1 << 24)) ? 0xe000u : 0u);
-    cef_.send_key_event(page, static_cast<uint32_t>(wparam), scan_code, key_up, cef_modifiers());
+    cef_.send_key_event(page, static_cast<uint32_t>(wparam), scan_code, key_up, cef_modifiers(), 0,
+                        message == WM_SYSKEYDOWN || message == WM_SYSKEYUP);
 }
 
 } // namespace overlay

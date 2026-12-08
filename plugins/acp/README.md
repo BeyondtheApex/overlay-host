@@ -6,6 +6,7 @@ ACP v1 stdio 客户端。Agent 在用户连接会话或首次提问时自动启�
 
 - 普通可交互 View，`topmost:false`，使用宿主默认层级，不覆盖 IME 的置顶策略。
 - 收起式会话栏、全宽消息区、固定底部输入框；360–1200 px 布局测试。所有选择器使用面板内 DOM 列表，支持搜索、键盘与分组选项，不使用 CEF 原生下拉窗口；长指令说明不会撑出 View。
+- 会话栏分为「会话 / Ask / 归档」，每页 50 条，支持首页、上一页、下一页。Ask 行可归档或恢复；归档历史可查看，恢复后才能继续提问。「设置 → Ask 管理」及独立设置页提供定期整理策略。
 - 「设置 → 会话」动态显示 Agent 提供的模型、权限、推理强度、计划模式及其他 select / boolean 配置。分组选项和描述原样保留，服务端返回的新完整列表替换旧列表。没有 configOptions 时兼容旧 modes / models。
 - 「设置 → Agent 启动」提供程序、参数、默认工作目录、环境变量、超时、端口和初始尺寸。敏感环境变量默认遮蔽。独立插件设置页复用同一实现，并提供打开 ACP 面板的按钮。
 - 「设置 → 能力」区分 Agent 宣告的能力、本客户端实现和未提供的功能，展示登录入口、供应商配置、子 Agent 状态及原始能力声明。
@@ -31,14 +32,17 @@ Codex adapter 的 UI 支持 `CODEX_CONFIG.web_search`（继承 / disabled / cach
 
 - `acp.config.get / set`：启动配置（不作为默认可选 MCP 工具）。
 - `acp.provider.get / set`：检测 adapter 与设置 Codex 搜索 / 初始模式覆盖。
-- `acp.session.create {id?,title?,cwd?,additionalDirectories?,tools?,makeCurrent?}`。
-- `acp.session.list`、`acp.session.current.get / set`。
+- `acp.session.create {id?,kind?,title?,cwd?,additionalDirectories?,tools?,makeCurrent?}`：`kind` 为 `chat` / `ask`，默认普通会话。
+- `acp.session.list {kind?,archived?,limit?,cursor?}`：默认普通未归档会话、每页 50 条（上限 100）。`collection.nextCursor` 只用于同一分类及归档筛选；`collection.counts` 为分类总数。`acp.session.current.get / set` 选择默认目标。
+- `acp.session.archive {sessionId,archived}`：归档 / 恢复空闲 Ask，不删除 Agent 历史。
+- `acp.ask.settings.get / set`：本地 Ask 整理策略；`acp.ask.cleanup`：立即执行一批已保存的策略。关闭定期整理仍可手动执行；返回 `hasMore` 时可再次点击继续，开启定期整理时后台自动续批。
 - `acp.session.connect {sessionId?}`：立即接受；异步拉起 Agent、初始化并建立 / 恢复远端会话。UI 从 state 读取 connection / busy / connectionError。
-- `acp.session.configure {sessionId?,title?,cwd?,additionalDirectories?,tools?}`。
+- `acp.session.configure {sessionId?,kind?,title?,cwd?,additionalDirectories?,tools?}`：可纠正会话分类；归档须先恢复再转普通会话。
 - `acp.session.option.set {sessionId?,configId,value}`：只接受实际提供的选项；布尔值不会转换成字符串。旧模式和模型分别使用 `legacy:mode` / `legacy:model`。
 - `acp.session.disconnect`、`acp.session.fork`、`acp.session.delete {sessionId,remote?}`。
 - `acp.remote.list {sessionId?,cwd?,cursor?}`、`acp.remote.open {agentSessionId,cwd,title?,additionalDirectories?}`。
 - `acp.prompt {text?,sessionId?,attachments?}`；或 `{text?,newSession:true,...创建字段}`。必须提供非空文本或至少一个附件；纯图片不会额外生成提示词。调用方完整控制提示词，立即返回 turnId；新会话与 sessionId 互斥。
+- `acp.interaction.request {mode?,question,choices,allowCustom?,customLabel?}`：经 MCP 固定会话 binding 后提供给 Agent；`clarify`（默认）登记必要澄清，`followup` 登记两个可选后续问题。立即返回，本轮结束后由客户端创建可点击动作。延伸模式必须保留自定义输入，答案仍是 completed，不进入待回答状态。
 - `acp.turn.status`、`acp.session.cancel`、`acp.session.steer {sessionId?,text}`。
 - `acp.session.history {sessionId?,before?,limit?}`：分页消息，工具仅带摘要。完整详情改为按需读取，避免输出全文随历史和流式事件传输。
 - `acp.message.details {sessionId?,messageId,before?,limit?}`：工具详情及终端输出分页（默认 16384、最多 65536 字符）。
@@ -69,11 +73,21 @@ command = 'C:\Program Files\nodejs\node.exe'
 
 ## 性能与持久化
 
+Ask 调用也会保留本地历史及 Agent 会话 ID；Agent 自身是否、如何保存远端历史由 Agent 决定。剪贴板 / 截屏新问答显式使用 `kind:"ask"`；直接 `acp.prompt` 新建后台会话且带结果交付时也默认归入 Ask。复用已有普通会话不会改变其分类。
+
+默认问答预设通过 `delivery.followupChoices` 配置固定“详细解释”，结合 Agent 的两个延伸问题和一个“自定义”，在完整答案后显示四个链接；自定义也是继续提问入口。它们是可淘汰的便捷动作，不会阻止会话归档或缓存释放。模型未提供建议时仅显示固定选项与自定义。详情及工具参数示例见 [命令工作流](../../docs/acp-command-workflows.md)。
+
+默认每 60 分钟整理一次：闲置 7 天或超过最近 100 个空闲 Ask 时自动归档；永久删除默认关闭。可分别设置归档天数、活跃数量、归档后的保留天数与归档数量；阈值 0 关闭该项限制。运行中、连接中、正在操作、待授权 / 待回答及当前选中会话受到保护，因此数量可暂时高于阈值。每批至多处理 50 条；归档可恢复，自动删除只清理本地索引、历史和重试附件，不触碰 Agent 远端历史或结果展示插件自己的标签页。
+
+索引位于当前 Profile 的 `plugins/data/acp/sessions.sqlite`，使用 Node.js 24 的内置 `node:sqlite`；消息继续使用独立 JSONL 增量日志。启动、分页及整理只查索引，正文按访问加载；空闲缓存目标为 16 个，当前 / 运行 / 未保存会话不被淘汰，128 个繁忙缓存达到准入上限后明确拒绝新请求。空闲 Ask 连接在最近活动超过 60 秒后由每分钟维护释放，后续继续问答时重新 load / resume；待回答的交互不会被释放。重试附件位于 `retry/`，总量限制 128 MiB，不在每次请求时遍历全部历史文件。
+
+首次升级事务迁移旧 `sessions.json`，成功提交后移除旧索引，保留原 JSONL。旧后台工作流会话（不含当前会话）推断为 Ask；其他保持普通分类，可在会话设置中纠正。旧会话消息数在未读取历史前可以为未知，不为统计而加载所有正文。
+
 文本采用 40ms 合并增量、4096 UTF-16 字符格式化块、动态高度虚拟列表、分页历史、Markdown Worker、DOMPurify。已完成的历史块缓存格式化结果。思考和工具调用显示为无背景的紧凑过程行；按 turnId 分组，运行时显示过程，完成后自动折叠为一行摘要，只展开最终回答。中间的 assistant 说明也归入过程，点击摘要可重新展开，不删除历史。旧消息没有 turnId 时按用户消息分界兼容。思考正文默认折叠，工具详情属于独立抽屉，只在打开时请求。
 
 终端输出独立积累，最终 terminal_exit 不覆盖先前输出。保留最近 1 Mi 字符，超限明确显示丢弃数量。详情页面默认只取 16 Ki 字符，旧输出可翻页。工具结构化文本 / diff 的单节预览有长度上限，避免一次渲染大量内容。跨 4096 字符分区的复杂 Markdown 表格 / 引用定义不保证完整排版语义。
 
-每秒刷新追加日志，正文和终端输出分别保存增量；工具元数据 revision 变化即使显示文字不变也会保存。元数据原子替换，不持久化连接或 busy 状态。异常退出后将运行中的 turn 标记为 interrupted；可能丢失最后一个尚未刷新窗口。恢复历史时跳过重复消息，但不丢弃 Agent 配置更新；显式导入远端会话时接收重放消息。
+每秒刷新追加日志，正文和终端输出分别保存增量；工具元数据 revision 变化即使显示文字不变也会保存。元数据写入 SQLite WAL 索引，不持久化连接或 busy 状态。异常退出后将运行中的 turn 标记为 interrupted，并分批恢复工作流；可能丢失最后一个尚未刷新窗口。恢复历史时跳过重复消息，但不丢弃 Agent 配置更新；显式导入远端会话时接收重放消息。
 
 ## 实现边界
 
@@ -91,6 +105,8 @@ node tests/acp_capability_tests.mjs
 node tests/acp_page_tests.mjs
 node tests/acp_turn_view_tests.mjs
 node tests/acp_ui_capability_tests.mjs
+node tests/acp_session_library_tests.mjs
+node tests/acp_session_ui_tests.mjs
 ```
 
 浏览器测试使用 Playwright 与已安装的 Edge。新增用例包含 grouped / boolean / dependent config、旧协议回退、根目录 gating、终端输出与元数据恢复、远端列表 / 分支 / 导入、附件、身份、供应商和 steering，以及 360 / 760 / 1200 px 布局、编辑草稿保留、密钥遮蔽和按需详情。实装 Codex Adapter 2.1.1 已通过初始化、新会话、附加目录、完整配置列表和模式修改往返验证；未发送付费模型请求，不把这些检查当作供应商 web_search 可用性测试。

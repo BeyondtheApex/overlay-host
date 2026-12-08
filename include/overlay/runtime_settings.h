@@ -8,13 +8,16 @@
 
 namespace overlay {
 
-// Host-owned settings that affect the compositor rather than individual plugins.
+// Host-owned settings shared by rendering, input and page lifecycle.
 // Keep this deliberately small: every exposed value has an immediate runtime effect.
 class RuntimeSettings final {
 public:
     struct Snapshot {
         uint32_t max_frame_rate{60};
+        float global_opacity{1.0f};
         bool exclude_from_capture{false};
+        bool shared_input{false}; // Keyboard sharing; retains the existing command/JSON name.
+        bool shared_mouse_input{false};
         std::string search_url{"https://www.google.com/search?q={query}"};
         uint32_t tab_idle_minutes{30};
         uint32_t tab_archive_days{30};

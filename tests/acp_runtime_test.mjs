@@ -11,6 +11,7 @@ import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {HostClient} from '../plugins/mcp_gateway/host-client.mjs';
 import {isInputMethodCommand} from '../plugins/mcp_gateway/tools.mjs';
+import {defaultDelivery} from '../plugins/clipboard_actions/defaults.mjs';
 
 const exe=resolve(process.argv[2] || 'build/overlay_host.exe');
 const root=await mkdtemp(join(tmpdir(),'overlay-acp-runtime-'));
@@ -39,7 +40,7 @@ async function commandSchemas() {
     assert(item.inputSchema && Object.keys(item.inputSchema).length, `${item.name} has no owner-declared schema`);
   }
   const byName=new Map(registered.map(item=>[item.name,item]));
-  assert.equal(byName.get('sample.status').owner,'overlay_sample_plugin');
+  assert.equal(byName.get('system.screenshot').owner,'system');
   assert.equal(byName.get('markdown-container.show').owner,'markdown-container');
   assert.equal(byName.get('view-editor.open').owner,'view-editor');
   assert.equal(byName.get('overlay.manager.open').owner,'workspace-manager');
@@ -53,8 +54,11 @@ async function commandSchemas() {
     ['overlay.page.event',{page:1,event:'wrong-field'}],
     ['overlay.scene.node.batch',{updates:[{id:1,scale:[1,2]}]}],
     ['overlay.tab.create',{workspace:1}],
-    ['sample.status',{unexpected:true}],
+    ['system.screenshot',{unexpected:true}],
     ['markdown-container.show',{unexpected:true}],
+    ['acp.ask.settings.set',{intervalMinutes:0}],
+    ['acp.session.list',{limit:101}],
+    ['acp.session.archive',{sessionId:'missing'}],
   ]) {
     const reply=await client.request(name,args);
     assert.equal(reply.code,1,`${name} must reject invalid arguments before executing: ${JSON.stringify(reply)}`);
@@ -71,7 +75,7 @@ async function start(all=true) {
   client.timeout=10000;
   if(all) {
     await eventually(async()=>{const list=await command('overlay.script.list');return required.every(id=>list.includes(id)) && (await command('acp.page.ready'));},'all built-in plugins');
-    assert.equal((await command('sample.status')).status,'ready');
+    assert.equal(typeof (await command('markdown-container.status')).page,'number');
     const inventory=await command('overlay.runtime.inventory');
     assert(inventory.runtimes.some(item=>item.id==='fyde_rhythm'),'native IME must also load');
     assert(!/plugin not loaded|validation failed|not found in object/.test(stderr),stderr);
@@ -106,7 +110,7 @@ async function page(url) {
   return {call,async evaluate(expression){const value=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(value.exceptionDetails)throw Error(JSON.stringify(value.exceptionDetails));return value.result.value;}};
 }
 async function mcpTest(view) {
-  const config=await command('mcp.gateway.server.config',{tools:['overlay.view.move','sample.status']});
+  const config=await command('mcp.gateway.server.config',{tools:['overlay.view.move','markdown-container.status']});
   mcp=spawn(config.command,config.args,{windowsHide:true,stdio:['pipe','pipe','pipe']});
   mcpExited=new Promise(resolve=>mcp.once('exit',resolve));
   let errors='';mcp.stderr.on('data',chunk=>errors+=chunk);
@@ -119,7 +123,7 @@ async function mcpTest(view) {
   });
   await request('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'runtime-test',version:'1'}});
   const list=(await request('tools/list')).result.tools;
-  assert.deepEqual(list.map(tool=>tool.name).sort(),['overlay.view.move','sample.status']);
+  assert.deepEqual(list.map(tool=>tool.name).sort(),['markdown-container.status','overlay.view.move']);
   assert.equal(list.find(tool=>tool.name==='overlay.view.move').inputSchema.properties.dx.type,'number');
   assert((await request('tools/call',{name:'overlay.view.move',arguments:{view,dx:12,dy:-7}})).result.isError!==true);
   assert.equal((await request('tools/call',{name:'overlay.view.move',arguments:{view,dx:'bad'}})).result.isError,true);
@@ -156,8 +160,26 @@ try {
   await eventually(()=>settings.evaluate('Boolean(document.querySelector("input"))'),'ACP settings');
   await command('overlay.plugin.settings.close',{id:'acp'});
   await mcpTest(shown.view);
+  await command('acp.ask.settings.set',{enabled:false,maxActive:25});
+  const ask=await command('acp.session.create',{kind:'ask',makeCurrent:false,title:'Background Ask persistence'});
+  await command('acp.prompt',{sessionId:ask.sessionId,text:'ask persistence',delivery:{...defaultDelivery,context:{tabId:ask.sessionId,title:'Ask follow-up contract'}}});
+  await eventually(async()=>{const state=await command('acp.session.list',{kind:'ask'});return state.sessions.find(s=>s.id===ask.sessionId)?.status==='idle';},'background Ask finishes');
+  const answerTab=(await command('markdown-container.status')).tabs.find(t=>t.id===ask.sessionId);
+  assert.deepEqual(answerTab.controls[0].choices.map(c=>c.label),['详细解释','自定义'],'host validates fixed follow-up templates and completed-answer controls');
+  assert.equal(answerTab.status,'completed');assert.equal(answerTab.interaction,null);
+  assert.equal((await command('acp.session.list')).sessions.length,1);
+  assert.equal((await command('acp.session.current.get')).sessionId,created.sessionId);
+  await command('acp.session.archive',{sessionId:ask.sessionId,archived:true});
+  assert.equal((await command('acp.session.list',{kind:'ask'})).sessions.length,0);
+  assert.equal((await command('acp.session.list',{kind:'ask',archived:true})).sessions[0].id,ask.sessionId);
   await stop();
   await start();
+  assert.equal((await command('acp.ask.settings.get')).maxActive,25);
+  assert.equal((await command('acp.session.list',{kind:'ask',archived:true})).sessions[0].id,ask.sessionId);
+  await command('acp.session.archive',{sessionId:ask.sessionId,archived:false});
+  assert((await command('acp.session.history',{sessionId:ask.sessionId})).messages.some(m=>m.content==='你好 ask persistence'));
+  await command('acp.session.delete',{sessionId:ask.sessionId});
+  assert.equal((await command('acp.session.list',{kind:'ask'})).collection.counts.ask,0);
   assert.equal((await command('acp.session.current.get')).sessionId,created.sessionId);
   assert((await command('acp.session.history')).messages.some(message=>message.content==='你好 **自动启动验证**'));
   await command('acp.prompt',{text:'restart'});
@@ -165,7 +187,7 @@ try {
   await stop();
   // Quit while built-in loading and renderer host requests are still in flight.
   for(let i=0;i<3;i++){await start(false);await command('overlay.status');await stop();}
-  console.log('PASS: cold/restart/early shutdown, ACP page/settings/stream/resume, bridge errors, selected MCP schema calls');
+  console.log('PASS: cold/restart/early shutdown, ACP page/settings/stream/resume, Ask policy/archive/restore/persistence, bridge errors, selected MCP schema calls');
 } finally {
   for(const socket of sockets)socket.close();
   client?.close();mcp?.kill();

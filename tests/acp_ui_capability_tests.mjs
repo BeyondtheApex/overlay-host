@@ -36,6 +36,7 @@ try{
   assert.equal(bounds.prompt.bottom,620,'no unused bottom grid row');assert(bounds.messages.width>730,'sidebar initially collapsed');assert(bounds.messages.height>360);
   assert.equal(await page.locator('.activity-button').count(),1);assert.equal(await page.locator('.thought-button').count(),0,'finished work is folded as one turn');
   await page.locator('.activity-button').click();
+  await page.locator('.thought-button').waitFor();
   assert.equal(await page.locator('.thought-button').count(),1);assert(!await page.locator('#messages').innerText().then(text=>text.includes('private reasoning')),'thought stream starts folded');
   assert(await page.locator('.block').count()<25);
   await page.locator('#settings').click();await pick('模型','Model B');

@@ -21,7 +21,14 @@ Commands:
 - `markdown-container.tab.create` accepts `{tabId, title, markdown, activate}`
   plus scroll settings. `activate` defaults to true.
 - `markdown-container.tab.update` updates the specified tab without selecting
-  it; use `activate: true` to select it too.
+  it; use `activate: true` to select it too. Supply `blockId` alongside `markdown`
+  to update one named block: a new ID appends, an existing ID replaces that block
+  in its original position. Repeated deliveries do not duplicate content.
+  Existing unstructured content is retained before the first named block.
+  Omit `blockId` when supplying `markdown` to replace the entire document.
+  Blocks render independently, so unfinished Markdown cannot consume later
+  blocks; earlier rendered content and selection survive appending a new block.
+  Status, errors and action controls still describe the current tab operation.
 - `markdown-container.tab.select` / `.tab.close` accept `{tabId}`;
   `.tab.list` returns tabs and the current selection. Hover or focus a tab to
   reveal its close button. Closing the last tab replaces it with an empty tab;
@@ -29,6 +36,8 @@ Commands:
 - `markdown-container.hide`, `markdown-container.destroy`, and
   `markdown-container.status` control and inspect the container.
 
+The initial Page uses normal View layering without forced topmost or elevated
+scene ordering. Its auxiliary toolbar follows the owner's stacking.
 The initial Page is centered on the desktop overlay; `width` and `height` apply
 when that Page is first created. Later View transforms, resizing, visibility,
 and placement remain host managed through the normal scene/View commands.
@@ -36,7 +45,7 @@ Initial auto-scroll is 18 CSS pixels/second. At the bottom it pauses for
 1200 ms, then repeats. Pointer down, wheel, touch, or key down pauses it;
 the toolbar button explicitly resumes it. Each tab retains its own content
 and scroll settings. Reload/back restores the latest content from the plugin.
-Tab content, selection, scroll settings and open/closed state are saved after
+Tab content (including named block IDs), selection, scroll settings and open/closed state are saved after
 commands in the current profile's `plugins/data/markdown-container/session.json`.
 An open container is recreated at startup. The primary View binds the stable
 host key `plugin:markdown-container:container`; the host restores its complete
@@ -62,6 +71,8 @@ AI/CLI usage (one JSON request per stdin line; no shell argument escaping):
 {"command":"markdown-container.show","arguments":{"markdown":"# Hello\n\n$E=mc^2$","width":720,"height":480}}
 {"command":"markdown-container.tab.create","arguments":{"tabId":"notes","title":"Notes","markdown":"# Notes","activate":false}}
 {"command":"markdown-container.tab.update","arguments":{"tabId":"notes","markdown":"# Updated notes"}}
+{"command":"markdown-container.tab.update","arguments":{"tabId":"notes","blockId":"result-1","markdown":"# First result"}}
+{"command":"markdown-container.tab.update","arguments":{"tabId":"notes","blockId":"result-2","markdown":"# Next result"}}
 {"command":"markdown-container.tab.select","arguments":{"tabId":"notes"}}
 ```
 

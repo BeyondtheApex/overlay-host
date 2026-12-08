@@ -61,15 +61,13 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
     control_plane.commands().register_command(
         {"overlay.enabled.set", "Enable or disable the desktop Overlay", OVL_COMMAND_ARGUMENT_BOOL, {}, {}, {}, {},
             R"({"type":"boolean"})"},
-        [&desktop_enabled, &window, &desktop_input, &input_coordinator, &keyboard_capture,
-         &control_plane](const std::string& arguments) {
+        [&desktop_enabled, &window, &desktop_input, &input_coordinator, &keyboard_capture](const std::string& arguments) {
             const bool enabled = nlohmann::json::parse(arguments).get<bool>();
             if (desktop_enabled == enabled) return overlay::CommandResult{OVL_OK, arguments, {}};
             desktop_enabled = enabled;
             if (enabled) {
                 input_coordinator.set_desktop_enabled(true);
                 desktop_input.set_enabled(true);
-                window.show();
             } else {
                 desktop_input.set_enabled(false);
                 input_coordinator.set_desktop_enabled(false);
@@ -83,11 +81,13 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
     overlay::register_host_hotkey_defaults(control_plane);
 
     control_plane.commands().register_command(
-        {"overlay.input.shared.set", "Set simultaneous overlay and foreground-app keyboard input", OVL_COMMAND_ARGUMENT_BOOL, {}, {}, {}, {},
+        {"overlay.input.shared.set", "Set simultaneous Overlay and system keyboard input independently of mouse sharing", OVL_COMMAND_ARGUMENT_BOOL, {}, {}, {}, {},
             R"({"type":"boolean"})"},
-        [&input_coordinator](const std::string& arguments) {
+        [&control_plane, &input_coordinator](const std::string& arguments) {
             const auto value = nlohmann::json::parse(arguments);
-            input_coordinator.set_shared_input(value.get<bool>());
+            const auto result = control_plane.execute("overlay.settings.update",
+                nlohmann::json{{"sharedInput", value.get<bool>()}}.dump());
+            if (result.code != OVL_OK) return result;
             return overlay::CommandResult{OVL_OK, nlohmann::json(input_coordinator.shared_input()).dump(), {}};
         }, 0);
     control_plane.commands().register_command(
@@ -136,6 +136,7 @@ void register_input_commands(ControlPlane& control_plane, CefRuntime& cef, Input
             {"desktopCaptureEnabled", keyboard_capture.enabled()},
             {"desktopCaptureError", keyboard_capture.last_error()},
             {"sharedInput", input_coordinator.shared_input()},
+            {"sharedMouseInput", desktop_input.shared_mouse()},
             {"registrationCount", control_plane.input().registration_count()},
             {"hotkeyRevision", control_plane.hotkeys().revision()},
             {"focus", focus ? nlohmann::json{{"output", focus->output}, {"view", focus->view},

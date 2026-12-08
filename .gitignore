@@ -1,17 +1,18 @@
+# Build output, local dependencies and browser profiles
 build/
 build-*/
 build_cef/
 build_cef_release/
 data/
 third_party/
-.tmp-react/
 
 # Local build/bootstrap helpers
 build_local.bat
 build_manual.bat
 test_vs.bat
-build_cef_release/
+
 # Local release/build scratch directories
+.tmp-react/
 .tmp-fyde*/
 .tmp-librime/
 .tmp-zhangkaiser/
@@ -19,11 +20,10 @@ build_cef_release/
 
 # FydeRhythm is maintained as an external fork/repository.
 /plugins/fyde_rhythm/
-/plugins/markdown_container/node_modules/
+
+# JavaScript dependencies and Python artifacts
+node_modules/
 /plugins/.tmp-markdown-node_modules/
-
-/plugins/acp/node_modules/
-
 *.pyc
 *.pyo
 *.pyd

@@ -3,6 +3,7 @@ import {appendBlocks,blockSource,visibleRange} from './blocks.mjs';
 import {SettingsPanel,el} from './settings.js';
 import {choice,closeChoice} from './choice.js';
 import {turnView} from './turn-view.mjs';
+import {SessionList} from './session-list.js';
 const $=id=>document.getElementById(id);
 const viewport=$('messages'), list=$('message-list'), top=$('top-space'), bottom=$('bottom-space');
 const worker=new Worker('./markdown-worker.js',{type:'module'});
@@ -14,7 +15,8 @@ const messages=new Map(), nodes=new Map(), heights=new Map(), pending=new Map();
 const call=(name,args={})=>window.overlay.host.call(name,args);
 const error=reason=>{$('error').hidden=false;$('error').querySelector('span').textContent=reason?.message || String(reason);};
 const run=promise=>promise.catch(error);
-const settings=new SettingsPanel(call,error),expandedThoughts=new Set(),drafts=new Map();let attachments=[],sessionSignature='',permissionSignature='',planSignature='',slashSignature='';
+const sessionList=new SessionList(call,error,()=>{if(innerWidth<620)toggleSidebar(false);});
+const settings=new SettingsPanel(call,error),expandedThoughts=new Set(),drafts=new Map();let attachments=[],permissionSignature='',planSignature='',slashSignature='';
 const slash=choice([],'','/ 指令');slash.id='slash';slash.setAttribute('aria-label','Agent 斜杠指令');$('slash').replaceWith(slash);
 const expandedTurns=new Map(),messageCache=new Map();let turnSignature='',lastTurn;
 const schedule=()=>{if(!frame)frame=requestAnimationFrame(()=>{frame=0;renderWindow();});};
@@ -122,14 +124,12 @@ function renderState(){
   const connectionLabel=({connecting:'连接中',connected:'Agent 已连接',ready:'已就绪',error:'连接失败',disconnected:'未连接'})[session?.connection] || '未连接';
   $('status').textContent=busy?'正在处理…':(session?.busy?'正在更新…':connectionLabel);
   $('cwd-label').textContent=session?.cwd || '';$('cwd-label').title=session?.cwd || '';
-  $('cancel').hidden=!busy;$('send').disabled=busy || Boolean(session?.busy) || attachments.some(item=>item.loading);
+  $('cancel').hidden=!busy;$('send').disabled=busy || Boolean(session?.busy) || Boolean(session?.archivedAt) || attachments.some(item=>item.loading);
   $('steer').hidden=!(busy && session?.agent?._meta?.steering?.supported);
   $('connect').textContent=session?.connection==='ready'?'已连接':'连接 Agent';$('connect').disabled=busy || Boolean(session?.busy) || session?.connection==='ready';
   $('empty-state').hidden=Boolean(session?.messageCount || messages.size);
   const waiting=new Set((state.permissions ?? []).map(item=>item.sessionId));$('sidebar-toggle').textContent=waiting.size?'☰ '+waiting.size:'☰';$('sidebar-toggle').title=waiting.size?`${waiting.size} 个会话等待权限确认`:'会话列表';
-  const sig=JSON.stringify([state.current,(state.sessions ?? []).map(s=>[s.id,s.title,s.status,waiting.has(s.id)])]);
-  if(sig!==sessionSignature){sessionSignature=sig;$('sessions').replaceChildren();
-    for(const s of state.sessions ?? []){const button=el('button',s.title+(waiting.has(s.id)?' · 等待确认':s.status==='running'?' ···':''),'session'+(s.id===state.current?' current':''));button.title=s.title;button.onclick=()=>run(call('acp.session.current.set',{sessionId:s.id}).then(()=>{if(innerWidth<620)toggleSidebar(false);}));$('sessions').append(button);}}
+  sessionList.update(state);
   const requests=(state.permissions ?? []).filter(item=>item.sessionId===state.current),permSig=JSON.stringify(requests);
   if(permSig!==permissionSignature){permissionSignature=permSig;$('permissions').replaceChildren();
   for(const item of requests){
@@ -211,7 +211,7 @@ function renderAttachments(){
     card.append(el('span',item.loading?'正在读取…':item.name));card.title=item.name;
     const remove=el('button','×','quiet');remove.type='button';remove.setAttribute('aria-label','移除附件 '+item.name);remove.onclick=()=>{releaseAttachments([item]);attachments.splice(attachments.indexOf(item),1);renderAttachments();};card.append(remove);$('attachments').append(card);
   }
-  const s=state.session ?? state.sessions?.find(item=>item.id===active);$('send').disabled=s?.status==='running' || Boolean(s?.busy) || attachments.some(item=>item.loading);
+  const s=state.session ?? state.sessions?.find(item=>item.id===active);$('send').disabled=s?.status==='running' || Boolean(s?.busy) || Boolean(s?.archivedAt) || attachments.some(item=>item.loading);
 }
 const addAttachment=item=>{if(attachments.length>=8)throw new Error('每轮最多 8 个附件');attachments.push(item);renderAttachments();};
 $('resource').onclick=()=>run(settings.resource(addAttachment));

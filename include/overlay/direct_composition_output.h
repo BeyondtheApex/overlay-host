@@ -25,6 +25,7 @@ public:
     bool set_capture_protection(RenderCore& renderer, bool enabled,
                                 std::string* error = nullptr);
     bool capture_protected() const;
+    bool needs_present() const;
     bool begin_frame(RenderCore& renderer, std::string* error = nullptr);
     bool present(std::string* error = nullptr);
 

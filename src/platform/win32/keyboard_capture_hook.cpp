@@ -138,6 +138,8 @@ LRESULT CALLBACK KeyboardCaptureHook::hook_proc(int code, WPARAM wparam, LPARAM 
 }
 
 LRESULT KeyboardCaptureHook::handle_key(WPARAM message, const KBDLLHOOKSTRUCT& key) {
+    if (is_menu_mask_key(key.vkCode, key.dwExtraInfo))
+        return CallNextHookEx(hook_, HC_ACTION, message, reinterpret_cast<LPARAM>(&key));
     const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
     if (!down && !up) return CallNextHookEx(hook_, HC_ACTION, message, reinterpret_cast<LPARAM>(&key));
@@ -187,6 +189,23 @@ LRESULT KeyboardCaptureHook::handle_key(WPARAM message, const KBDLLHOOKSTRUCT& k
     if (paired || (down && !forwarded && ((global && !modifier) || (enabled() && !alt && !system_switch)))) {
         const bool queued = queue_key(InputFlagCaptured);
         if (queued || paired) {
+            if (down && !paired && !modifier && (snapshot_modifiers & 4u) && !(snapshot_modifiers & 2u)) {
+                // Alt itself belongs to Windows. Once we swallow its chord's
+                // main key, mark Alt as used so releasing it is not a menu tap.
+                INPUT mask[2]{};
+                for (auto& event : mask) {
+                    event.type = INPUT_KEYBOARD;
+                    event.ki.wVk = kMenuMaskKey;
+                    event.ki.dwExtraInfo = kMenuMaskTag;
+                }
+                mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                const UINT sent = SendInput(2, mask, sizeof(INPUT));
+                if (sent != 2) {
+                    const DWORD failure = GetLastError();
+                    if (sent == 1) SendInput(1, &mask[1], sizeof(INPUT));
+                    last_error_.store(failure ? failure : ERROR_ACCESS_DENIED, std::memory_order_relaxed);
+                }
+            }
             swallowed_keys_.set(identity, down);
             if (up && !enabled() && !has_global_.load(std::memory_order_relaxed))
                 PostThreadMessageW(thread_id_, kRefreshHook, 0, 0);

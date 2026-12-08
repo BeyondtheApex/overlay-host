@@ -253,16 +253,14 @@ void PluginPages::tick() {
         for (const auto& domain : entry.second) set_plugin_network_access(entry.first, domain, false);
         return true;
     });
-    const auto scene = control_plane.scene().snapshot();
-    const auto script_plugins = control_plane.script_plugins().list();
     std::vector<std::string> stale_settings;
+    std::optional<std::vector<std::string>> script_plugins;
     for (const auto& [owner, config] : settings) {
         if (!config.page) continue;
+        if (!script_plugins) script_plugins = control_plane.script_plugins().list();
         const bool running = control_plane.plugins().is_plugin_caller(owner) ||
-            std::find(script_plugins.begin(), script_plugins.end(), owner) != script_plugins.end();
-        const bool window_exists = std::any_of(scene.outputs.begin(), scene.outputs.end(),
-            [&](const auto& output) { return output.id == config.window; });
-        if (!running || !window_exists) stale_settings.push_back(owner);
+            std::ranges::find(*script_plugins, owner) != script_plugins->end();
+        if (!running || !control_plane.scene().has_output(config.window)) stale_settings.push_back(owner);
     }
     for (const auto& owner : stale_settings) close_settings(owner);
     auto target = input_coordinator.keyboard_target();

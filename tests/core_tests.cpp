@@ -28,7 +28,51 @@
 #include <thread>
 #include <vector>
 
-int main() {
+int main() try {
+#if defined(_WIN32)
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+    {
+        overlay::Scene scene;
+        const auto surface = scene.create_surface("shared", 32, 32);
+        const auto desktop = scene.create_output("desktop.overlay", 64, 64, true);
+        const auto native = scene.create_output("native.window", 64, 64, false);
+        const auto parent = scene.create_node(0);
+        const auto first = scene.create_view(scene.create_node(parent), surface);
+        const auto second = scene.create_view(scene.create_node(0), surface);
+        auto revision = [&](ovl_id output) {
+            const auto snapshot = scene.snapshot();
+            return std::ranges::find(snapshot.outputs, output, &overlay::Output::id)->surface_revision;
+        };
+        assert(scene.bind_view_output(first, native));
+        assert(scene.update_surface(surface, 32, 32, 1));
+        assert(revision(native) && !revision(desktop));
+        assert(scene.bind_view_output(second, desktop));
+        assert(scene.update_surface(surface, 32, 32, 2));
+        const auto shared = revision(desktop);
+        assert(shared == revision(native));
+        assert(scene.update_view(second, 1.0f, true, false));
+        assert(scene.update_surface(surface, 32, 32, 3));
+        assert(revision(desktop) == shared && revision(native) > shared);
+        auto layout = [&](ovl_id output) {
+            const auto snapshot = scene.snapshot();
+            return std::ranges::find(snapshot.outputs, output, &overlay::Output::id)->layout_revision;
+        };
+        const auto idle_desktop = layout(desktop), previous_native = layout(native);
+        assert(scene.update_node(parent, overlay::Transform::identity(), 0, false));
+        assert(layout(desktop) == idle_desktop && layout(native) > previous_native);
+        auto hidden = revision(native);
+        assert(scene.update_surface(surface, 32, 32, 4));
+        assert(revision(native) == hidden && revision(desktop) == shared);
+        assert(scene.update_node(parent, overlay::Transform::identity(), 0, true));
+        const auto before_move = layout(native);
+        assert(scene.bind_view_output(first, desktop));
+        assert(layout(native) > before_move && layout(desktop) > idle_desktop);
+        const auto after_move = layout(native);
+        assert(scene.destroy(first));
+        assert(layout(native) == after_move && layout(desktop) > after_move);
+    }
     {
         overlay::Scene scene;
         const auto owner_node = scene.create_node(0);
@@ -103,7 +147,7 @@ int main() {
         overlay::CommandRegistry contracts;
         const auto registered = control.commands().list();
         const std::vector<std::pair<std::string, std::string>> calls{
-            {"overlay.hotkey.default.register", R"({"id":"fixture","name":"Toggle mode","key":32,"modifiers":2,"mode":"press","steps":[{"command":"sample.status"}]})"},
+            {"overlay.hotkey.default.register", R"({"id":"fixture","name":"Toggle mode","key":32,"modifiers":2,"mode":"press","steps":[{"command":"overlay.status"}]})"},
             {"overlay.page.attach", R"({"page":1,"output":3,"width":950.5,"height":160,"order":2147483647})"},
             {"overlay.page.consumer.create", R"({"page":1,"output":3})"},
             {"overlay.scene.node.update", R"({"id":1,"position":[0,1,2],"scale":[1,2,3]})"},
@@ -223,6 +267,12 @@ int main() {
         assert(control.execute("overlay.buffer.append",nlohmann::json{{"id",buffer_id},{"expectedSize",5},{"base64","IQ=="}}.dump()).code!=OVL_OK);
         assert(control.execute("overlay.buffer.release", nlohmann::json{{"id", buffer_id}}.dump()).code == OVL_OK);
         assert(control.execute("overlay.buffer.query", nlohmann::json{{"id", buffer_id}}.dump()).code == OVL_INVALID_ARGUMENT);
+        assert(control.execute("overlay.buffer.release", nlohmann::json{{"ids",{buffer_id}},{"ignoreMissing",true}}.dump()).code == OVL_OK);
+        assert(control.execute("overlay.buffer.release", R"({"ids":[]})").code == OVL_OK);
+        assert(control.execute("overlay.buffer.release", R"({"id":1,"ids":[]})").code == OVL_INVALID_ARGUMENT);
+        const auto next=nlohmann::json::parse(control.execute("overlay.buffer.create",R"({"owner":"test","base64":"QQ=="})").json).at("id");
+        assert(control.execute("overlay.buffer.release",nlohmann::json{{"ids",{buffer_id,next}},{"ignoreMissing",true}}.dump()).code==OVL_OK);
+        assert(!control.shared_buffers().query(next.get<uint64_t>()));
     }
     control.begin_frame();
     const uint64_t initial_generation = control.scene().generation();
@@ -255,7 +305,7 @@ int main() {
     {
         overlay::RenderCore renderer;
         std::string render_error;
-        if (!renderer.initialize(64, 64, &render_error, rhi::Format::BGRA8Unorm)) {
+        if (!renderer.initialize(64, 64, &render_error)) {
             std::cerr << "RenderCore initialization failed: " << render_error << "\n";
             assert(false);
         }
@@ -596,6 +646,8 @@ int main() {
                     });
                 return overlay::CommandResult{OVL_OK, nlohmann::json{{"operation", id}}.dump(), {}};
             }, 0);
+        sequenced.commands().register_command({"test.fail","Fail a sequence",0},
+            [](const std::string&){return overlay::CommandResult{OVL_BUSY,{},"fixture failure"};},0);
         const auto await_operation = [&sequenced](uint64_t id) {
             for (int attempt = 0; attempt < 400; ++attempt) {
                 sequenced.drain_main_thread_tasks();
@@ -617,7 +669,7 @@ int main() {
         assert(nlohmann::json::parse(finished.at("result").get<std::string>()).at("completed").size() == 3);
         assert((calls == std::vector<int>{1, 2, 1}));
         const auto cancelable = sequenced.execute("overlay.command.sequence.run", R"({"steps":[
-            {"command":"test.step","args":{"value":3}},
+            {"command":"test.step","args":{"value":3},"saveAs":"source","onError":[{"command":"test.step","args":{"value":{"$result":"source.value"}}}]},
             {"command":"test.nested","args":{"delay":1000}},
             {"command":"test.step","args":{"value":4}}]})");
         const auto id = nlohmann::json::parse(cancelable.json).at("operation").get<uint64_t>();
@@ -631,7 +683,48 @@ int main() {
         assert(sequenced.execute("overlay.operation.cancel", nlohmann::json{{"id", id}}.dump()).code == OVL_OK);
         const auto canceled = await_operation(id);
         assert(canceled.at("state") == "canceled");
-        assert((calls == std::vector<int>{1, 2, 1, 3}));
+        assert((calls == std::vector<int>{1, 2, 1, 3, 3}));
+        const auto run = [&](const char* args) {
+            const auto response=sequenced.execute("overlay.command.sequence.run",args);
+            assert(response.code==OVL_OK);
+            return await_operation(nlohmann::json::parse(response.json).at("operation").get<uint64_t>());
+        };
+        calls.clear();
+        const auto rolled_back=run(R"({"steps":[
+            {"command":"test.step","args":{"value":10},"saveAs":"resource","onError":[{"command":"test.step","args":{"value":{"$result":"resource.value"}}}]},
+            {"command":"test.step","args":{"value":20},"saveAs":"resource","onError":[{"command":"test.step","args":{"value":{"$result":"resource.value"}}}]},
+            {"command":"test.fail"}]})");
+        assert(rolled_back.at("state")=="failed"&&rolled_back.at("error")=="fixture failure");
+        assert((calls==std::vector<int>{10,20,20,10}));
+        calls.clear();
+        assert(run(R"({"steps":[{"command":"test.step","args":{"value":5},"onError":[{"command":"test.step","args":{"value":6}}]}]})").at("state")=="succeeded");
+        assert((calls==std::vector<int>{5}));
+        const auto denied=run(R"({"allowedCommands":["test.step","test.fail"],"steps":[
+            {"command":"test.step","args":{"value":7},"onError":[{"command":"overlay.status"}]},{"command":"test.fail"}]})");
+        assert(denied.at("error")=="fixture failure");
+        const auto failure_detail=nlohmann::json::parse(denied.at("result").get<std::string>());
+        assert(failure_detail.at("cleanupErrors").size()==1);
+        assert(failure_detail.at("cleanupErrors")[0].at("command")=="overlay.status");
+        const auto before=calls.size();
+        assert(sequenced.execute("overlay.command.sequence.run",R"({"steps":[{"command":"test.step","args":{"value":9}},{"command":"missing.provider"}]})").code!=OVL_OK);
+        assert(calls.size()==before);
+        assert(sequenced.execute("overlay.command.sequence.run",R"({"steps":[{"command":"test.step","args":{"value":9},"onError":[{"command":"missing.cleanup"}]}]})").code!=OVL_OK);
+        // Cancellation during a synchronous acquisition must still collect
+        // its result and arm cleanup before stopping the next step.
+        std::atomic<bool> acquiring=false;
+        sequenced.commands().register_command({"test.acquire","Slow synchronous acquisition",0},[&](const std::string&){
+            acquiring=true;std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            return overlay::CommandResult{OVL_OK,R"({"value":11})",{}};
+        },0);
+        calls.clear();
+        const auto acquisition=sequenced.execute("overlay.command.sequence.run",R"({"steps":[
+            {"command":"test.acquire","saveAs":"source","onError":[{"command":"test.step","args":{"value":{"$result":"source.value"}}}]},
+            {"command":"test.step","args":{"value":12}}]})");
+        assert(acquisition.code==OVL_OK);
+        const auto acquisition_id=nlohmann::json::parse(acquisition.json).at("operation").get<uint64_t>();
+        std::jthread cancel_acquisition([&]{while(!acquiring)std::this_thread::sleep_for(std::chrono::milliseconds(1));sequenced.operations().cancel(acquisition_id);});
+        assert(await_operation(acquisition_id).at("state")=="canceled");
+        assert((calls==std::vector<int>{11}));
     }
     {
         const auto root = std::filesystem::temp_directory_path() /
@@ -1010,6 +1103,48 @@ int main() {
         event.pressed = false;
         assert(held.input().dispatch(event).consumed && calls == 2);
     }
+    {
+        const auto root = std::filesystem::temp_directory_path() / "overlay_distribution_test";
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+        for (const std::string id : {"kept", "retired", "custom"}) {
+            std::filesystem::create_directories(root / id);
+            std::ofstream(root / id / "plugin.json") << nlohmann::json{
+                {"id", id}, {"version", "1"}, {"kind", "script"}, {"entry", "plugin.mjs"}};
+            std::ofstream(root / id / "plugin.mjs") << "export function activate() {}";
+        }
+        {
+            overlay::ControlPlane catalog;
+            catalog.plugin_catalog().set_root(root / "registry");
+            const auto manifest = root / "bundled-plugins.json";
+            std::ofstream(manifest) << R"({"packages":[{"path":"kept","enabled":false},{"path":"retired","enabled":false}]})";
+            std::string error;
+            assert(catalog.plugin_catalog().sync_distribution(manifest, &error));
+            assert(catalog.plugin_catalog().link(root / "custom", "custom", "1", "script", false, &error));
+            const auto before = nlohmann::json::parse(catalog.plugin_catalog().to_json());
+            assert(before.size() == 3);
+            std::ofstream(manifest) << R"({"packages":[{"path":"kept"},{"path":"missing"}]})";
+            assert(!catalog.plugin_catalog().sync_distribution(manifest, &error));
+            assert(nlohmann::json::parse(catalog.plugin_catalog().to_json()) == before);
+            std::ofstream(manifest) << R"({"packages":[{"path":"kept"}]})";
+            assert(catalog.plugin_catalog().sync_distribution(manifest, &error));
+            const auto after = nlohmann::json::parse(catalog.plugin_catalog().to_json());
+            assert(after.size() == 2);
+            for (const auto& package : after) {
+                assert(package.at("id") != "retired");
+                assert(!package.at("enabled").get<bool>());
+            }
+            assert(std::filesystem::exists(root / "custom" / "plugin.json"));
+        }
+        {
+            overlay::ControlPlane restored;
+            restored.plugin_catalog().set_root(root / "registry");
+            const auto packages = nlohmann::json::parse(restored.plugin_catalog().to_json());
+            assert(packages.size() == 2);
+            for (const auto& package : packages) assert(package.at("id") != "retired");
+        }
+        std::filesystem::remove_all(root, ignored);
+    }
 #if defined(_WIN32) && defined(OVERLAY_SOURCE_DIR)
     {
         const auto root = std::filesystem::temp_directory_path() / "overlay_script_plugin_test";
@@ -1261,4 +1396,7 @@ int main() {
     }
 #endif
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

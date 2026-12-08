@@ -3,6 +3,8 @@
 #include <overlay/browser_profiles.h>
 #include <overlay/sqlite_store.h>
 
+#include <overlay/surface_damage.h>
+#include <span>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
@@ -29,9 +31,10 @@ struct CefAcceleratedFrame {
     void* shared_texture_handle{};
     uint32_t format{};
     uint64_t sequence{};
+    std::span<const SurfaceDamageRect> dirty_rects; // Borrowed for the callback.
 };
 
-using CefFrameCallback = std::function<void(const CefAcceleratedFrame&)>;
+using CefFrameCallback = std::function<bool(const CefAcceleratedFrame&)>;
 using CefDomRegionsCallback = std::function<void(int64_t, const std::string&)>;
 using CefKeyboardFocusCallback = std::function<void(int64_t, bool)>;
 using CefImeRangeCallback = std::function<void(int64_t, int, int, int, int)>;
@@ -97,7 +100,8 @@ public:
     bool send_mouse_wheel(int64_t page_id, int x, int y, int delta_x, int delta_y);
     bool set_focus(int64_t page_id, bool focused);
     bool send_key_event(int64_t page_id, uint32_t virtual_key, uint32_t scan_code,
-                        bool key_up, uint32_t modifiers, uint32_t character = 0);
+                        bool key_up, uint32_t modifiers, uint32_t character = 0,
+                        bool is_system_key = false);
     bool send_ime_composition(int64_t page_id, const std::string& text,
                               int selection_start, int selection_end, bool commit);
     bool paste_page(int64_t page_id);

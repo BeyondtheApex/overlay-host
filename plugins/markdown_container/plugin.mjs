@@ -16,7 +16,8 @@ const contentOptions = {
     tabId: {type: 'string', description: 'Tab to select or update; created if absent.'},
     id: {type: 'string', description: 'Identifier accepted when creating or updating a tab.'},
     title: {type: 'string', description: 'Display title for the target tab.'},
-    markdown: {type: 'string', description: 'Complete Markdown content replacing the target tab content.'},
+    markdown: {type: 'string', description: 'Complete Markdown for the target tab, or for blockId when supplied.'},
+    blockId: {type: 'string', minLength: 1, maxLength: 256, description: 'Update this named Markdown block in place; a new ID appends a block. Omit to replace the whole document.'},
     autoScroll: {type: 'boolean', description: 'Whether the content scrolls automatically.'},
     scrollSpeed: {type: 'number', description: 'Automatic scrolling speed in pixels per second; clamped to 1–240.'},
     scrollPause: {type: 'number', description: 'Pause at the bottom before scrolling restarts from the top, in milliseconds; clamped to 0–30000.'},
@@ -223,7 +224,8 @@ const commandResults = {
   }
 };
 
-for(const schema of [commandResults.state.properties.tabs.items,commandResults.tabs.properties.tabs.items])Object.assign(schema.properties,{controls:contentOptions.properties.controls,interaction:contentOptions.properties.interaction,status:contentOptions.properties.status,error:contentOptions.properties.error});
+const blocksSchema = {type:'array',description:'Ordered named Markdown blocks, when blockId updates are used.',items:{type:'object',properties:{id:{type:'string',description:'Block ID; empty identifies content preceding the first named block.'},markdown:{type:'string',description:'Complete Markdown for this block.'}},required:['id','markdown'],additionalProperties:false}};
+for(const schema of [commandResults.state.properties.tabs.items,commandResults.tabs.properties.tabs.items])Object.assign(schema.properties,{blocks:blocksSchema,controls:contentOptions.properties.controls,interaction:contentOptions.properties.interaction,status:contentOptions.properties.status,error:contentOptions.properties.error});
 
 export async function activate(overlay) {
   const call = (name, args = {}) => overlay.host.call(name, args);
@@ -241,7 +243,8 @@ export async function activate(overlay) {
         !Number.isFinite(session.height) || session.height < 1 || session.height > 8192 ||
         !Number.isInteger(session.nextTab) || session.nextTab < 1 ||
         !Array.isArray(session.tabs) || !session.tabs.length ||
-        !session.tabs.every(tab => typeof tab.id === 'string' && typeof tab.markdown === 'string'))
+        !session.tabs.every(tab => typeof tab.id === 'string' && typeof tab.markdown === 'string' &&
+          (tab.blocks === undefined || (Array.isArray(tab.blocks) && tab.blocks.every(block => typeof block.id === 'string' && typeof block.markdown === 'string') && new Set(tab.blocks.map(block => block.id)).size === tab.blocks.length))))
       throw new Error('Invalid Markdown session: ' + sessionPath);
     tabs.clear();
     for (const tab of session.tabs) tabs.set(tab.id, tab);
@@ -265,8 +268,8 @@ export async function activate(overlay) {
     return result;
   };
   const current = () => tabs.get(activeTab) || tabs.values().next().value;
-  const publicTabs = () => [...tabs.values()].map(({id, title, markdown, autoScroll, scrollSpeed, scrollPause,controls=[],interaction=null,status='',error=''}) =>
-    ({id, title, markdown, autoScroll, scrollSpeed, scrollPause,controls,interaction,status,error}));
+  const publicTabs = () => [...tabs.values()].map(({id, title, markdown, blocks, autoScroll, scrollSpeed, scrollPause,controls=[],interaction=null,status='',error=''}) =>
+    ({id, title, markdown, ...(blocks ? {blocks} : {}), autoScroll, scrollSpeed, scrollPause,controls,interaction,status,error}));
   const state = () => {
     const tab = current();
     return {page, view, toolbarPage, toolbarView, visible, activeTab, tabs: publicTabs(),
@@ -294,7 +297,21 @@ export async function activate(overlay) {
     if (input.tabId !== undefined || input.tab !== undefined) activeTab = ensureTab(input).id;
     const tab = current();
     if (input.title !== undefined) tab.title = String(input.title || tab.id);
-    if (input.markdown !== undefined) tab.markdown = String(input.markdown ?? '');
+    if (input.markdown !== undefined) {
+      const markdown = String(input.markdown ?? '');
+      if (input.blockId !== undefined) {
+        // A stable block ID makes repeated deliveries idempotent. Existing
+        // unstructured content remains ahead of the first appended block.
+        tab.blocks ??= tab.markdown ? [{id:'', markdown:tab.markdown}] : [];
+        const block = tab.blocks.find(block => block.id === input.blockId);
+        if (block) block.markdown = markdown;
+        else tab.blocks.push({id:input.blockId, markdown});
+        tab.markdown = tab.blocks.map(block => block.markdown).filter(Boolean).join('\n\n---\n\n');
+      } else {
+        tab.markdown = markdown;
+        delete tab.blocks;
+      }
+    }
     for(const key of ['interaction','controls','status','error'])if(input[key]!==undefined)tab[key]=input[key];
     if (input.autoScroll !== undefined) tab.autoScroll = Boolean(input.autoScroll);
     if (input.scrollSpeed !== undefined && Number.isFinite(Number(input.scrollSpeed))) tab.scrollSpeed = clamp(Number(input.scrollSpeed), 1, 240);
@@ -326,22 +343,22 @@ export async function activate(overlay) {
     const outputs = await call('overlay.scene.outputs.list');
     const output = (outputs || []).find(item => item.kind === 'desktop.overlay');
     if (!output) throw new Error('desktop output is unavailable');
-    const created = await call('overlay.page.create', {url: PAGE_URL, width, height, topmost: true});
+    const created = await call('overlay.page.create', {url: PAGE_URL, width, height});
     page = created.page; view = created.view; node = created.node;
     try {
       const x = Math.max(0, Math.round((output.width - width) / 2));
       const y = Math.max(0, Math.round((output.height - height) / 2));
-      await call('overlay.page.attach', {page, output: output.id, x, y, width, height, z: 100, order: 2147483000, interactive: true});
+      await call('overlay.page.attach', {page, output: output.id, x, y, width, height, interactive: true});
       const restored = await call('overlay.view.state.bind', {view, key: 'container'});
       visible = restored.visible;
       // Build the owner-relative toolbar using the restored content dimensions.
       width = Math.round(Math.hypot(...restored.transform.slice(0, 3)));
       height = Math.round(Math.hypot(...restored.transform.slice(4, 7)));
       await waitReady(page);
-      const toolbar = await call('overlay.page.create', {url: TOOLBAR_URL, width, height: TOOLBAR_HEIGHT, topmost: true});
+      const toolbar = await call('overlay.page.create', {url: TOOLBAR_URL, width, height: TOOLBAR_HEIGHT});
       toolbarPage = toolbar.page; toolbarView = toolbar.view;
       await call('overlay.page.attach', {page: toolbarPage, output: output.id, x, y, width, height: TOOLBAR_HEIGHT,
-        z: 101, order: 2147483001, interactive: true});
+        interactive: true});
       // Generic owner-edge layout follows width/rotation but never stretches
       // toolbar height; the host also keeps its browser viewport in sync.
       toolbarNode = (await call('overlay.scene.node.create', {parent: node, name: 'markdown-toolbar'})).id;

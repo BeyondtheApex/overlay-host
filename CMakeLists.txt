@@ -13,12 +13,11 @@ if(MSVC)
 endif()
 
 option(OVERLAY_BUILD_TESTS "Build core tests" ON)
-option(OVERLAY_BUILD_SAMPLE_PLUGIN "Build the native sample plugin" ON)
 option(OVERLAY_BUILD_HOST "Build the native host executable" ON)
 option(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE "Build the separately supplied FydeRhythm native adapter" OFF)
 option(OVERLAY_BUILD_LIVE_CAPTIONS "Build the native Vulkan live-caption plugin (prepared dependencies required)" OFF)
 if(OVERLAY_BUILD_HOST AND NOT WIN32)
-    message(FATAL_ERROR "The host currently implements Windows + CEF + D3D12 only; no second platform is implemented")
+    message(FATAL_ERROR "The host currently implements Windows + CEF + D3D11 only; no second platform is implemented")
 endif()
 
 if(WIN32 AND OVERLAY_BUILD_HOST)
@@ -30,8 +29,17 @@ if(WIN32 AND OVERLAY_BUILD_HOST)
     # requires a separate bootstrap.exe entry point and is not used here.
     set(USE_SANDBOX OFF CACHE BOOL "Enable CEF sandbox" FORCE)
     set(CMAKE_MODULE_PATH "${CEF_ROOT}/cmake" ${CMAKE_MODULE_PATH})
+    # The Windows CEF Ninja config clears these variables for its wrapper.
+    # Preserve the toolchain/user settings for our targets and dependencies.
+    foreach(flag_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE)
+        set(overlay_saved_${flag_var} "${${flag_var}}")
+    endforeach()
     find_package(CEF REQUIRED)
     add_subdirectory("${CEF_LIBCEF_DLL_WRAPPER_PATH}" "${CMAKE_BINARY_DIR}/libcef_dll_wrapper")
+    foreach(flag_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE)
+        set(${flag_var} "${overlay_saved_${flag_var}}")
+        unset(overlay_saved_${flag_var})
+    endforeach()
     # CEF's wrapper is exception-free, but our host/bridge use std::exception
     # across translation units. On MSVC _HAS_EXCEPTIONS=0 changes its base type;
     # mixing it with the host's =1 made bridge catches miss runtime_error and
@@ -39,26 +47,6 @@ if(WIN32 AND OVERLAY_BUILD_HOST)
     list(REMOVE_ITEM CEF_COMPILER_DEFINES _HAS_EXCEPTIONS=0)
     list(APPEND CEF_COMPILER_DEFINES _HAS_EXCEPTIONS=1)
 
-    set(SLANG_RHI_BUILD_TESTS OFF CACHE BOOL "Build slang-rhi tests" FORCE)
-    set(SLANG_RHI_BUILD_TESTS_WITH_GLFW OFF CACHE BOOL "Build slang-rhi GLFW tests" FORCE)
-    set(SLANG_RHI_BUILD_EXAMPLES OFF CACHE BOOL "Build slang-rhi examples" FORCE)
-    set(SLANG_RHI_INSTALL OFF CACHE BOOL "Install slang-rhi" FORCE)
-    set(SLANG_RHI_ENABLE_D3D11 OFF CACHE BOOL "Enable slang-rhi D3D11 backend" FORCE)
-    set(SLANG_RHI_ENABLE_D3D12 ON CACHE BOOL "Enable slang-rhi D3D12 backend" FORCE)
-    set(SLANG_RHI_ENABLE_VULKAN OFF CACHE BOOL "Enable slang-rhi Vulkan backend" FORCE)
-    set(SLANG_RHI_ENABLE_CUDA OFF CACHE BOOL "Enable slang-rhi CUDA backend" FORCE)
-    set(SLANG_RHI_ENABLE_OPTIX OFF CACHE BOOL "Enable slang-rhi OptiX" FORCE)
-    set(SLANG_RHI_ENABLE_WGPU OFF CACHE BOOL "Enable slang-rhi WebGPU backend" FORCE)
-    set(SLANG_RHI_ENABLE_NVAPI OFF CACHE BOOL "Enable slang-rhi NVAPI" FORCE)
-    set(SLANG_RHI_ENABLE_AGILITY_SDK OFF CACHE BOOL "Enable slang-rhi Agility SDK" FORCE)
-    set(SLANG_RHI_FETCH_SLANG ON CACHE BOOL "Fetch Slang compiler/runtime" FORCE)
-    set(SLANG_RHI_FETCH_DXC ON CACHE BOOL "Fetch DXC for D3D12" FORCE)
-    FetchContent_Declare(slang_rhi
-        GIT_REPOSITORY https://github.com/shader-slang/slang-rhi.git
-        GIT_TAG 82c03494bed8e2d42d65555e33b30a18d3d8f071
-        GIT_SHALLOW FALSE
-    )
-    FetchContent_MakeAvailable(slang_rhi)
 endif()
 
 FetchContent_Declare(
@@ -131,9 +119,8 @@ if(WIN32)
         src/platform/win32/window_capture_protection.cpp
         src/platform/win32/direct_composition_output.cpp
     )
-    target_sources(overlay_core PRIVATE src/render/render_core.cpp)
-    target_link_libraries(overlay_core PUBLIC user32 advapi32 shell32 ole32 imm32 dcomp dxgi d3d11 d3d12 slang-rhi)
-    target_include_directories(overlay_core PUBLIC "${slang_rhi_SOURCE_DIR}/include")
+    target_sources(overlay_core PRIVATE src/render/render_core.cpp src/render/surface_frames.cpp)
+    target_link_libraries(overlay_core PUBLIC user32 advapi32 shell32 ole32 imm32 dcomp dxgi d3d11 d3dcompiler)
 else()
     target_link_libraries(overlay_core PUBLIC ${CMAKE_DL_LIBS})
 endif()
@@ -169,7 +156,6 @@ if(OVERLAY_BUILD_HOST)
     target_link_libraries(overlay_host PRIVATE overlay_core)
 
     if(WIN32)
-        add_dependencies(overlay_host overlay_sample_plugin)
         if(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE)
             add_dependencies(overlay_host fyde_rhythm fyde_rhythm_web)
         endif()
@@ -194,12 +180,7 @@ if(OVERLAY_BUILD_HOST)
         target_link_libraries(overlay_host PRIVATE delayimp crypt32 wintrust gdi32 windowscodecs)
         set_target_properties(overlay_host PROPERTIES WIN32_EXECUTABLE TRUE)
         add_custom_command(TARGET overlay_host POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:overlay_host>/sample"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:overlay_sample_plugin>" "$<TARGET_FILE_DIR:overlay_host>/sample/overlay_sample_plugin.dll"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/sample/plugin.json" "${CMAKE_CURRENT_SOURCE_DIR}/plugins/sample/page.html" "$<TARGET_FILE_DIR:overlay_host>/sample"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/bundled-plugins.json" "$<TARGET_FILE_DIR:overlay_host>/bundled-plugins.json"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:overlay_sample_plugin>" "$<TARGET_FILE_DIR:overlay_host>/overlay_sample_plugin.dll"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/sample/page.html" "$<TARGET_FILE_DIR:overlay_host>/page.html"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/script/plugin_runner.mjs" "$<TARGET_FILE_DIR:overlay_host>/plugin_runner.mjs"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/script_sample" "$<TARGET_FILE_DIR:overlay_host>/script_sample"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/workspace_manager" "$<TARGET_FILE_DIR:overlay_host>/workspace_manager"
@@ -248,7 +229,7 @@ if(OVERLAY_BUILD_HOST)
     endforeach()
     add_custom_command(TARGET overlay_agent_assets POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/bundled-plugins.json" "$<TARGET_FILE_DIR:overlay_host>/bundled-plugins.json" VERBATIM)
-    foreach(asset plugin.json plugin.mjs workflow.mjs connection.mjs store.mjs protocol.mjs provider.mjs output-schemas.mjs index.html app.js app.css settings.js choice.js turn-view.mjs blocks.mjs markdown-worker.js sanitize.js options.html options.js README.md THIRD_PARTY_NOTICES.txt)
+    foreach(asset plugin.json plugin.mjs workflow.mjs connection.mjs store.mjs session-library.mjs protocol.mjs provider.mjs output-schemas.mjs index.html app.js session-list.js app.css settings.js choice.js turn-view.mjs blocks.mjs markdown-worker.js sanitize.js options.html options.js README.md THIRD_PARTY_NOTICES.txt)
         add_custom_command(TARGET overlay_agent_assets POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/acp/${asset}" "$<TARGET_FILE_DIR:overlay_host>/acp/${asset}" VERBATIM)
     endforeach()
@@ -264,10 +245,23 @@ if(OVERLAY_BUILD_HOST)
     endif()
 endif()
 
-if(OVERLAY_BUILD_SAMPLE_PLUGIN)
-    add_library(overlay_sample_plugin SHARED plugins/sample/plugin.cpp)
-    target_include_directories(overlay_sample_plugin PRIVATE include)
-    set_target_properties(overlay_sample_plugin PROPERTIES PREFIX "")
+if(WIN32)
+    add_library(overlay_system_plugin SHARED
+        plugins/system/plugin.cpp plugins/system/screenshot.cpp src/core/base64.cpp)
+    target_include_directories(overlay_system_plugin PRIVATE include)
+    target_link_libraries(overlay_system_plugin PRIVATE nlohmann_json::nlohmann_json user32 gdi32 ole32 windowscodecs dwmapi)
+    target_compile_definitions(overlay_system_plugin PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(overlay_system_plugin PRIVATE /EHsc /utf-8)
+    endif()
+    set_target_properties(overlay_system_plugin PROPERTIES PREFIX "" OUTPUT_NAME "system"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/system")
+    add_custom_command(TARGET overlay_system_plugin POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/plugins/system/plugin.json" "$<TARGET_FILE_DIR:overlay_system_plugin>/plugin.json"
+        VERBATIM)
+    if(TARGET overlay_host)
+        add_dependencies(overlay_host overlay_system_plugin)
+    endif()
 endif()
 
 if(OVERLAY_BUILD_FYDE_RHYTHM_NATIVE)
@@ -312,7 +306,23 @@ endif()
 
 if(OVERLAY_BUILD_TESTS)
     enable_testing()
+    if(TARGET overlay_system_plugin)
+        add_executable(overlay_system_plugin_tests tests/system_plugin_tests.cpp src/host/control_server.cpp
+            src/host/clipboard_history.cpp src/host/clipboard_content.cpp)
+        target_link_libraries(overlay_system_plugin_tests PRIVATE overlay_core windowscodecs gdi32 dwmapi)
+        target_compile_definitions(overlay_system_plugin_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+            SYSTEM_PLUGIN_DIR="$<TARGET_FILE_DIR:overlay_system_plugin>" OVERLAY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_options(overlay_system_plugin_tests PRIVATE /EHsc)
+        add_dependencies(overlay_system_plugin_tests overlay_system_plugin)
+        # This fixture briefly draws a non-activating window on the real desktop.
+        # Run explicitly; ordinary headless CTest must not require a visible screen.
+    endif()
     if(TARGET overlay_cef)
+        add_executable(overlay_shared_mouse_tests tests/shared_mouse_tests.cpp
+            src/host/desktop_input_bridge.cpp src/host/cef_scene_state.cpp
+            src/host/input_coordinator.cpp src/host/cef_input_adapter.cpp)
+        target_link_libraries(overlay_shared_mouse_tests PRIVATE overlay_cef "${CEF_LIB_RELEASE}" delayimp crypt32 wintrust gdi32)
+        target_compile_options(overlay_shared_mouse_tests PRIVATE /EHsc)
         add_executable(overlay_cef_lifecycle_tests tests/cef_lifecycle_tests.cpp)
         target_link_libraries(overlay_cef_lifecycle_tests PRIVATE overlay_cef "${CEF_LIB_RELEASE}" delayimp crypt32 wintrust gdi32)
         target_compile_options(overlay_cef_lifecycle_tests PRIVATE /EHsc)
@@ -320,9 +330,15 @@ if(OVERLAY_BUILD_TESTS)
         # so a developer's running host is never displaced by ordinary CTest.
         option(OVERLAY_TEST_REAL_HOST "Run real CEF/host integration tests (requires free ports 43127/9222)" OFF)
         if(OVERLAY_TEST_REAL_HOST)
+            add_test(NAME overlay_shared_mouse_tests COMMAND overlay_shared_mouse_tests)
+            set_tests_properties(overlay_shared_mouse_tests PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS "real-desktop")
             add_test(NAME overlay_cef_lifecycle_tests COMMAND overlay_cef_lifecycle_tests)
             set_tests_properties(overlay_cef_lifecycle_tests PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
         endif()
+    endif()
+    if(OVERLAY_TEST_REAL_HOST AND TARGET overlay_system_plugin_tests)
+        add_test(NAME overlay_system_plugin_tests COMMAND overlay_system_plugin_tests)
+        set_tests_properties(overlay_system_plugin_tests PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE LABELS "real-desktop")
     endif()
     add_library(overlay_lifecycle_test_plugin SHARED tests/lifecycle_test_plugin.cpp)
     target_include_directories(overlay_lifecycle_test_plugin PRIVATE include)
@@ -341,6 +357,13 @@ if(OVERLAY_BUILD_TESTS)
         target_compile_options(overlay_core_tests PRIVATE /EHsc)
     endif()
     add_test(NAME overlay_core_tests COMMAND overlay_core_tests)
+    if(WIN32)
+        add_executable(overlay_render_opacity_tests tests/render_opacity_tests.cpp)
+        target_link_libraries(overlay_render_opacity_tests PRIVATE overlay_core)
+        target_compile_options(overlay_render_opacity_tests PRIVATE /EHsc)
+        add_test(NAME overlay_render_opacity_tests COMMAND overlay_render_opacity_tests)
+        set_tests_properties(overlay_render_opacity_tests PROPERTIES TIMEOUT 60)
+    endif()
     add_executable(overlay_agent_host_fixture tests/agent_host_fixture.cpp src/host/control_server.cpp)
     target_link_libraries(overlay_agent_host_fixture PRIVATE overlay_core)
     if(MSVC)
@@ -364,6 +387,15 @@ if(OVERLAY_BUILD_TESTS)
         target_compile_options(overlay_keyboard_capture_tests PRIVATE /EHsc)
         add_test(NAME overlay_keyboard_capture_tests COMMAND overlay_keyboard_capture_tests)
         set_tests_properties(overlay_keyboard_capture_tests PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        add_executable(overlay_keyboard_menu_tests tests/keyboard_menu_tests.cpp)
+        target_link_libraries(overlay_keyboard_menu_tests PRIVATE overlay_core)
+        target_compile_definitions(overlay_keyboard_menu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_options(overlay_keyboard_menu_tests PRIVATE /EHsc)
+        # Takes focus briefly to verify the actual foreground menu path.
+        if(OVERLAY_TEST_REAL_HOST)
+            add_test(NAME overlay_keyboard_menu_tests COMMAND overlay_keyboard_menu_tests)
+            set_tests_properties(overlay_keyboard_menu_tests PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        endif()
         add_executable(overlay_keyboard_latency_probe tests/keyboard_hook_latency.cpp)
         target_link_libraries(overlay_keyboard_latency_probe PRIVATE overlay_core)
         target_compile_definitions(overlay_keyboard_latency_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -383,7 +415,7 @@ if(OVERLAY_BUILD_TESTS)
     find_program(OVERLAY_NODE_EXECUTABLE NAMES node)
     if(OVERLAY_NODE_EXECUTABLE)
         if(OVERLAY_TEST_REAL_HOST AND TARGET overlay_cef)
-            foreach(scenario plugin_boundary acp profile markdown_container view_editor view_persistence webpage_toolbar switcher_popup popup desktop_bounds)
+            foreach(scenario plugin_boundary acp profile markdown_container view_editor view_persistence webpage_toolbar switcher_popup popup desktop_bounds shared_input_settings)
                 add_test(NAME overlay_${scenario}_runtime_test
                     COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/${scenario}_runtime_test.mjs" "$<TARGET_FILE:overlay_host>")
                 set_tests_properties(overlay_${scenario}_runtime_test PROPERTIES
@@ -393,11 +425,19 @@ if(OVERLAY_BUILD_TESTS)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugins/acp/node_modules/playwright/index.mjs")
             add_test(NAME overlay_acp_page_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_page_tests.mjs")
             add_test(NAME overlay_acp_ui_capability_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_ui_capability_tests.mjs")
+            add_test(NAME overlay_acp_session_ui_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_session_ui_tests.mjs")
         endif()
         add_test(NAME overlay_mcp_host_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp_host_tests.mjs" "$<TARGET_FILE:overlay_agent_host_fixture>")
         add_test(NAME overlay_agent_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_tests.mjs")
         add_test(NAME overlay_mcp_content_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp_content_tests.mjs")
         add_test(NAME overlay_acp_capability_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_capability_tests.mjs")
+        set_tests_properties(overlay_acp_capability_tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(OVERLAY_TEST_REAL_HOST AND TARGET overlay_system_plugin_tests)
+            add_test(NAME overlay_system_actions_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/system_actions_tests.mjs" "$<TARGET_FILE:overlay_system_plugin_tests>")
+            set_tests_properties(overlay_system_actions_tests PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" LABELS "real-desktop")
+        endif()
         add_test(NAME overlay_acp_turn_view_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_turn_view_tests.mjs")
         set_tests_properties(overlay_agent_tests overlay_mcp_host_tests PROPERTIES TIMEOUT 30)
         add_test(NAME overlay_view_editor_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/view_editor_tests.mjs")
@@ -407,6 +447,7 @@ if(OVERLAY_BUILD_TESTS)
         endif()
         add_test(NAME overlay_clipboard_actions_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/clipboard_actions_tests.mjs")
         add_test(NAME overlay_acp_delivery_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_delivery_tests.mjs")
+        add_test(NAME overlay_acp_session_library_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acp_session_library_tests.mjs")
         add_test(NAME overlay_markdown_container_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/markdown_container_tests.mjs")
         add_test(NAME overlay_dom_bridge_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/dom_bridge_tests.cjs")
         add_test(NAME overlay_manager_ui_tests COMMAND "${OVERLAY_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/manager_ui_tests.cjs")

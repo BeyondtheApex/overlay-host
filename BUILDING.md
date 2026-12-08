@@ -4,26 +4,25 @@ The Windows host uses CEF OSR as its core Web Surface backend. The CEF
 distribution is a local external dependency (ignored by Git) at
 `third_party/cef_binary_154.0.26+ge72305f+chromium-154.0.8037.58_windows64_minimal`.
 
-The supported compiler is Visual Studio 18 Community:
+Bundled script plugins require Node.js 24. ACP uses the built-in `node:sqlite`
+module for its indexed session library; no separate SQLite npm package is needed.
 
-```text
-D:\Program Files\Microsoft Visual Studio\18\Community
-```
-
-Build from a Visual Studio developer environment:
+Open the x64 Native Tools Command Prompt for Visual Studio 18 Community and run
+the commands below from the repository root.
 
 FydeRhythm is optional and disabled by default. To build the local adapter,
 follow `plugins/EXTERNAL_REPOSITORIES.md`, then configure with
 `-DOVERLAY_BUILD_FYDE_RHYTHM_NATIVE=ON`.
 
 ```bat
-call "D:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S G:\ai -B G:\ai\build_cef -G Ninja -DCMAKE_BUILD_TYPE=Release -DOVERLAY_BUILD_TESTS=ON -DCEF_ROOT=G:\ai\third_party\cef_binary_154.0.26+ge72305f+chromium-154.0.8037.58_windows64_minimal
-cmake --build G:\ai\build_cef --parallel 4
-ctest --test-dir G:\ai\build_cef --output-on-failure
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOVERLAY_BUILD_TESTS=ON
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure
 ```
 
-`build/` and `build_cef/` have independent executable directories. The data
+For a Release build, configure a separate directory such as `build-release`
+with `-DCMAKE_BUILD_TYPE=Release`. To use a CEF distribution outside the
+default location, pass `-DCEF_ROOT="<path to CEF>"` during configuration. The data
 root defaults to `%LOCALAPPDATA%/OverlayHost`; use `--portable` for `<exe>/data`, or
 `--data-dir <absolute-path>` to select a specific root. Browser Profile
 selection is persisted by `overlay.profile.select` and applies on the next
@@ -37,9 +36,8 @@ Plugin packages, enabled state, and native plugin data default to the global
 `<data>/profiles/profile-<active-id>/plugins/` instead; omitted scope means
 `"global"`. The manager's install form exposes both scopes. An enabled global
 package takes priority over a profile package with the same ID. Disabling or
-removing the global package resumes the profile package. Built-in manager and
-sample IDs remain global and cannot be installed as catalog packages. Profile
-selection takes effect on restart, including its plugin catalog.
+removing the global package resumes the profile package. Bundled packages remain
+global. Profile selection takes effect on restart, including its plugin catalog.
 
 Only the current storage layout is supported: browser data lives under
 `<data>/chromium/`, workspaces under `<data>/profiles/`, and `profiles.json`
@@ -53,16 +51,16 @@ local site data is available after building the Debug host (tested with Node.js
 24; uses `node:sqlite` for an archived-tab fixture while the host is stopped):
 
 ```bat
-node G:\ai\tests\profile_runtime_test.mjs G:\ai\build\overlay_host.exe
+node tests\profile_runtime_test.mjs build\overlay_host.exe
 ```
 
 Startup/Agent regressions use the actual rebuilt executable (building only core
 tests is insufficient):
 
 ```bat
-cmake --build G:\ai\build --target overlay_host overlay_cef_lifecycle_tests overlay_core_tests overlay_agent_host_fixture --parallel 4
-G:\ai\build\overlay_cef_lifecycle_tests.exe
-node G:\ai\tests\acp_runtime_test.mjs G:\ai\build\overlay_host.exe
+cmake --build build --target overlay_host overlay_cef_lifecycle_tests overlay_core_tests overlay_agent_host_fixture --parallel 4
+build\overlay_cef_lifecycle_tests.exe
+node tests\acp_runtime_test.mjs build\overlay_host.exe
 ```
 
 The ACP test uses a local protocol fixture: no installed Agent, login, or
@@ -78,6 +76,21 @@ Configure `-DOVERLAY_TEST_REAL_HOST=ON` to include these and the existing deskto
 runtime scenarios in CTest. They run serially and need ports 43127/9222 free.
 Physical mouse/keyboard and desktop pixel tests additionally require an
 unobstructed interactive desktop; don't interact with other windows during them.
+
+`overlay_shared_mouse_tests` runs a disposable native underlay and real CEF Page
+to verify simultaneous mouse input, hover, wheel and drag without stealing OS
+focus/capture. Run it explicitly beside the host's staged CEF resources, or opt
+in with `OVERLAY_TEST_REAL_HOST=ON`. Settings has independent mouse and keyboard
+checkboxes, both committed by the header Save button and persisted in settings.json.
+`overlay.settings.get/update` exposes `sharedMouseInput` for mouse sharing and
+`sharedInput` for keyboard sharing. For example, update with
+`{"sharedMouseInput":true,"sharedInput":false}` to share only the mouse.
+`overlay.input.shared.set` takes a complete JSON boolean and controls only the
+keyboard setting, preserving the mouse choice. Existing saved combined settings
+without `sharedMouseInput` restore both choices from `sharedInput`; newly saved
+settings always contain both fields. `tests/shared_input_settings_runtime_test.mjs`
+verifies the actual manager draft/save flow, all four restart combinations and
+write failure.
 
 It requires ports 43127 and 9222 to be free, starts/stops its own host, and
 retains its isolated temporary root for inspection. It covers Profile and
@@ -105,11 +118,10 @@ single-command form remains available for scripts that already pass JSON as an
 argument.
 
 The current implementation has a native C ABI plugin boundary and a loopback
-JSON-lines control adapter. The sample plugin owns `plugins/sample/page.html`
-and asks the host to create a CEF Surface; the host does not hard-code that
-page. The verified Windows path imports CEF's D3D11 shared texture through an
-application-owned bridge into a Slang-RHI D3D12 scene and presents it through
-DirectComposition. A host-level JS/TS runtime and input routing are present;
+JSON-lines control adapter. Plugins provide page resources and ask the host
+to create CEF Surfaces. The Windows compositor opens each CEF shared texture on its D3D11 device and updates a persistent
+Surface texture from the reported damage. Each affected Output draws directly into its DirectComposition
+swap chain. Thumbnail requests read the Surface independently. A host-level JS/TS runtime and input routing are present;
 general render-pass plugin ABI, TSF/IME end-to-end behavior, and cross-backend
 support remain explicit work; they
 must not be replaced with a CPU screenshot path or a Web-only plugin sandbox.
@@ -144,6 +156,13 @@ restore, scoped dispatch, and the exact input/output coverage boundary.
 `tests/plugin_boundary_runtime_test.mjs` additionally checks the expected
 registration set, malformed IPC quarantine, reentrant script calls, failure
 restart, dependency handling and persisted bundled disable/removal.
+
+The bundled Windows `system` native plugin is built as `overlay_system_plugin`
+and staged under `build/system`. It provides `system.screenshot`; the existing
+question presets register Ctrl+Alt+A/S/W as explicit clipboard/screen/window
+source, session and ACP prompt command chains. No composite ask command is registered. See
+[system plugin guide](docs/system-plugin.md) for commands and interactive
+native/ACP pipeline tests.
 
 The optional native live-caption plugin lives in plugins/live_captions.
 Use its standalone Release build and tools/install.mjs to link it into a running

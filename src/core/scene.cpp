@@ -94,6 +94,11 @@ uint64_t Scene::surface_generation() const {
     return surface_generation_;
 }
 
+bool Scene::has_output(ovl_id id) const {
+    std::shared_lock lock(mutex_);
+    return outputs_.contains(id);
+}
+
 ovl_id Scene::create_surface(std::string source_kind, uint32_t width, uint32_t height) {
     std::unique_lock lock(mutex_);
     const ovl_id id = next_id_++;
@@ -149,6 +154,54 @@ ovl_id Scene::create_output(std::string kind, uint32_t width, uint32_t height, b
     return id;
 }
 
+// These helpers run under the scene write lock. Pixel delivery changes only
+// consumers of that surface. Layout edits mark the old and new consumers.
+ovl_id Scene::visible_output(const View& view) const {
+    if (!view.visible || view.opacity <= 0) return 0;
+    auto visible = [&](ovl_id node) {
+        for (unsigned depth = 0; node && depth <= 128; ++depth) {
+            const auto it = nodes_.find(node);
+            if (it == nodes_.end() || !it->second.visible) return false;
+            node = it->second.parent;
+        }
+        return node == 0;
+    };
+    if (!visible(view.node)) return 0;
+    if (!view.overlay_parent) return view.output;
+    const auto owner = views_.find(view.overlay_parent);
+    if (owner == views_.end() || !owner->second.visible || !visible(owner->second.node)) return 0;
+    return view.edge_layout || owner->second.output == view.output ? owner->second.output : 0;
+}
+
+void Scene::invalidate_view(const View& view) {
+    auto mark = [&](const View& item) {
+        if (auto it = outputs_.find(visible_output(item)); it != outputs_.end())
+            it->second.layout_revision = generation_ + 1;
+    };
+    mark(view);
+    for (const auto& [id, child] : views_)
+        if (child.overlay_parent == view.id) mark(child);
+}
+
+void Scene::invalidate_node(ovl_id node) {
+    auto affected = [&](ovl_id child) {
+        for (unsigned depth = 0; child && depth <= 128; ++depth) {
+            if (child == node) return true;
+            auto it = nodes_.find(child);
+            if (it == nodes_.end()) break;
+            child = it->second.parent;
+        }
+        return false;
+    };
+    for (const auto& [id, view] : views_)
+        if (affected(view.node)) invalidate_view(view);
+    for (auto& [id, output] : outputs_) {
+        const auto camera = cameras_.find(output.camera);
+        if (camera != cameras_.end() && affected(camera->second.node))
+            output.layout_revision = generation_ + 1;
+    }
+}
+
 bool Scene::update_surface(ovl_id id, uint32_t width, uint32_t height, uint64_t source_generation) {
     std::unique_lock lock(mutex_);
     const auto it = surfaces_.find(id);
@@ -159,6 +212,11 @@ bool Scene::update_surface(ovl_id id, uint32_t width, uint32_t height, uint64_t 
     it->second.height = height;
     it->second.generation = source_generation;
     ++surface_generation_;
+    for (const auto& [view_id, view] : views_) {
+        if (view.surface != id) continue;
+        const auto output = outputs_.find(visible_output(view));
+        if (output != outputs_.end()) output->second.surface_revision = surface_generation_;
+    }
     // Surface pixels and source generation do not invalidate transforms,
     // visibility, ordering, or hit-test geometry.
     return true;
@@ -172,9 +230,11 @@ bool Scene::update_node(ovl_id id, const Transform& transform, int32_t order, bo
     }
     if (it->second.local_transform.matrix == transform.matrix && it->second.order == order &&
         it->second.visible == visible) return true;
+    invalidate_node(id);
     it->second.local_transform = transform;
     it->second.order = order;
     it->second.visible = visible;
+    invalidate_node(id);
     ++generation_;
     return true;
 }
@@ -194,14 +254,20 @@ bool Scene::apply_node_updates(const std::vector<NodeUpdate>& updates) {
         }
         for (float value : update.transform.matrix) if (!std::isfinite(value)) return false;
     }
+    bool changed = false;
     for (const NodeUpdate& update : updates) {
         auto& node = nodes_.at(update.id);
+        if ((!update.parent_set || node.parent == update.parent) && node.local_transform.matrix == update.transform.matrix &&
+            node.order == update.order && node.visible == update.visible) continue;
+        invalidate_node(update.id);
+        changed = true;
         if (update.parent_set) node.parent = update.parent;
         node.local_transform = update.transform;
         node.order = update.order;
         node.visible = update.visible;
+        invalidate_node(update.id);
     }
-    if (!updates.empty()) ++generation_;
+    if (changed) ++generation_;
     return true;
 }
 
@@ -216,7 +282,9 @@ bool Scene::reparent_node(ovl_id id, ovl_id parent) {
         cursor = parent_it->second.parent;
     }
     if (it->second.parent == parent) return true;
+    invalidate_node(id);
     it->second.parent = parent;
+    invalidate_node(id);
     ++generation_;
     return true;
 }
@@ -229,10 +297,14 @@ bool Scene::update_view(ovl_id id, float opacity, bool interactive, bool visible
     }
     if (it->second.opacity == opacity && it->second.interactive == interactive &&
         it->second.visible == visible && (!topmost || it->second.topmost == *topmost)) return true;
+    const bool visual = it->second.opacity != opacity || it->second.visible != visible ||
+                        (topmost && it->second.topmost != *topmost);
+    if (visual) invalidate_view(it->second);
     it->second.opacity = opacity;
     it->second.interactive = interactive;
     it->second.visible = visible;
     if (topmost) it->second.topmost = *topmost;
+    if (visual) invalidate_view(it->second);
     ++generation_;
     return true;
 }
@@ -252,8 +324,10 @@ bool Scene::set_view_overlay_parent(ovl_id view, ovl_id parent, std::optional<Vi
         std::any_of(views_.begin(), views_.end(), [view](const auto& entry) {
             return entry.second.overlay_parent == view;
         }))) return false;
+    invalidate_view(found->second);
     found->second.overlay_parent = parent;
     found->second.edge_layout = layout;
+    invalidate_view(found->second);
     ++generation_;
     return true;
 }
@@ -271,6 +345,11 @@ bool Scene::update_camera(ovl_id id, ProjectionKind projection, float vertical_f
     std::unique_lock lock(mutex_);
     const auto it = cameras_.find(id);
     if (it == cameras_.end()) return false;
+    if (it->second.projection == projection && it->second.vertical_fov_radians == vertical_fov_radians &&
+        it->second.orthographic_height == orthographic_height && it->second.aspect_ratio == aspect_ratio &&
+        it->second.near_plane == near_plane && it->second.far_plane == far_plane) return true;
+    for (auto& [key, output] : outputs_)
+        if (output.camera == id) output.layout_revision = generation_ + 1;
     it->second.projection = projection;
     it->second.vertical_fov_radians = vertical_fov_radians;
     it->second.orthographic_height = orthographic_height;
@@ -287,8 +366,11 @@ bool Scene::bind_view(ovl_id view, ovl_id node, ovl_id surface) {
     if (it == views_.end() || !nodes_.contains(node) || !surfaces_.contains(surface)) {
         return false;
     }
+    if (it->second.node == node && it->second.surface == surface) return true;
+    invalidate_view(it->second);
     it->second.node = node;
     it->second.surface = surface;
+    invalidate_view(it->second);
     ++generation_;
     return true;
 }
@@ -297,6 +379,8 @@ bool Scene::bind_output_camera(ovl_id output, ovl_id camera) {
     std::unique_lock lock(mutex_);
     const auto output_it = outputs_.find(output);
     if (output_it == outputs_.end() || (camera && !cameras_.contains(camera))) return false;
+    if (output_it->second.camera == camera) return true;
+    output_it->second.layout_revision = generation_ + 1;
     output_it->second.camera = camera;
     ++generation_;
     return true;
@@ -310,6 +394,7 @@ bool Scene::resize_output(ovl_id output, uint32_t width, uint32_t height) {
     if (it->second.width == width && it->second.height == height) return true;
     it->second.width = width;
     it->second.height = height;
+    it->second.layout_revision = generation_ + 1;
     ++generation_;
     return true;
 }
@@ -319,7 +404,9 @@ bool Scene::bind_view_output(ovl_id view, ovl_id output) {
     const auto view_it = views_.find(view);
     if (view_it == views_.end() || (output != 0 && !outputs_.contains(output))) return false;
     if (view_it->second.output == output) return true;
+    invalidate_view(view_it->second);
     view_it->second.output = output;
+    invalidate_view(view_it->second);
     ++generation_;
     return true;
 }
@@ -330,6 +417,7 @@ bool Scene::set_output_clip(ovl_id output, OutputClip clip) {
     const auto it = outputs_.find(output);
     if (it == outputs_.end()) return false;
     if (it->second.clip == clip) return true;
+    it->second.layout_revision = generation_ + 1;
     it->second.clip = clip;
     ++generation_;
     return true;
@@ -343,6 +431,11 @@ bool Scene::output_contains(ovl_id output, float x, float y) const {
 
 bool Scene::destroy(ovl_id id) {
     std::unique_lock lock(mutex_);
+    if (nodes_.contains(id)) invalidate_node(id);
+    for (const auto& [key, view] : views_)
+        if (key == id || view.surface == id) invalidate_view(view);
+    for (auto& [key, output] : outputs_)
+        if (output.camera == id) output.layout_revision = generation_ + 1;
     bool removed = surfaces_.erase(id) != 0;
     std::vector<ovl_id> subtree;
     if (nodes_.contains(id)) {

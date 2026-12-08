@@ -142,12 +142,11 @@
   function DesktopBounds({controller, settings}) {
     const bounds = settings.desktopViewBounds || [0, 0, 1, 1];
     const percentage = value => (value * 100).toFixed(1).replace(/\.0$/, '') + '%';
-    const change = (index, value, commit) => {
+    const change = (index, value) => {
       const next = [...bounds], edge = Number(value) / 100;
       next[index] = index < 2 ? Math.max(0, Math.min(edge, next[index + 2] - .01)) :
         Math.min(1, Math.max(edge, next[index - 2] + .01));
       controller.setSettings({...settings, desktopViewBounds: next});
-      if (commit) controller.saveDesktopBounds(next);
     };
     const axis = (label, first, last, leading, trailing) => h('div', {className: 'bounds-axis'},
       h('div', {className: 'bounds-label'}, h('strong', null, label),
@@ -156,28 +155,53 @@
         h('div', {className: 'bounds-track'}),
         [first, last].map(index => h('input', {key: index, id: `desktop-bound-${index}`, type: 'range', min: 0, max: 100, step: .1,
           'aria-label': `${label} ${index === first ? leading : trailing}边界`, value: Math.round(bounds[index] * 1000) / 10,
-          onChange: e => change(index, e.target.value, false),
-          onPointerUp: e => change(index, e.currentTarget.value, true),
-          onKeyUp: e => change(index, e.currentTarget.value, true),
-          onBlur: e => change(index, e.currentTarget.value, true)}))),
+          onChange: e => change(index, e.target.value)}))),
       h('div', {className: 'bounds-scale'}, h('span', null, `${leading}边 0%`), h('span', null, `${trailing}边 100%`)));
     return h('section', {className: 'setting-row desktop-bounds', id: 'desktop-view-bounds'},
       h('div', {className: 'bounds-heading'}, h('label', null, '桌面 View 显示范围'),
         h('p', null, '拖动每条滑块的两个端点设置四边留白。范围外完全透明，鼠标穿透；包括置顶 View、工具栏和辅助层。'),
-        h('p', null, '松开滑块或使用方向键后自动保存。百分比以整个桌面输出为基准。')),
+        h('p', null, '调整后点击顶部“保存设置”应用。百分比以整个桌面输出为基准。')),
       h('div', {className: 'bounds-controls'},
         axis('横向', 0, 2, '左', '右'), axis('纵向', 1, 3, '上', '下'),
-        h('button', {id: 'desktop-bounds-reset', onClick: () => controller.saveDesktopBounds([0, 0, 1, 1])}, '恢复全屏范围')));
+        h('button', {id: 'desktop-bounds-reset', onClick: () => controller.setSettings({...settings, desktopViewBounds: [0, 0, 1, 1]})}, '恢复全屏范围')));
   }
 
   function SettingsPage({controller}) {
     if (controller.panel !== 'settings') return null;
-    const settings = controller.settings || {maxFrameRate: 60, excludeFromCapture: false,
+    const settings = controller.settings || {maxFrameRate: 60, globalOpacity: 1, excludeFromCapture: false, sharedInput: false, sharedMouseInput: false,
       searchUrl: 'https://www.google.com/search?q={query}', tabIdleMinutes: 30, tabArchiveDays: 30,
       pluginIdleMinutes: 30, clipboardRetentionDays: 7};
     return h('main', {'data-ovl-input': 'capture', className: 'page settings-page'},
-      h('header', {className: 'page-heading'}, h('h1', null, 'Settings')),
+      h('header', {className: 'page-heading settings-heading'},
+        h('div', {className: 'settings-heading-row'},
+          h('div', null, h('h1', null, 'Settings'), h('p', null, '修改后点击保存，统一应用设置参数。')),
+          h('button', {id: 'settings-save', disabled: controller.settingsSaving, onClick: controller.saveSettings},
+            controller.settingsSaving ? '保存中…' : '保存设置')),
+        controller.error && h('p', {className: 'error', role: 'alert'}, controller.error)),
       h(DesktopBounds, {controller, settings}),
+      h('section', {className: 'setting-row'},
+        h('div', null, h('label', {htmlFor: 'shared-mouse-input'}, '鼠标同时交互'),
+          h('p', null, 'Overlay 与下层窗口同时响应悬浮、点击、拖动和滚轮。保存后生效，下次启动恢复已保存的状态。')),
+        h('div', {className: 'setting-control'},
+          h('input', {id: 'shared-mouse-input', type: 'checkbox',
+            checked: Boolean(settings.sharedMouseInput),
+            onChange: e => controller.setSettings({...settings, sharedMouseInput: e.target.checked})}))),
+      h('section', {className: 'setting-row'},
+        h('div', null, h('label', {htmlFor: 'shared-keyboard-input'}, '键盘同时输入'),
+          h('p', null, 'Overlay 与前台系统窗口同时接收键盘输入。与鼠标选项独立，保存后生效，下次启动恢复已保存的状态。')),
+        h('div', {className: 'setting-control'},
+          h('input', {id: 'shared-keyboard-input', type: 'checkbox',
+            checked: Boolean(settings.sharedInput),
+            onChange: e => controller.setSettings({...settings, sharedInput: e.target.checked})}))),
+      h('section', {className: 'setting-row'},
+        h('div', null, h('label', {htmlFor: 'global-opacity'}, '全局渲染不透明度'),
+          h('p', null, '统一调整 Slang 最终输出（桌面及独立窗口）。100% 不透明，0% 完全隐藏，包括管理窗口。保存后立即生效。')),
+        h('div', {className: 'setting-control'},
+          h('input', {id: 'global-opacity', type: 'range', min: 0, max: 100, step: 1,
+            value: Math.round((settings.globalOpacity ?? 1) * 100),
+            onChange: e => controller.setSettings({...settings, globalOpacity: Number(e.target.value) / 100})}),
+          h('output', {htmlFor: 'global-opacity'}, `${Math.round((settings.globalOpacity ?? 1) * 100)}%`),
+          h('button', {id: 'global-opacity-reset', onClick: () => controller.setSettings({...settings, globalOpacity: 1})}, '恢复 100%'))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', {htmlFor: 'browser-profile'}, 'Browser profile'),
           controller.profiles.restartRequired && h('p', null, 'Restart required')),
@@ -198,15 +222,13 @@
           h('p', null, 'Use {query} where the search terms should go.')),
         h('div', {className: 'setting-control settings-actions'},
           h('input', {id: 'search-url', className: 'search-url', value: settings.searchUrl || '',
-            onChange: e => controller.setSettings({...settings, searchUrl: e.target.value})}),
-          h('button', {onClick: controller.saveSettings}, 'Save'))),
+            onChange: e => controller.setSettings({...settings, searchUrl: e.target.value})}))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', {htmlFor: 'download-directory'}, 'Download directory'),
           h('p', null, 'Leave empty to use the profile Downloads folder.')),
         h('div', {className: 'setting-control settings-actions'},
           h('input', {id: 'download-directory', className: 'download-directory', value: settings.downloadDirectory || '',
-            onChange: e => controller.setSettings({...settings, downloadDirectory: e.target.value})}),
-          h('button', {onClick: controller.saveSettings}, 'Save'))),
+            onChange: e => controller.setSettings({...settings, downloadDirectory: e.target.value})}))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', null, 'Tab cleanup'), h('p', null, 'Release unused pages, then archive them from the workspace.')),
         h('div', {className: 'setting-control settings-actions'},
@@ -215,35 +237,32 @@
           h('span', {className: 'setting-unit'}, 'min'),
           h('input', {type: 'number', min: 1, max: 3650, 'aria-label': 'Archive days',
             value: settings.tabArchiveDays, onChange: e => controller.setSettings({...settings, tabArchiveDays: e.target.value})}),
-          h('span', {className: 'setting-unit'}, 'days'),
-          h('button', {onClick: controller.saveSettings}, 'Save'))),
+          h('span', {className: 'setting-unit'}, 'days'))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', null, 'Plugin idle time'), h('p', null, 'Plugins without background services stop when none of their pages are viewed.')),
         h('div', {className: 'setting-control settings-actions'},
           h('input', {type: 'number', min: 1, max: 10080, 'aria-label': 'Plugin idle minutes',
             value: settings.pluginIdleMinutes, onChange: e => controller.setSettings({...settings, pluginIdleMinutes: e.target.value})}),
-          h('span', {className: 'setting-unit'}, 'min'), h('button', {onClick: controller.saveSettings}, 'Save'))),
+          h('span', {className: 'setting-unit'}, 'min'))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', null, 'Clipboard history'), h('p', null, 'Remove copied items after this many days.')),
         h('div', {className: 'setting-control settings-actions'},
           h('input', {type: 'number', min: 1, max: 3650, 'aria-label': 'Clipboard history retention days',
             value: settings.clipboardRetentionDays, onChange: e => controller.setSettings({...settings, clipboardRetentionDays: e.target.value})}),
-          h('span', {className: 'setting-unit'}, 'days'), h('button', {onClick: controller.saveSettings}, 'Save'))),
+          h('span', {className: 'setting-unit'}, 'days'))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', {htmlFor: 'max-frame-rate'}, 'Maximum frame rate'),
-          h('p', null, 'Applies to the compositor and all CEF Pages immediately. Valid range: 1–240 FPS.')),
+          h('p', null, 'Applies to the compositor and all CEF Pages after saving. Valid range: 1–240 FPS.')),
         h('div', {className: 'setting-control'},
           h('input', {id: 'max-frame-rate', type: 'number', min: 1, max: 240, step: 1,
-            value: settings.maxFrameRate, onChange: e => controller.setSettings({...settings, maxFrameRate: e.target.value})}),
-          h('button', {onClick: controller.saveSettings}, 'Save'))),
+            value: settings.maxFrameRate, onChange: e => controller.setSettings({...settings, maxFrameRate: e.target.value})}))),
       h('section', {className: 'setting-row'},
         h('div', null, h('label', {htmlFor: 'exclude-from-capture'}, 'Exclude from capture'),
           h('p', null, 'Ask supported Windows capture paths to omit the overlay and its native windows.')),
         h('div', {className: 'setting-control'},
           h('input', {id: 'exclude-from-capture', type: 'checkbox',
             checked: Boolean(settings.excludeFromCapture),
-            onChange: e => controller.setSettings({...settings, excludeFromCapture: e.target.checked})}))),
-      controller.error && h('p', {className: 'error'}, controller.error));
+            onChange: e => controller.setSettings({...settings, excludeFromCapture: e.target.checked})}))));
   }
 
   function ResizeHandles() {

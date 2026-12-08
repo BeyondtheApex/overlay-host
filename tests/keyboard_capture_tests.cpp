@@ -96,6 +96,9 @@ int main() {
             const auto end = GetTickCount64() + 100;
             do { window.pump_messages(); Sleep(1); } while (GetTickCount64() < end);
             for (const auto& event : window.drain_input_events()) {
+                require(event.kind != overlay::platform::InputEventKind::Keyboard ||
+                        !overlay::platform::is_menu_mask_key(event.code, event.extra_information),
+                        "private menu masking must not enter the Raw Input queue");
                 if (event.kind != overlay::platform::InputEventKind::Keyboard ||
                     event.extra_information != kTestInputTag) continue;
                 input.dispatch_raw({overlay::RoutedInputKind::Keyboard, event.flags, event.code,

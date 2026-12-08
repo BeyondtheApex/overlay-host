@@ -3,6 +3,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace overlay {
 
@@ -86,6 +87,9 @@ std::optional<PickResult> DesktopInputBridge::pick_input(int x, int y) {
             excluded.push_back(hit->view);
             continue;
         }
+        // DOM passthrough controls Windows interception, not the independent
+        // pointer stream delivered to an interactive View in shared mode.
+        if (shared_mouse_) return hit;
         if (const auto popup = popup_surfaces_.find(*page); popup != popup_surfaces_.end() && popup->second.view == hit->view) return hit;
         const auto found = dom_regions_.find(*page);
         if (found == dom_regions_.end() || found->second.width <= 0.0f || found->second.height <= 0.0f) return hit;
@@ -115,16 +119,12 @@ bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
         if (capture_.page) {
             // Leaving the allowed rectangle must also end a drag. Otherwise
             // Win32 capture keeps the transparent margin blocking the desktop.
-            cef_.send_mouse_move(capture_.page, -1, -1, true);
-            cef_.send_mouse_click(capture_.page, -1, -1, capture_.button, true, capture_.click_count);
-            capture_ = {};
-            if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
+            reset_pointer();
         }
         return false;
     }
     if (capture_.page && !capture_is_live()) {
-        capture_ = {};
-        if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
+        reset_pointer();
     }
     if (capture_.page) return true;
     return pick_input(x, y).has_value();
@@ -133,20 +133,47 @@ bool DesktopInputBridge::hit_test(int screen_x, int screen_y) {
 void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lparam) {
     if (!enabled_ && message != WM_CAPTURECHANGED) return;
     if (message == WM_CAPTURECHANGED) {
+        // The system capture belongs to the underlay in shared mode.
+        if (shared_mouse_) return;
         if (capture_.page) cef_.send_mouse_click(capture_.page, capture_.page_x, capture_.page_y, capture_.button, true, 1);
         capture_ = {};
         return;
     }
     POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-    if (message == WM_MOUSEWHEEL) GetCursorPos(&point);
+    if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) GetCursorPos(&point);
     else { point.x += origin_x_; point.y += origin_y_; }
+    mouse_at(message, wparam, point.x, point.y);
+}
+
+void DesktopInputBridge::leave_hover() {
+    if (hovered_page_) cef_.send_mouse_move(hovered_page_, -1, -1, true);
+    hovered_page_ = 0;
+}
+
+void DesktopInputBridge::reset_pointer() {
+    // Release outside the Page so mode changes do not click the last hovered
+    // control. Chromium may still emit a document-level click for the release.
+    if (capture_.page) {
+        cef_.send_mouse_move(capture_.page, -1, -1, false, capture_.button);
+        cef_.send_mouse_click(capture_.page, -1, -1, capture_.button, true, capture_.click_count);
+    }
+    capture_ = {};
+    leave_hover();
+    if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
+}
+
+void DesktopInputBridge::mouse_at(uint32_t message, uintptr_t wparam, int screen_x, int screen_y, uint64_t timestamp) {
+    if (!enabled_) return;
+    const POINT point{screen_x, screen_y};
     const int x = point.x - origin_x_, y = point.y - origin_y_;
     if (!control_plane_.scene().output_contains(output_, static_cast<float>(x), static_cast<float>(y))) {
         hit_test(point.x, point.y);
+        leave_hover();
         return;
     }
+    if (capture_.page && !capture_is_live()) reset_pointer();
     const auto hit = pick_input(x, y);
-    if (!hit && !capture_.page) return;
+    if (!hit && !capture_.page) { leave_hover(); return; }
     std::lock_guard lock(dom_regions_mutex_);
     ovl_id page = capture_.page;
     std::optional<PickResult> selected_hit = hit;
@@ -178,15 +205,28 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
         page_x += x - capture_.screen_x;
         page_y += y - capture_.screen_y;
     }
+    if (hovered_page_ != page) leave_hover();
+    hovered_page_ = page;
     if (message == WM_MOUSEMOVE)
         cef_.send_mouse_move(page, page_x, page_y, false, capture_.page ? capture_.button : -1);
     else if (message == WM_MOUSEWHEEL) cef_.send_mouse_wheel(page, page_x, page_y, 0, GET_WHEEL_DELTA_WPARAM(wparam));
+    else if (message == WM_MOUSEHWHEEL) cef_.send_mouse_wheel(page, page_x, page_y, GET_WHEEL_DELTA_WPARAM(wparam), 0);
     else {
         const int button = (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) ? 1 :
             (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP) ? 2 : 0;
         const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
         const bool double_click = message == WM_LBUTTONDBLCLK;
-        const int click_count = up ? (capture_.page ? capture_.click_count : 1) : (double_click ? 2 : 1);
+        int click_count = up ? (capture_.page ? capture_.click_count : 1) : (double_click ? 2 : 1);
+        if (!up && timestamp) {
+            if (last_click_.page == page && last_click_.view == (selected_hit ? selected_hit->view : 0) &&
+                last_click_.button == button && last_click_.click_count == 1 &&
+                timestamp - last_click_time_ <= GetDoubleClickTime() &&
+                std::abs(x - last_click_.screen_x) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+                std::abs(y - last_click_.screen_y) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2)
+                click_count = 2;
+            last_click_ = {page, selected_hit ? selected_hit->view : 0, page_x, page_y, x, y, button, click_count};
+            last_click_time_ = timestamp;
+        }
         const int held_button = capture_.page ? capture_.button : (up ? -1 : button);
         if (!up) {
             const auto popup = popup_surfaces_.find(page);
@@ -205,10 +245,10 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
                     {output_, auxiliary->overlay_parent, *owner_page, InputDomain::DesktopOverlay});
             }
             capture_ = {page, selected_hit ? selected_hit->view : 0, page_x, page_y, x, y, button, click_count};
-            SetCapture(static_cast<HWND>(window_.native_handle()));
+            if (!shared_mouse_) SetCapture(static_cast<HWND>(window_.native_handle()));
         } else if (capture_.page && capture_.button == button) {
             capture_ = {};
-            ReleaseCapture();
+            if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
         }
         cef_.send_mouse_move(page, page_x, page_y, false, held_button);
         cef_.send_mouse_click(page, page_x, page_y, button, up, click_count);
@@ -221,11 +261,44 @@ void DesktopInputBridge::mouse(uint32_t message, uintptr_t wparam, intptr_t lpar
     }
 }
 
+void DesktopInputBridge::raw_mouse(const platform::InputEvent& event) {
+    if (!enabled_) return;
+    if (event.flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+        RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN))
+        raw_mouse_button(event.flags, event.screen_x, event.screen_y);
+    if (!shared_mouse_) return;
+    // A RAWMOUSE packet may contain motion, several button changes and a
+    // wheel delta together. Deliver every component, never just its kind.
+    mouse_at(WM_MOUSEMOVE, 0, event.screen_x, event.screen_y);
+    for (const auto [flag, message] : {
+        std::pair{RI_MOUSE_LEFT_BUTTON_DOWN, WM_LBUTTONDOWN},
+        std::pair{RI_MOUSE_LEFT_BUTTON_UP, WM_LBUTTONUP},
+        std::pair{RI_MOUSE_RIGHT_BUTTON_DOWN, WM_RBUTTONDOWN},
+        std::pair{RI_MOUSE_RIGHT_BUTTON_UP, WM_RBUTTONUP},
+        std::pair{RI_MOUSE_MIDDLE_BUTTON_DOWN, WM_MBUTTONDOWN},
+        std::pair{RI_MOUSE_MIDDLE_BUTTON_UP, WM_MBUTTONUP}}) {
+        if (event.flags & flag) mouse_at(message, 0, event.screen_x, event.screen_y, event.timestamp);
+    }
+    const auto wheel = MAKEWPARAM(0, static_cast<WORD>(event.code));
+    if (event.flags & RI_MOUSE_WHEEL) mouse_at(WM_MOUSEWHEEL, wheel, event.screen_x, event.screen_y);
+    if (event.flags & RI_MOUSE_HWHEEL) mouse_at(WM_MOUSEHWHEEL, wheel, event.screen_x, event.screen_y);
+}
+
 void DesktopInputBridge::raw_mouse_button(uint32_t flags, int screen_x, int screen_y) {
     if (!enabled_) return;
     constexpr uint32_t kButtonDown = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
         RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN;
     if (!(flags & kButtonDown)) return;
+    if (shared_mouse_) {
+        // Mouse sharing leaves system capture alone. Keyboard focus still
+        // follows its own policy, including exclusive focus loss outside.
+        const int x = screen_x - origin_x_, y = screen_y - origin_y_;
+        const bool inside = control_plane_.scene().output_contains(output_, static_cast<float>(x), static_cast<float>(y)) &&
+            pick_input(x, y).has_value();
+        input_.note_overlay_pointer(inside);
+        if (!inside && !input_.shared_input()) input_.clear_overlay();
+        return;
+    }
     const auto saved_capture = capture_;
     capture_ = {};
     const bool captured = hit_test(screen_x, screen_y);
@@ -245,12 +318,16 @@ void DesktopInputBridge::install() {
 void DesktopInputBridge::set_enabled(bool enabled) {
     if (enabled_ == enabled) return;
     enabled_ = enabled;
-    if (!enabled) {
-        if (capture_.page) cef_.send_mouse_click(capture_.page, capture_.page_x, capture_.page_y,
-                                                  capture_.button, true, 1);
-        capture_ = {};
-        if (GetCapture() == static_cast<HWND>(window_.native_handle())) ReleaseCapture();
-    }
+    if (!enabled) reset_pointer();
+}
+
+void DesktopInputBridge::set_shared_mouse(bool enabled) {
+    if (shared_mouse_ == enabled) return;
+    reset_pointer();
+    last_click_ = {};
+    last_click_time_ = 0;
+    shared_mouse_ = enabled;
+    window_.set_shared_mouse(enabled);
 }
 
 } // namespace overlay

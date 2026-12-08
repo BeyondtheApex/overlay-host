@@ -126,11 +126,13 @@ function App() {
   return <div className="surface"><div className="viewport" ref={viewport}
     onPointerDown={stopOnInteraction} onWheel={stopOnInteraction} onTouchStart={stopOnInteraction}
     onKeyDown={stopOnInteraction} tabIndex={0}><article className="markdown" key={content.activeTab}>
+    {current.blocks ? current.blocks.filter(block=>block.markdown).map(block=>
+      <section className="markdown-block" key={block.id} data-block-id={block.id}>
+        <MarkdownContent markdown={block.markdown} />
+      </section>) : <MarkdownContent markdown={current.markdown} />}
     {current.status && !['completed','waiting'].includes(current.status)&&<div className="delivery-status" role="status">{{running:'正在处理…',permission:'等待授权',error:'处理失败',cancelled:'已取消',interrupted:'上次处理已中断'}[current.status]||current.status}</div>}
-    {current.status!=='completed'&&current.controls?.map(action=><ActionGroup key={action.id} descriptor={action}/>)}
     {current.error&&<p className="action-error" role="alert">{current.error}</p>}
-    <MarkdownContent markdown={current.markdown} />
-    {current.status==='completed'&&current.controls?.map(action=><ActionGroup key={action.id} descriptor={action}/>)}
+    {current.controls?.map(action=><ActionGroup key={action.id} descriptor={action}/>)}
     {current.interaction&&<ActionGroup key={current.interaction.id} descriptor={current.interaction}/>}</article></div></div>;
 }
 

@@ -100,6 +100,7 @@ bool PluginCatalog::sync_distribution(const std::filesystem::path& file, std::st
         json distribution;
         if (!read_json_file(file, distribution, error)) return false;
         const auto root = std::filesystem::weakly_canonical(file.parent_path());
+        std::unordered_set<std::string> distributed_ids;
         for (const auto& item : distribution.at("packages")) {
             const auto relative = std::filesystem::path(item.at("path").get<std::string>());
             const auto path = std::filesystem::weakly_canonical(root / relative);
@@ -113,6 +114,7 @@ bool PluginCatalog::sync_distribution(const std::filesystem::path& file, std::st
             const auto kind = manifest.at("kind").get<std::string>();
             if (!valid_component(id) || !valid_component(version) || (kind != "native" && kind != "script"))
                 throw std::runtime_error("invalid bundled plugin manifest");
+            distributed_ids.insert(id);
             if (std::find(removed_bundles_.begin(), removed_bundles_.end(), id) != removed_bundles_.end()) continue;
             auto found = std::find_if(packages_.begin(), packages_.end(), [&](const Package& package) {
                 return package.scope == "global" && package.id == id;
@@ -128,6 +130,11 @@ bool PluginCatalog::sync_distribution(const std::filesystem::path& file, std::st
                 found->background_service = manifest.value("backgroundService", false);
             }
         }
+        // Startup synchronization also retires packages removed from the
+        // distribution. User-installed packages and their data are untouched.
+        std::erase_if(packages_, [&](const Package& package) {
+            return package.bundled && package.scope == "global" && !distributed_ids.contains(package.id);
+        });
         if (save_registry("global", error)) return true;
     } catch (const std::exception& exception) { if (error) *error = exception.what(); }
     packages_ = before;

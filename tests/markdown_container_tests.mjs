@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {activate} from '../plugins/markdown_container/plugin.mjs';
+import {defaultDelivery} from '../plugins/clipboard_actions/defaults.mjs';
 import {mkdtempSync, rmSync, readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -12,7 +13,7 @@ let nextPage = 40;
 const auxiliaryViews = new Set();
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const stop=await activate({
+const overlay={
   commands: {register: (name, _summary, handler, options) => {
     assert(options?.inputSchema && Object.keys(options.inputSchema).length, `${name} must declare its own input schema`);
     commands.set(name, handler);
@@ -30,7 +31,8 @@ const stop=await activate({
     if (name === 'overlay.page.event') { events.push(args); return true; }
     return {};
   }},
-});
+};
+const stop=await activate(overlay);
 
 const shown = await commands.get('markdown-container.show')({
   markdown: '# Hello\n\n```mermaid\ngraph TD\nA-->B\n```',
@@ -42,6 +44,8 @@ assert.equal(shown.autoScroll, false);
 await delay(20);
 assert.equal(events.findLast(event => event.method === 'markdown-container.update').payload.markdown.includes('graph TD'), true);
 assert(calls.some(item => item.name === 'overlay.page.attach'));
+assert(calls.filter(item => item.name === 'overlay.page.create').every(item => !item.args.topmost), 'Content and toolbar use normal View layering');
+assert(calls.filter(item => item.name === 'overlay.page.attach').every(item => item.args.order === undefined), 'Container must not force itself above IME and other Views');
 assert(calls.some(item => item.name === 'overlay.scene.view.overlay' && item.args.layout?.edge === 'top' && item.args.layout.height === 52));
 assert.equal(commands.get('markdown-container.status')().error, '');
 
@@ -77,6 +81,40 @@ assert.equal(calls.filter(item => item.name === 'overlay.page.create').length,2,
 assert.deepEqual(events.findLast(e=>e.method==='markdown-container.update').payload.tabs[0].controls,[]);
 assert.equal(events.findLast(e=>e.method==='markdown-container.update').payload.tabs[0].interaction,null);
 
+// The actual question preset must preserve reader-owned scroll preferences.
+const question={context:{tabId:'question-scroll',title:'Screen question'},turnId:'first-turn',text:'',status:'running',error:'',interaction:null,controls:[]};
+const deliverQuestion=phase=>{
+  for(const step of defaultDelivery[phase]){
+    const args=Object.fromEntries(Object.entries(step.args??{}).map(([key,value])=>[key,
+      value?.$input?value.$input.split('.').reduce((data,part)=>data[part],question):value]));
+    commands.get(step.command)(args);
+  }
+};
+deliverQuestion('statusSteps');
+assert.equal(invoke('status').autoScroll,true,'New question tabs inherit the enabled container default');
+invoke('autoscroll',false);
+question.status='completed';question.text='# Answer\n\n'+('Explanation.\n\n'.repeat(100));deliverQuestion('steps');
+assert.equal(invoke('status').autoScroll,false,'Answer delivery preserves manual pause');
+invoke('resume',{scrollSpeed:37,scrollPause:800});deliverQuestion('statusSteps');deliverQuestion('steps');
+assert.equal(invoke('status').autoScroll,true,'Later delivery preserves resumed scrolling');
+assert.equal(invoke('status').scrollSpeed,37);assert.equal(invoke('status').scrollPause,800);
+const firstAnswer=question.text;
+question.turnId='second-turn';question.status='running';question.text='';deliverQuestion('statusSteps');
+assert.equal(invoke('status').markdown,firstAnswer,'Starting a continuation preserves the previous answer');
+question.text='Second answer';question.status='completed';deliverQuestion('steps');deliverQuestion('steps');
+assert.equal(invoke('status').markdown,firstAnswer+'\n\n---\n\nSecond answer','Repeated delivery updates a turn without duplicating it');
+assert.equal(invoke('status').tabs.find(t=>t.id===question.context.tabId).blocks.length,2);
+invoke('tab.update',{tabId:question.context.tabId,blockId:'first-turn',markdown:'Revised first answer'});
+assert.equal(invoke('status').markdown,'Revised first answer\n\n---\n\nSecond answer','Named updates preserve block order');
+invoke('tab.update',{tabId:question.context.tabId,markdown:'Replace the document'});
+assert.equal(invoke('status').tabs.find(t=>t.id===question.context.tabId).blocks,undefined,'Unkeyed updates retain whole-document replacement semantics');
+invoke('tab.update',{tabId:question.context.tabId,blockId:'third-turn',markdown:'Append to legacy content'});
+assert.equal(invoke('status').markdown,'Replace the document\n\n---\n\nAppend to legacy content');
+invoke('tab.close',{tabId:question.context.tabId});
+assert.equal(invoke('status').activeTab,baseline);
+invoke('tab.create',{tabId:'persisted-blocks',blockId:'one',markdown:'Saved answer',activate:false});
+await delay(30);
+
 await commands.get('markdown-container.hide')();
 await delay(20);
 assert.equal((await commands.get('markdown-container.status')()).visible, false);
@@ -89,6 +127,11 @@ await delay(20);
 assert.equal((await commands.get('markdown-container.status')()).page, 0);
 await stop(); // Debounced content persistence flushes on plugin shutdown.
 assert.equal(JSON.parse(readFileSync(join(root, 'plugins/data/markdown-container/session.json'), 'utf8')).open, false);
-assert.deepEqual(JSON.parse(readFileSync(join(root,'plugins/data/markdown-container/session.json'),'utf8')).tabs.map(t=>t.id),[baseline],'deleted tabs are not persisted');
+assert.deepEqual(JSON.parse(readFileSync(join(root,'plugins/data/markdown-container/session.json'),'utf8')).tabs.map(t=>t.id),[baseline,'persisted-blocks'],'deleted tabs are not persisted');
+const stopRestored=await activate(overlay);
+invoke('tab.update',{tabId:'persisted-blocks',blockId:'one',markdown:'Updated after restart',activate:true});
+assert.equal(invoke('status').markdown,'Updated after restart');
+assert.deepEqual(invoke('status').tabs.find(t=>t.id==='persisted-blocks').blocks,[{id:'one',markdown:'Updated after restart'}],'Block identities survive restart');
+await stopRestored();
 rmSync(root, {recursive: true, force: true});
 console.log('PASS markdown container lifecycle, command updates, state and host-owned attachment');

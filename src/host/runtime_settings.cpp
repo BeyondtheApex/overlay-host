@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include <algorithm>
+#include <cmath>
 
 namespace overlay {
 
@@ -35,7 +36,15 @@ bool RuntimeSettings::load(std::string* error) {
             value.at("maxFrameRate").get<uint64_t>() > kMaximumFrameRate))
             throw std::runtime_error("invalid maxFrameRate");
         const uint32_t frame_rate = value.value("maxFrameRate", settings_.max_frame_rate);
+        if (value.contains("globalOpacity") && !value.at("globalOpacity").is_number())
+            throw std::runtime_error("globalOpacity must be a number");
+        const float global_opacity = value.value("globalOpacity", 1.0f);
+        if (!std::isfinite(global_opacity) || global_opacity < 0.0f || global_opacity > 1.0f)
+            throw std::runtime_error("globalOpacity must be between 0 and 1");
         const bool exclude_from_capture = value.value("excludeFromCapture", settings_.exclude_from_capture);
+        const bool shared_input = value.value("sharedInput", false);
+        // Preserve saved combined settings from before mouse/keyboard were split.
+        const bool shared_mouse_input = value.value("sharedMouseInput", shared_input);
         OutputClip desktop_view_bounds;
         if (value.contains("desktopViewBounds")) {
             const auto& bounds = value.at("desktopViewBounds");
@@ -64,7 +73,10 @@ bool RuntimeSettings::load(std::string* error) {
             return false;
         }
         settings_.max_frame_rate = frame_rate;
+        settings_.global_opacity = global_opacity;
         settings_.exclude_from_capture = exclude_from_capture;
+        settings_.shared_input = shared_input;
+        settings_.shared_mouse_input = shared_mouse_input;
         settings_.desktop_view_bounds = desktop_view_bounds;
         settings_.search_url = search_url;
         settings_.tab_idle_minutes = idle_minutes;
@@ -111,6 +123,10 @@ bool RuntimeSettings::update_exclude_from_capture(bool enabled, std::string* err
 }
 
 bool RuntimeSettings::update(Snapshot settings, std::string* error) {
+    if (!std::isfinite(settings.global_opacity) || settings.global_opacity < 0.0f || settings.global_opacity > 1.0f) {
+        if (error) *error = "globalOpacity must be between 0 and 1";
+        return false;
+    }
     if (!settings.desktop_view_bounds.valid()) {
         if (error) *error = "desktopViewBounds must be ordered left/top/right/bottom values between 0 and 1";
         return false;
@@ -121,7 +137,10 @@ bool RuntimeSettings::update(Snapshot settings, std::string* error) {
     }
     std::lock_guard lock(mutex_);
     if (settings_.max_frame_rate == settings.max_frame_rate &&
+        settings_.global_opacity == settings.global_opacity &&
         settings_.exclude_from_capture == settings.exclude_from_capture &&
+        settings_.shared_input == settings.shared_input &&
+        settings_.shared_mouse_input == settings.shared_mouse_input &&
         settings_.desktop_view_bounds == settings.desktop_view_bounds &&
         settings_.search_url == settings.search_url &&
         settings_.tab_idle_minutes == settings.tab_idle_minutes &&
@@ -167,6 +186,9 @@ bool RuntimeSettings::save_locked(std::string* error) const {
         return false;
     }
     return write_json_file(path_, json{{"version", 2}, {"maxFrameRate", settings_.max_frame_rate},
+        {"globalOpacity", settings_.global_opacity},
+        {"sharedInput", settings_.shared_input},
+        {"sharedMouseInput", settings_.shared_mouse_input},
         {"excludeFromCapture", settings_.exclude_from_capture}, {"searchUrl", settings_.search_url},
         {"desktopViewBounds", settings_.desktop_view_bounds.bounds},
         {"tabIdleMinutes", settings_.tab_idle_minutes}, {"tabArchiveDays", settings_.tab_archive_days},

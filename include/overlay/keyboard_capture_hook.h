@@ -18,6 +18,14 @@
 
 namespace overlay::platform {
 
+// An unassigned VK marks a consumed Alt chord for Windows' menu state. Never
+// expose these synthetic events to shortcuts, input methods or CEF Pages.
+inline constexpr uint32_t kMenuMaskKey = 0xe8;
+inline constexpr ULONG_PTR kMenuMaskTag = 0x4f564d4b;
+inline bool is_menu_mask_key(uint32_t key, uint64_t extra_information) {
+    return key == kMenuMaskKey && extra_information == kMenuMaskTag;
+}
+
 struct InputEvent;
 
 class KeyboardCaptureHook final {

@@ -1,4 +1,5 @@
 #include <overlay/surface_window.h>
+#include <overlay/keyboard_capture_hook.h>
 #include <overlay/window_capture_protection.h>
 
 #if defined(_WIN32)
@@ -96,6 +97,8 @@ void SurfaceWindow::pump_messages() {
 intptr_t SurfaceWindow::handle_message(void* native_window, uint32_t message, uintptr_t wparam, intptr_t lparam) {
     try {
     const HWND hwnd = static_cast<HWND>(native_window);
+    if ((message == WM_KEYDOWN || message == WM_KEYUP || message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
+        is_menu_mask_key(static_cast<uint32_t>(wparam), GetMessageExtraInfo())) return 0;
     switch (message) {
     case WM_NCCALCSIZE:
         // Keep the DirectComposition target borderless while retaining the
@@ -167,6 +170,14 @@ intptr_t SurfaceWindow::handle_message(void* native_window, uint32_t message, ui
                       << GET_X_LPARAM(lparam) << ',' << GET_Y_LPARAM(lparam)
                       << " hit=" << wparam << '\n';
         return DefWindowProcW(hwnd, message, wparam, lparam);
+    case WM_SYSCHAR:
+        // TranslateMessage posts this even when WM_SYSKEYDOWN was consumed by
+        // a shortcut. Use the same character suppression/CEF path instead of
+        // letting DefWindowProc look for a nonexistent menu mnemonic.
+        // Alt+Space still opens the window's real system menu.
+        if (wparam == VK_SPACE) return DefWindowProcW(hwnd, message, wparam, lparam);
+        if (keyboard_callback_) keyboard_callback_(message, wparam, lparam);
+        return 0;
     case WM_SYSKEYDOWN:
         if (wparam == VK_F4 || wparam == VK_SPACE) return DefWindowProcW(hwnd, message, wparam, lparam);
         [[fallthrough]];

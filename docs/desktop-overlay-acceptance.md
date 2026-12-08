@@ -1,13 +1,78 @@
 # 可编程桌面场景合成宿主：验收清单
 
-日期：2026-09-27 · 对应规范：`desktop-overlay-spec.md` v0.7；开发同时遵守 `ai-work-rules.md`。
+日期：2026-09-27 · 对应规范：`desktop-overlay-spec.md` v0.8；开发同时遵守 [项目开发约束](../AGENT.md)。
+
+## 2026-12-08 原生 D3D11 合成
+
+- RX 9070 XT、驱动 32.0.32029.2010、CEF 154、Debug。真实 1280×720 页面更新 24×24 色块，12 次复制命令各覆盖 576 像素。该数字按提交的矩形面积统计。
+- 真实 CEF 下拉菜单连续打开 12 次均收到弹窗新帧。GPU 像素回读覆盖不相邻脏区、脏区外像素保留、越界回退、尺寸变化、Surface 释放重建和预乘透明叠加。输出修订号测试覆盖共享 Surface、隐藏父节点、跨输出移动及删除。
+- Windows Graphics Capture 分别从原生窗口、缩放后的窗口和桌面覆盖层读到页面颜色 RGB(200,64,50)。开启捕获保护后采样失败，关闭后恢复。核心测试、合成像素测试与 CEF 生命周期测试通过。
+- 以下 D3D12／混合呈现的测量是旧实现的历史记录。
+
+## 2026-12-08 桌面合成与前台程序帧间隔
+
+### RX 9070 XT 空闲 CPU 修复
+
+- 同一空白页挂载、重绘、移除、销毁并关闭原生窗口。D3D12 场景绘制保留、诊断版跳过交换链 Present 时，关闭窗口后为 0 ms CPU/秒。正常 D3D12 呈现对照为 975 ms CPU/秒。原生 D3D11 交换链的正式 Release 三个独立进程在页面移除后分别为 39、26、13 ms CPU/秒，关闭窗口后分别为 13、0、13 ms CPU/秒。另一次在窗口关闭后连续采样 30 秒，每个 5 秒窗口为 3.12–9.37 ms CPU/秒。
+- Windows Graphics Capture 定向捕获测试窗口与桌面覆盖窗口，均读到页面指定的 RGB(200,64,50)。原生窗口调整尺寸后颜色正确，开启捕获保护后无法取到像素，关闭后恢复。核心测试、合成透明度与 CEF 生命周期通过。全桌面裁剪／点击穿透脚本在修改前后都未通过屏幕像素断言，屏幕采样点被其他窗口遮挡，本轮未验证其后续真实点击断言。
+- 同一 1280×720 D3D11 下层负载逐次测量，每轮 9 秒（预热 2 秒）。原生窗口动画时 Present 间隔 P95 从 6.54 变为 5.63 ms，桌面动画时从 3.52 变为 7.94 ms。该轮与其他前台活动并存，数据仅记录观察值，无法分离输出复制与外部负载的影响。真实游戏的显示帧时间与输入延迟仍待验证。
+
+### 呈现路径修复前的记录
+
+- Release 实机对照使用 RX 9070 XT、驱动 32.0.32029.2010 和隔离配置。320×240 动画只绑定原生窗口时，修改前桌面呈现记录持续更新，修改后在整个采样窗口保持不变。动画移至桌面后 HWND 可见，移除后隐藏。
+- 1280×720 D3D11 像素着色器负载每轮运行 9 秒，舍弃前 2 秒。无宿主两轮的 Present 调用间隔 P95 分别为 5.65 和 5.67 ms。原生窗口播放动画时旧版为 5.66 ms，新版为 5.65 ms。真实游戏的显示帧时间仍待验证。
+- 最终 Release 另用 1280×720 D3D11 窗口做旧版／新版对照，像素着色器循环 1600 次，采样仍为 9 秒、预热 2 秒。原生窗口动画场景下，旧版和新版的下层程序 Present 间隔 P95 分别为 1.44 和 1.47 ms，P99 为 1.50 和 1.51 ms。桌面动画场景两版的 P95 都是 1.44 ms。前后两次单跑下层程序的 P95 为 1.53 和 1.54 ms。这组数据没有显示稳定的前台收益。测量范围是应用 Present 调用间隔，实际扫描输出、独占全屏、输入延迟和游戏负载仍待验证。
+- 同一轮原生窗口动画中，旧版桌面呈现记录 ID 从 1890 变为 2903，新版在采样前后均为 502。此 ID 仅用于检查是否有新的呈现记录。两版在空桌面仍可消耗约 1 秒 CPU/秒。
+- 禁用全部随附插件，在新配置中创建 320×200 的 `about:blank`，挂到原生窗口，移除后再销毁页面、关闭窗口。空闲采样内没有新的纹理导入，桌面呈现记录不变，宿主仍消耗约 1 个逻辑核。连续六个约 5 秒的窗口均由同一个线程贡献该占用。另一次复现中，对按 CPU 增量选出的线程两次展开调用栈，均为 AMD 用户态驱动 `amdxc64.dll` 调用 Windows 单对象等待。WPR 系统 CPU/GPU 跟踪因当前权限无法启用。
+- 逐步启用桥接操作时，仅复制或导入并等待图形队列、但不绘制页面，均未复现持续满核。保留实际场景绘制、去掉逐帧队列等待，移除页面后仍为 995–1044 ms CPU/秒。改绘宿主自有的普通 D3D12 纹理也复现。保留共享纹理导入与绑定，仅跳过场景 draw 后，两次移除页面为 29 和 0 ms CPU/秒。按 Surface 缓存 D3D12 导入、绘制后排空队列和禁用 D3D12 后台优化均未单独消除该现象。驱动内部持续消耗 CPU 的具体机制仍未确定。
+
+## 2026-10-06 Ask 回答后的四个延伸选项
+
+- `acp.interaction.request` 增加 `mode:clarify/followup`，旧调用省略 mode 保持澄清行为。followup 要求两个预测问题及自定义输入；调用后 Agent 继续给出完整答案。调用方的 `delivery.followupChoices` 提供固定“详细解释”，客户端合成“详细解释 / 两个预测问题 / 自定义”，不另加“继续提问”。
+- 澄清保留 waiting 和待回答保护；可选延伸使用 completed 的 controls，不设置 interactionId，不阻止 Ask 归档或空闲释放。链接仍绑定原 sessionId、turnId 和目标，提交一次生效、旧轮次失效、重启可恢复。模型未提供建议时只显示固定选项与自定义，不伪造预测问题，不追加一次模型调用。
+- 默认提示词及交付模板已更新，精确匹配上一版默认值的已保存配置自动迁移并落盘；用户编辑过的内容保留。设置页解释四选项及恢复默认入口。固定详细解释的提示词保留在调用方模板，ACP 不写死业务提示词。
+- 后端测试覆盖两个预测问题的数量校验、自定义不可关闭、四选项组合、同会话续问、详细解释、重启、归档撤销和旧默认 / 自定义配置迁移；浏览器逐个验证四个链接、自定义先编辑再提交、正文之后的位置及无自动提交。截图：`build/ask-followup-links.png`。
+- ACP / MCP / 问答预设相关 11 项 CTest 最终通过（既有大段流式页面用例首次超时，独立重跑通过）；Markdown 浏览器测试通过。真实宿主验证新模板 Schema、结果容器控件、归档 / 恢复 / 重启，原生快捷键问答链路回归通过。使用本地协议测试 Agent，未验证外部模型的建议质量。最终脚本资源已构建到 `build/` 并核对哈希。
+
+## 2026-10-06 Ask 独立会话库与整理
+
+- Ask 保留本地会话 / 历史，显式分类为 `ask`；普通会话、Ask、Ask 归档分别分页。新剪贴板 / 截屏问答使用 Ask，复用普通会话不重分类。面板和独立设置页提供开关、时间 / 数量阈值、手工整理、归档与恢复；关闭定期任务仍可手工执行。
+- 默认每小时整理：闲置 7 天或超出最近 100 个空闲 Ask 时归档，永久删除默认关闭。当前选中、运行 / 连接 / 操作中、待授权和待回答会话受保护；删除持有并发锁，不能被新请求重新启用。自动删除仅清理本地索引、JSONL 与重试附件，不删除 Agent 远端历史或展示插件标签页。
+- SQLite 索引迁移旧 `sessions.json`，历史按需读取。UI 每页 50 条、API 上限 100、游标分页、固定分页按钮；空闲缓存目标 16，繁忙缓存准入上限 128；维护每批最多 50 条。重试附件独立目录串行计量，避免每次请求遍历全部历史文件。
+- `acp_session_library_tests` 验证 10,000 个 Ask + 200 个其他 / 归档记录：完整翻页无重复、列表不读历史或重写元数据、损坏的冷历史不影响列表、缓存上限和未保存数据保护。一次本机测量分页查询 P95 为 0.21 ms（不含宿主传输 / UI，不作为跨机器性能保证）。同时覆盖旧数据迁移、重启、时间 / 数量整理、定期执行、清理并发锁、失败请求附件删除及策略持久化。
+- 全部 CTest 23 项中 22 项通过、剪贴板环境测试 1 项跳过；最终 ACP / Agent 相关 8 项再次通过。真实宿主 ACP 测试覆盖新命令参数校验、Ask 归档 / 恢复 / 删除 / 重启、普通会话恢复及早期退出；插件边界 / 注册 Schema 回归、真实原生截屏和快捷键问答链路通过。使用本地协议测试 Agent，未调用外部模型。
+- 浏览器验证分类切换、分页、归档恢复、已保存设置、零阈值和 360px 布局，截图：`build/acp-ask-list.png`、`build/acp-ask-settings.png`。全量目标构建成功，最终脚本和页面资源通过 `overlay_agent_assets` 更新到 `build/`。
+
+## 2026-10-06 移除默认演示页面
+
+- 删除红底演示插件及其页面、命令、构建目标、分发入口和旧构建产物。启动同步会移除已退出分发清单的内置目录项，保留用户安装包及其他包的启用状态；核心测试验证同步失败回滚及重启后的目录结果。
+- 通用场景／菜单回归使用隔离临时目录中的测试包，不随应用分发。主程序重建成功；CTest 20 项通过、剪贴板环境测试 1 项跳过，其中 ACP 页面测试首次超时、独立重跑通过。
+- 真实宿主的插件边界、切换器／菜单、12 次弹出菜单绘制及卸载、跨重启 View 状态、ACP／MCP 回归通过。
+
+## 2026-10-06 快捷键系统菜单误触发
+
+- 原生 `WM_SYSCHAR` 进入已有字符抑制／CEF 路径，CEF 事件保留系统键标志；全局 Alt 组合捕获主键时使用私有菜单屏蔽按键，防止 Alt 松开被前台窗口当作单按 Alt。私有事件不进入宿主快捷键、Raw Input 队列或原生页面回调。
+- 真实 Win32 回归 `overlay_keyboard_menu_tests` 通过：修复前 Alt+S 捕获两个 S 事件后仍有一次 `SC_KEYMENU`，修复后左右 Alt 均无菜单请求或系统字符泄漏；单按 Alt、未绑定组合、队列拒绝、连续按键和自动重复符合预期，原生 `WM_SYSCHAR` 路由与私有事件过滤通过。这里验证菜单消息行为，未录音确认用户偶发提示音的全部来源。
+- `overlay_host.exe` 已全量目标重新构建；`overlay_core_tests`、`overlay_keyboard_capture_tests`、`overlay_render_opacity_tests`、`overlay_storage_tests`、`overlay_manager_ui_tests` 共 5 项 CTest 通过。键盘捕获回归继续覆盖 Alt+Tab、按下／松开配对和焦点变化，并验证私有事件不进入 Raw Input 队列。
+
+## 2026-10-06 设置页统一保存
+
+- 设置页只保留顶部“保存设置”，标题栏随滚动保持可见；帧率、搜索、下载、清理、防捕获、全局不透明度和桌面显示范围一次提交。滑块及恢复按钮只修改草稿，不自动写入。浏览器 Profile 创建与选择仍是独立操作。
+- Manager UI 测试验证唯一保存入口、完整参数提交、零值、失败保留草稿与错误提示；真实 React 浏览器验证联合保存、恢复、错误重试、520px 窄窗口与滚动固定标题。截图：`build/settings-single-save.png`、`build/settings-single-save-narrow-scrolled.png`。桌面范围真实宿主回归已改为点击顶部保存，本次未重新运行该宿主测试。
+
+## 2026-10-06 全局渲染不透明度
+
+- 设置页提供 0–100% 滑块、百分比读数和恢复按钮，使用顶部统一保存；设置写入全应用配置，读取旧配置默认 100%。命令字段为 `globalOpacity`，不会改写单个 View 的不透明度。
+- `overlay_render_opacity_tests` 使用真实 D3D11 共享纹理及 Slang-RHI D3D12 绘制并回读输出像素：验证半透明 View 叠加、焦点边框、RGB/alpha 同比例缩放、0% 与恢复、复用 Scene 缓存、普通及原生输出目标。
+- `overlay_storage_tests` 验证保存恢复、0/1 边界、错误类型/越界/NaN/无穷值、写盘失败回滚和旧配置默认值；`overlay_manager_ui_tests` 验证百分比转换、零值及统一保存/恢复草稿。
+- 浏览器中验证真实 React 滑块和按钮，并检查 520px 窄窗口布局。截图：`build/global-opacity-settings.png`、`build/global-opacity-settings-narrow.png`。宿主已另行链接为 `build/overlay_host_opacity.exe`，未停止当前运行中的旧宿主；真实宿主重启后的 UI 到设置命令链路尚未运行验收。
 
 ## 2026-10-02 桌面 View 显示范围
 
-- 设置页提供横向与纵向两个双端区间滑块，显示左/右/上/下偏移百分比，松开、键盘调整自动保存，并提供恢复全屏按钮。范围不重排、不缩放现有 View。
+- 设置页提供横向与纵向两个双端区间滑块，显示左/右/上/下偏移百分比，修改后点击顶部“保存设置”，并提供恢复全屏按钮。范围不重排、不缩放现有 View。
 - `node tests/desktop_bounds_runtime_test.mjs build/overlay_host.exe` 在隔离数据目录启动真实宿主：底层 Win32 窗口与满屏 CEF View 使用不同纯色，实际屏幕像素证明只有中间区域渲染，四边显示底层窗口。
 - 四边真实鼠标点击都到达底层窗口；中心点击到达 CEF；从中心拖出范围后，capture 释放，边缘继续可点击。topmost 辅助 View 同样遵守边界。
-- CDP 原生指针事件拖动设置滑块验证自动落盘；重启验证设置与桌面 Output clip 相同；独立管理窗口保持完整范围，错误/交叉/零面积输入拒绝写入。Core 测试覆盖小数边界取整、输出 resize、辅助层与恢复全屏；Storage 测试覆盖旧配置默认全屏、保存恢复和非法值。
+- 原 CDP 原生指针事件测试验证拖动自动落盘（当前已改为顶部显式保存）；重启验证设置与桌面 Output clip 相同；独立管理窗口保持完整范围，错误/交叉/零面积输入拒绝写入。Core 测试覆盖小数边界取整、输出 resize、辅助层与恢复全屏；Storage 测试覆盖旧配置默认全屏、保存恢复和非法值。
 - 截图：`build/desktop-bounds-desktop.png`、`build/desktop-bounds-settings.png`；构建日志 `build/desktop-bounds-build.log`。CTest 8 项通过、剪贴板环境测试跳过。
 
 ## 2026-10-02 View 设置持久化
@@ -31,7 +96,7 @@
 
 View 编辑器由 `plugins/view_editor` 独立拥有命令、建议快捷键和 UI；默认 Ctrl+Shift+R。拖动期间只实时更新遮罩，释放鼠标后提交一次目标变换，透明度和 Page zoom 修改不自动关闭遮罩。宿主提供矩阵／TRS 六自由度变换、Page zoom、辅助 View 归属与通用插件 Page 请求；当前遮罩 UI 处理正交输出的二维拖动和缩放，并保留目标的三维基向量。契约和验证入口见 `plugins/view_editor/README.md`。
 
-**当前状态：核心控制面、原生与 JS/TS 插件 ABI、CLI、单实例窗口、CEF OSR、CEF GPU Surface 桥接、Slang-RHI D3D12 合成和 DirectComposition 透明输出已在本机完成构建及运行验证；输入路由、iframe/ShadowRoot 区域合成、插件回调安全停用和主线程控制面调度已实现。多 pass、TSF/IME、GPU 恢复和跨后端能力仍未实现。** 清单按能力组织，不要求为了形式上的阶段边界反复拆分实现。
+**当前状态：核心控制面、原生与 JS/TS 插件 ABI、CLI、单实例窗口、CEF OSR、CEF 脏区纹理复制、原生 D3D11 合成和 DirectComposition 透明输出已在本机完成构建及运行验证；输入路由、iframe/ShadowRoot 区域合成、插件回调安全停用和主线程控制面调度已实现。多 pass、TSF/IME、GPU 恢复和跨后端能力仍未实现。** 清单按能力组织，不要求为了形式上的阶段边界反复拆分实现。
 
 ## 当前实现盘点
 
@@ -39,11 +104,11 @@ View 编辑器由 `plugins/view_editor` 独立拥有命令、建议快捷键和 
 
 ### 已实现并已构建验证
 
-- CEF OSR 页面由原生插件通过 `create_page` 提供 URL；页面 Surface 经 CEF GPU 回调、D3D11 资源桥接、Slang-RHI D3D12 场景绘制和 DirectComposition 输出显示。
+- CEF OSR 页面由原生插件通过 `create_page` 提供 URL；页面 Surface 经 CEF GPU 回调、D3D11 Surface 纹理、原生 D3D11 场景绘制和 DirectComposition 输出显示。
 - 原生 C ABI 插件可注册命令、创建/销毁 Page、创建/更新 Node、更新/绑定 View 和销毁实体；CLI 通过 TCP JSON-lines 控制面调用同一场景对象。
 - Scene 支持父子 Node、重挂载、递归可见性、矩阵变换、层级排序、View/Surface 绑定和基于 Camera 的 3D 面片拾取。
 - 覆盖层使用虚拟桌面真实尺寸；按光标所在 DOM 区域动态切换 `WS_EX_TRANSPARENT`，捕获区域接收鼠标、其他区域交给下层窗口；Raw Input 队列有固定上限。
-- CEF 主文档支持基础 `data-ovl-input="capture|passthrough"` 区域快照、3D UV 命中和鼠标移动/点击/滚轮转发。示例插件页面包含 capture 按钮。
+- CEF 主文档支持基础 `data-ovl-input="capture|passthrough"` 区域快照、3D UV 命中和鼠标移动/点击/滚轮转发。
 
 ### 部分实现
 
@@ -99,6 +164,10 @@ WM_NCHITTEST
 
 2026-10-01 同时输入布尔命令补充验收：`overlay.commands.list` 报告 `overlay.input.shared.set` 的 `argumentType: "boolean"`；`get` 默认返回 `false`，对象参数 `{ "enabled": true }` 被拒绝且不改变状态。专用 Win32 下层测试窗口取得 OS 前台焦点后，`true` 状态下从 Overlay 点击到下层、再从下层点击回 Overlay，两次 F24 均同时进入下层窗口和 CEF View，DOM 输入框焦点保持。共享模式下再输入 `Ab`，Overlay 文本变为“你好Ab”，下层窗口同时收到键盘／系统输入法消息。回到 Overlay 后设置 `false`，下层不再收到按键；再次开启、点击下层再关闭，Overlay 焦点被清除，下层继续收键。`overlay_keyboard_capture_tests` 另覆盖开关、放行、保留焦点及恢复独占捕获；`overlay_core_tests` 覆盖通用命令层的 boolean 校验和类型发现。真实窗口记录：`build/input-shared-runtime.txt`。
 
+2026-10-10 同时鼠标输入补充验收：`overlay_shared_mouse_tests` 在隔离数据目录内运行真实 CEF、Raw Input 和原生下层窗口，验证同一位置的原生悬浮状态与 DOM `:hover` 同时生效；DOM passthrough 和 capture 两种区域均向双方各投递一次点击；双击、横纵滚轮到达双方；Overlay 拖动不夺取下层窗口的 `GetCapture()`，拖出 View 的 release 到达双方；离开 View 清理悬浮，切换模式终止逻辑拖动一次，关闭共享恢复独占 DOM 捕获，禁用 Overlay／销毁 View 后停止投递。测试全程验证共享点击不改变 OS 前台焦点。Debug 宿主、该测试目标已构建并实测通过，`overlay_core_tests` 与 `overlay_keyboard_capture_tests` 回归通过。证据：`build-shared-input/shared-input-validation.txt`；测试按真实桌面场景显式运行，或配置 `OVERLAY_TEST_REAL_HOST=ON` 纳入 CTest。高报告率／UI 长时间阻塞下的鼠标延迟与坐标精度尚未量测。
+
+2026-10-10 共享输入设置与持久化验收：Settings 新增“鼠标与键盘同时输入”，与其他参数统一草稿／顶部保存。`shared_input_settings_runtime_test.mjs` 在隔离数据目录中通过真实 CEF 管理页验证复选框不提前生效、保存应用、开启和关闭两种状态均在重启后恢复，CLI 布尔命令修改也持久化；阻塞 settings.json.tmp 写入时页面显示错误并保留草稿，运行状态／磁盘配置保持原值，清除阻塞后再次保存成功；非法字段类型被拒绝。`overlay_storage_tests` 覆盖旧文件、两种布尔值、加载非法字段与保存回滚，管理 UI 9 项回归通过。实际页面截图和日志：`C:/Users/kaiwe/AppData/Local/Temp/overlay-shared-settings-lYyg7u/`。
+
 延迟探针 `overlay_keyboard_latency_probe` 使用生产 `KeyboardCaptureHook` 和生产 SPSC 队列，只注入 F24；每组 100 次，UI 每次人为停顿 50ms，独立下游观察线程持续泵消息。测量为 `SendInput` 开始至下游 hook 收到 keydown，捕获组改为至宿主队列入队；不是应用文本上屏延迟。结果保存于 `build/keyboard-latency-after.txt`：
 
 | 路径 | 平均 ms | P50 ms | P95 ms | 最大 ms |
@@ -109,7 +178,7 @@ WM_NCHITTEST
 
 此前主线程钩子的同类 50ms 停顿实验（20 次）平均为 46.196ms，无钩子基线 0.286ms。本次放行相对本次基线的平均差为 0.087ms；不同样本数的结果仅用于说明已移除 UI 停顿依赖，不作为所有机器的固定延迟保证。探针是手动构建/执行目标，不放入按延迟阈值判定的 CTest。
 
-本轮输入证据：`build_cef` Debug 重新构建了 `overlay_core_tests`、`overlay_host` 和示例插件；`ctest --test-dir build_cef -C Debug --output-on-failure` 通过。测试覆盖 InputRouter 的优先级、宿主内消费、焦点目标、Ctrl+K 快捷键状态机和注销。实际启动 `build_cef/overlay_host.exe` 后，CLI `overlay.input.status {}` 返回 `code=0`、`rawInputOnly=true`、`systemConsumption=false`，随后 `overlay.shutdown {}` 正常停止宿主。
+本轮输入证据：`build_cef` Debug 重新构建了 `overlay_core_tests`和 `overlay_host`；`ctest --test-dir build_cef -C Debug --output-on-failure` 通过。测试覆盖 InputRouter 的优先级、宿主内消费、焦点目标、Ctrl+K 快捷键状态机和注销。实际启动 `build_cef/overlay_host.exe` 后，CLI `overlay.input.status {}` 返回 `code=0`、`rawInputOnly=true`、`systemConsumption=false`，随后 `overlay.shutdown {}` 正常停止宿主。
 
 本轮脚本插件证据：`overlay_core_tests` 临时创建 TypeScript 包，实际启动 Node runner，注册 Ctrl+K 和动态命令；测试验证路由消费、回调计数和停止后命令撤销。手工宿主冒烟加载 `build_cef/script_sample` 后，`overlay.script.load`、`script.sample.status`、`overlay.script.list` 和 `overlay.script.stop` 都返回 `code=0`，停止后 `script.sample.status` 返回 command not found。
 
@@ -123,13 +192,12 @@ WM_NCHITTEST
 
 本轮帧、包和 resize 证据：`overlay.frame.status` 由主循环在 `present` 成功后更新，实际宿主 CLI 返回 `phase:"presented"`，accepted/applied/ready/presented generation 一致；避免将正在执行的帧错误报告为已呈现。核心测试验证 ZIP 安装、解压后的脚本启动、移除时保留原 ZIP，以及开发链接不复制/不删除源包。实际宿主调用 `overlay.page.resize {"page":1,"width":800,"height":600}` 返回成功；后续 `overlay.scene.query` 显示 CEF Surface 尺寸 800x600、generation 递增。该证据证明常规 resize 路径，不代替设备丢失、连续压力或 CEF GPU 子进程重启验收。
 
-本轮 Web 控制面证据：TCP JSON-lines 请求可带 `requestId`；真实宿主对同一 `overlay.page.create` 请求重试两次均返回同一 `page=2,node=6,surface=7,view=8`，同 ID 用于 `overlay.status` 返回结构化冲突，避免重试重复创建。`overlay.page.navigate {"page":1,"url":"file:///G:/ai/plugins/sample/page.html"}` 返回成功，导航前后 Scene 中 Page 1 的 Node/Surface/View 身份不变，而 Surface generation 从 0 变为 1。该项实现可重复控制，不等同于 Cookie/localStorage、DevTools 或网络页面验收。
+本轮 Web 控制面证据：TCP JSON-lines 请求可带 `requestId`；真实宿主对同一 `overlay.page.create` 请求重试两次均返回同一 `page=2,node=6,surface=7,view=8`，同 ID 用于 `overlay.status` 返回结构化冲突，避免重试重复创建。该项实现可重复控制，不等同于 Cookie/localStorage、DevTools 或网络页面验收。
 
 本轮共享缓冲证据：`SharedBufferManager` 以资源 ID、owner、MIME、generation 和 64 MiB 总容量管理宿主内字节数据；控制面提供 `overlay.buffer.create/read/query/list/release`，单次读取限制 1 MiB。核心测试覆盖 base64 创建、偏移读取和释放。实际 CLI 创建 `hello world` 后，从 offset 6 读取返回 base64 `d29ybGQ=`，释放成功。此实现用于后续截图/OCR/选区生产者传递资源 ID，不把大块数据放入事件流；当前不包含跨进程共享内存或选区 UI。
 
 本轮事件背压证据：EventBus 发布线程只向每订阅者有界队列入队，慢订阅者在容量为 2 时不会阻塞 100 次发布，溢出事件计数可查询；取消订阅会停止并回收消费线程。核心测试覆盖慢回调、丢弃计数和注销。
 
-当前构建证据：Visual Studio 18 Community + MSVC 19.51 可完整编译 CEF 宿主、CLI、示例插件和核心测试；`overlay_core_tests` 已通过。宿主从 `G:\ai` 启动后记录 `CEF initialized`、`plugin created page 1 surface 4 node 3 view 5`；屏幕截图 `build_cef/plugin_page_latest.png` 显示 `plugins/sample/page.html` 的 DOM，执行 `overlay.plugin.stop` 后截图 `build_cef/plugin_page_after_stop.png` 中面板消失。该证据只覆盖已实现链路，不代表下列未实现能力已完成。
 
 本轮补充证据：`overlay.page.create` 创建第二个独立 Page（page=2, surface=7, node=6, view=8）；`overlay.scene.node.update` 可隐藏 node=3，`overlay.scene.node.children` 返回父节点下的两个子窗口；`overlay.scene.pick` 在 1280x720 正交相机中心返回 view=5；`overlay.page.destroy` 后 page=2 的 Page/Surface/Node/View 从场景查询中消失。`overlay_core_tests` 覆盖父子重挂载、递归销毁、祖先隐藏和 3D pick。
 
@@ -308,3 +376,5 @@ WM_NCHITTEST
 - CLI 实测服务 `smoke-ready` 返回 `running:true, ready:true`，日志包含 `service-ready`，随后 stop 成功。
 - CEF DevTools 控制：`overlay.page.devtools.show`/`close` 可为指定 Page 打开和关闭原生 DevTools 窗口，同时保留稳定的 `127.0.0.1:9222` Remote Debugging/CDP 端点。CEF 154 在本机的 GPU 子进程会在原生 DevTools 初始化时反复退出，因此宿主启用 `in-process-gpu`；实测 DevTools browser 创建成功、宿主持续运行且 CEF Surface generation 继续递增。
 - 构建：`overlay_core_tests`、`overlay_host`、`overlay_cli` 构建成功；`ctest --test-dir build_cef -C Debug --output-on-failure` 全部通过。
+
+2026-10-10 鼠标／键盘独立设置验收（取代上条合并开关）：Settings 改为“鼠标同时交互”和“键盘同时输入”，分别保存 `sharedMouseInput`／`sharedInput`，仍使用顶部统一保存。旧的合并配置恢复原有状态；键盘布尔命令不再改变鼠标设置。`overlay_shared_mouse_tests` 在真实 CEF／原生下层窗口中验证只共享鼠标仍保留独占键盘策略、外部点击释放独占键盘焦点、共享键盘保留外部点击后的逻辑焦点、键盘开关不改变鼠标模式、只共享键盘仍恢复独占鼠标命中，并通过原有悬浮／点击／双击／滚轮／拖动及生命周期检查。`overlay_storage_tests` 验证四种组合分别保存恢复、旧合并配置、两个字段的非法类型及写入失败回滚；core、keyboard capture、storage、manager UI 共 4 项 CTest 通过。真实 `shared_input_settings_runtime_test.mjs` 验证管理页独立草稿／统一保存、四种组合重启恢复、写入失败及重试、字段类型校验、键盘 CLI 修改不影响鼠标状态；页面截图已人工检查。宿主与鼠标测试重新构建。证据：`build-shared-input/split-input-mouse-validation.txt`；管理页截图及日志：`C:/Users/kaiwe/AppData/Local/Temp/overlay-shared-settings-wNOBt4/`。

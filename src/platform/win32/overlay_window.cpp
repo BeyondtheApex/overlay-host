@@ -1,4 +1,5 @@
 #include <overlay/overlay_window.h>
+#include <overlay/keyboard_capture_hook.h>
 #include <overlay/window_capture_protection.h>
 #include <algorithm>
 
@@ -158,6 +159,7 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
         DestroyWindow(window);
         return 0;
     case WM_NCHITTEST:
+        if (shared_mouse_) return HTTRANSPARENT;
         if (hit_test_callback_) {
             POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             if (hit_test_callback_(point.x, point.y)) return HTCLIENT;
@@ -178,29 +180,33 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP:
     case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
     case WM_CAPTURECHANGED:
-        if (mouse_callback_) mouse_callback_(message, wparam, lparam);
+        // Shared mouse events arrive through Raw Input only. Legacy messages
+        // queued before a mode change must not deliver the same click twice.
+        if (mouse_callback_ && (!shared_mouse_ || message == WM_CAPTURECHANGED))
+            mouse_callback_(message, wparam, lparam);
         return 0;
     case WM_INPUT: {
-        UINT size = 0;
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &size,
-                            sizeof(RAWINPUTHEADER)) != 0 || size == 0) return 0;
-        std::vector<uint8_t> buffer(size);
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, buffer.data(), &size,
-                            sizeof(RAWINPUTHEADER)) != size) return 0;
-        const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
+        // Only the fixed-size keyboard and mouse classes are registered.
+        RAWINPUT packet{};
+        UINT size = sizeof(packet);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &packet, &size,
+                            sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1))
+            return DefWindowProcW(window, message, wparam, lparam);
+        const auto* raw = &packet;
         InputEvent event{};
         const auto now = GetTickCount64();
         event.timestamp = now - static_cast<DWORD>(static_cast<DWORD>(now) - static_cast<DWORD>(GetMessageTime()));
-        POINT cursor{};
-        if (GetCursorPos(&cursor)) {
-            event.screen_x = cursor.x;
-            event.screen_y = cursor.y;
-        }
         if (raw->header.dwType == RIM_TYPEMOUSE) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor)) {
+                event.screen_x = cursor.x;
+                event.screen_y = cursor.y;
+            }
             const RAWMOUSE& mouse = raw->data.mouse;
             event.kind = (mouse.usButtonFlags != 0 || mouse.usButtonData != 0)
-                ? (mouse.usButtonFlags & RI_MOUSE_WHEEL ? InputEventKind::MouseWheel : InputEventKind::MouseButton)
+                ? (mouse.usButtonFlags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) ? InputEventKind::MouseWheel : InputEventKind::MouseButton)
                 : InputEventKind::MouseMove;
             event.flags = mouse.usButtonFlags;
             event.code = mouse.usButtonData;
@@ -208,12 +214,14 @@ intptr_t OverlayWindow::handle_message(void* native_window, uint32_t message,
             event.value_y = mouse.lLastY;
         } else if (raw->header.dwType == RIM_TYPEKEYBOARD) {
             const RAWKEYBOARD& keyboard = raw->data.keyboard;
+            if (is_menu_mask_key(keyboard.VKey, keyboard.ExtraInformation))
+                return DefWindowProcW(window, message, wparam, lparam);
             event.kind = InputEventKind::Keyboard;
             event.flags = keyboard.Flags;
             event.code = keyboard.VKey;
             event.value_x = keyboard.MakeCode | ((keyboard.Flags & RI_KEY_E0) ? 0xe000 : 0);
             event.extra_information = keyboard.ExtraInformation;
-        }
+        } else return DefWindowProcW(window, message, wparam, lparam);
         enqueue_input_event(event);
         return DefWindowProcW(window, message, wparam, lparam);
     }
@@ -251,13 +259,16 @@ void OverlayWindow::set_clipboard_callback(std::function<void()> callback) {
 
 void OverlayWindow::show() {
 #if defined(_WIN32)
-    if (window_) ShowWindow(static_cast<HWND>(window_), SW_SHOWNOACTIVATE);
+    if (window_ && !IsWindowVisible(static_cast<HWND>(window_))) {
+        ShowWindow(static_cast<HWND>(window_), SW_SHOWNOACTIVATE);
+        update_mouse_passthrough();
+    }
 #endif
 }
 
 void OverlayWindow::hide() {
 #if defined(_WIN32)
-    if (window_) ShowWindow(static_cast<HWND>(window_), SW_HIDE);
+    if (window_ && IsWindowVisible(static_cast<HWND>(window_))) ShowWindow(static_cast<HWND>(window_), SW_HIDE);
 #endif
 }
 
@@ -308,10 +319,10 @@ void OverlayWindow::wait_for_work(uint32_t milliseconds) {
 
 void OverlayWindow::update_mouse_passthrough() {
 #if defined(_WIN32)
-    if (!window_ || !hit_test_callback_) return;
+    if (!window_ || !IsWindowVisible(static_cast<HWND>(window_))) return;
     POINT point{};
     if (!GetCursorPos(&point)) return;
-    const bool should_passthrough = !hit_test_callback_(point.x, point.y);
+    const bool should_passthrough = shared_mouse_ || !hit_test_callback_ || !hit_test_callback_(point.x, point.y);
     if (should_passthrough == mouse_passthrough_) return;
     HWND window = static_cast<HWND>(window_);
     LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -322,6 +333,11 @@ void OverlayWindow::update_mouse_passthrough() {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     mouse_passthrough_ = should_passthrough;
 #endif
+}
+
+void OverlayWindow::set_shared_mouse(bool enabled) {
+    shared_mouse_ = enabled;
+    update_mouse_passthrough();
 }
 
 }

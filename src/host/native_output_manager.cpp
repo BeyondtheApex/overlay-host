@@ -648,16 +648,27 @@ void NativeOutputManager::collect_closed() {
     for (const ovl_id id : closed) destroy(id);
 }
 
-void NativeOutputManager::render(const SceneSnapshot& snapshot) {
-    for (auto& [id, output] : outputs_) {
-        (void)id;
+bool NativeOutputManager::render(const SceneSnapshot& snapshot) {
+    bool rendered = false;
+    for (const auto& destination : snapshot.outputs) {
+        const auto found = outputs_.find(destination.id);
+        if (found == outputs_.end()) continue;
+        auto& output = found->second;
+        if (!output->composition.needs_present() && output->presented_surface_revision == destination.surface_revision &&
+            output->presented_layout_revision == destination.layout_revision &&
+            output->presented_opacity == renderer_.global_opacity()) continue;
         if (!output->window.visible() || output->window.minimized()) continue;
         std::string error;
         if (output->composition.begin_frame(renderer_, &error) &&
-            renderer_.render(snapshot, output->camera, output->output, &error)) {
-            output->composition.present(&error);
+            renderer_.render(snapshot, destination.camera, output->output, &error) &&
+            output->composition.present(&error)) {
+            output->presented_surface_revision = destination.surface_revision;
+            output->presented_layout_revision = destination.layout_revision;
+            output->presented_opacity = renderer_.global_opacity();
+            rendered = true;
         }
     }
+    return rendered;
 }
 
 } // namespace overlay

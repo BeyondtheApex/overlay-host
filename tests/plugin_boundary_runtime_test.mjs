@@ -29,21 +29,21 @@ try{
   for(const [id,body] of [
     ['bad-root',`overlay.commands.register('bad.schema','bad',()=>true,{inputSchema:'invalid-schema-root'});`],
     ['bad-type',`overlay.commands.register('bad.schema','bad',()=>true,{inputSchema:{type:'nonsense'}});`],
-    ['duplicate',`overlay.commands.register('sample.status','duplicate',()=>true,{inputSchema:{type:'object'}});`],
+    ['duplicate',`overlay.commands.register('overlay.status','duplicate',()=>true,{inputSchema:{type:'object'}});`],
     ['bad-array',`process.stdout.write('[]\\n');`],
     ['bad-field',`process.stdout.write(JSON.stringify({type:'registerCommand',name:42})+'\\n');`]
   ]){
     const path=await fixture(id,`export async function activate(overlay){ overlay.commands.register('fixture.rollback','rollback',()=>true,{inputSchema:{type:'object',additionalProperties:false}});${body} }`);
     const result=await client.request('overlay.script.load',{id,root:path});assert.notEqual(result.code,0,id);assert(result.error);
     assert(!(await call('overlay.script.list')).includes(id));assert.equal((await client.request('fixture.rollback')).code,2);
-    await call('sample.status');evidence[id]=result;
+    await call('overlay.status');evidence[id]=result;
   }
   const forward=await fixture('forwarder',`let later=null;
     export async function activate(overlay){
       await overlay.host.call('overlay.package.list');
       const options={inputSchema:{type:'object',additionalProperties:false}};
-      overlay.commands.register('fixture.forward','forward',()=>overlay.host.call('sample.status'),options);
-      overlay.commands.register('fixture.later','later',()=>{setTimeout(async()=>{try{later=await overlay.host.call('sample.status');}catch(e){later={error:e.message};}},30);return true;},options);
+      overlay.commands.register('fixture.forward','forward',()=>overlay.host.call('overlay.status'),options);
+      overlay.commands.register('fixture.later','later',()=>{setTimeout(async()=>{try{later=await overlay.host.call('overlay.status');}catch(e){later={error:e.message};}},30);return true;},options);
       overlay.commands.register('fixture.result','result',()=>later,options);
       overlay.commands.register('fixture.nested','nested',()=>overlay.host.call('fixture.forward'),options);
       overlay.commands.register('fixture.echo','scalar transport',input=>input,{inputSchema:{type:['boolean','null']},outputSchema:{type:['boolean','null']}});
@@ -51,9 +51,9 @@ try{
     }`);
   await call('overlay.package.link',{id:'forwarder',version:'1',kind:'script',source:forward,enable:true});
   assert.notEqual((await client.request('fixture.forward',{},['fixture.forward'])).code,0);
-  await call('fixture.forward',{},['fixture.forward','sample.status']);
+  await call('fixture.forward',{},['fixture.forward','overlay.status']);
   await call('fixture.nested');
-  await call('fixture.nested',{},['fixture.nested','fixture.forward','sample.status']);
+  await call('fixture.nested',{},['fixture.nested','fixture.forward','overlay.status']);
   assert.notEqual((await client.request('fixture.nested',{},['fixture.nested','fixture.forward'])).code,0);
   assert.equal(await call('fixture.echo',null),null);
   const scalarTask=await call('overlay.task.schedule',{command:'fixture.echo',arguments:true});
@@ -63,7 +63,7 @@ try{
   await call('fixture.later',{},['fixture.later']);
   assert.match((await until(()=>call('fixture.result'),'late result')).error,/scope/);
   for(const name of ['overlay.command.sequence.run','overlay.task.schedule']){
-    const args=name.includes('sequence')?{steps:[{command:'sample.status'}]}:{command:'sample.status',delayMs:10};
+    const args=name.includes('sequence')?{steps:[{command:'overlay.status'}]}:{command:'overlay.status',delayMs:10};
     const op=await call(name,args,[name]);
     const status=await until(async()=>{const s=await call('overlay.operation.query',{id:op.operation});return ['failed','succeeded'].includes(s.state)&&s;},name);
     assert.equal(status.state,'failed');assert.match(status.error,/scope/);evidence[name]=status;
@@ -82,7 +82,7 @@ try{
   await until(()=>{try{process.kill(descendant.pid,0);return false;}catch(error){return error.code==='ESRCH';}},'terminate failed plugin descendants');
   const failed=(await call('overlay.runtime.inventory')).runtimes.find(x=>x.id==='runtime-failure');
   assert.equal(failed.state,'failed');assert.match(failed.error,/protocol/);evidence.runtimeFailure=failed;
-  await call('sample.status');
+  await call('overlay.status');
   await call('overlay.package.start',{id:'runtime-failure'});
   assert((await call('overlay.commands.list')).some(x=>x.name==='fixture.break'));
   await call('fixture.break',{schema:true});

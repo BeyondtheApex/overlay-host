@@ -30,8 +30,8 @@ void HostLoop::dispatch_input() {
     const auto input_events = window.drain_input_events();
     for (const auto& raw : input_events) {
         if (!desktop_enabled && raw.kind != overlay::platform::InputEventKind::Keyboard) continue;
-        if (raw.kind == overlay::platform::InputEventKind::MouseButton)
-            desktop_input.raw_mouse_button(raw.flags, raw.screen_x, raw.screen_y);
+        if (raw.kind != overlay::platform::InputEventKind::Keyboard)
+            desktop_input.raw_mouse(raw);
         overlay::RoutedInputKind kind = overlay::RoutedInputKind::MouseMove;
         switch (raw.kind) {
         case overlay::platform::InputEventKind::MouseButton: kind = overlay::RoutedInputKind::MouseButton; break;
@@ -97,12 +97,14 @@ void HostLoop::run() {
     auto next_frame_deadline = Clock::now();
     std::string error;
     auto next_session_flush = next_frame_deadline;
+    auto last_visual_work = next_frame_deadline;
     uint32_t last_frame_rate{};
     std::string last_session_error;
-    uint64_t last_render_generation = 0;
-    uint64_t last_render_surface_generation = 0;
-    uint64_t last_focus_generation = 0;
+    uint64_t desktop_layout_revision{}, desktop_surface_revision{};
+    ovl_id presented_focus{};
     bool last_desktop_enabled = false;
+    bool desktop_has_content = false;
+    float last_global_opacity = 1.0f;
     bool browser_pages_restored = false;
     // Host defaults are registered after the hook thread starts. Install the
     // current catalog before taking the notification baseline or routing input.
@@ -154,31 +156,53 @@ void HostLoop::run() {
         validate_focus();
         control_plane.frame_applied(frame_snapshot.generation);
         const auto focus_snapshot = input_coordinator.input_focus();
-        const bool frame_dirty = frame_snapshot.generation != last_render_generation ||
-            frame_snapshot.surface_generation != last_render_surface_generation ||
-            focus_snapshot.generation != last_focus_generation || desktop_enabled != last_desktop_enabled;
-        if ((frame_dirty || renderer.has_pending_surface_frames()) && now >= next_frame_deadline) {
-            if (desktop_enabled && output.begin_frame(renderer, &error) &&
-                renderer.render(frame_snapshot, camera_id, desktop_output_id, &error,
-                    focus_snapshot.active && focus_snapshot.active->domain == overlay::InputDomain::DesktopOverlay
-                        ? focus_snapshot.active->view : 0)) {
-                control_plane.frame_ready(frame_snapshot.generation);
-                if (output.present(&error)) control_plane.frame_presented(frame_snapshot.generation);
-                else control_plane.frame_failed(error);
-            } else if (desktop_enabled) {
-                control_plane.frame_failed(error);
+        const float global_opacity = renderer.global_opacity();
+        const ovl_id focus = focus_snapshot.active && focus_snapshot.active->domain == InputDomain::DesktopOverlay
+            ? focus_snapshot.active->view : 0;
+        const auto desktop = std::ranges::find(frame_snapshot.outputs, desktop_output_id, &Output::id);
+        const bool desktop_dirty = desktop_enabled && desktop != frame_snapshot.outputs.end() &&
+            (output.needs_present() || !last_desktop_enabled || desktop_layout_revision != desktop->layout_revision ||
+             desktop_surface_revision != desktop->surface_revision || focus != presented_focus ||
+             global_opacity != last_global_opacity ||
+             (desktop_has_content && !IsWindowVisible(static_cast<HWND>(window.native_handle()))));
+        const bool readback = renderer.has_pending_surface_frames();
+        if (!desktop_enabled) last_desktop_enabled = false;
+        if (now >= next_frame_deadline) {
+            if (readback) renderer.service_surface_frames();
+            if (desktop_dirty) {
+                if (!output.begin_frame(renderer, &error) ||
+                    !renderer.render(frame_snapshot, desktop->camera, desktop_output_id, &error, focus)) {
+                    control_plane.frame_failed(error);
+                } else {
+                    control_plane.frame_ready(frame_snapshot.generation);
+                    desktop_has_content = renderer.last_frame_has_content();
+                    if (output.present(&error)) {
+                        desktop_surface_revision = desktop->surface_revision;
+                        desktop_layout_revision = desktop->layout_revision;
+                        presented_focus = focus;
+                        last_desktop_enabled = true;
+                        last_global_opacity = global_opacity;
+                        if (desktop_has_content) window.show();
+                        else window.hide();
+                        control_plane.frame_presented(frame_snapshot.generation);
+                    } else control_plane.frame_failed(error);
+                }
             }
-            last_render_generation = frame_snapshot.generation;
-            last_render_surface_generation = frame_snapshot.surface_generation;
-            last_focus_generation = focus_snapshot.generation;
-            last_desktop_enabled = desktop_enabled;
-            native_output_manager.render(frame_snapshot);
-            next_frame_deadline = Clock::now() + frame_interval;
+            const bool native_presented = native_output_manager.render(frame_snapshot);
+            if (native_presented && !desktop_dirty) control_plane.frame_presented(frame_snapshot.generation);
+            if (native_presented || desktop_dirty || readback) {
+                last_visual_work = now;
+                next_frame_deadline = now + frame_interval;
+            }
         }
         // CEF is externally pumped; its service cadence is independent of the
         // user's render cap. Captured input and queued commands wake immediately.
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(next_frame_deadline - Clock::now()).count();
-        window.wait_for_work(remaining <= 0 ? 8u : static_cast<uint32_t>(std::clamp<int64_t>(remaining, 1, 8)));
+        uint32_t delay = Clock::now() - last_visual_work < std::chrono::milliseconds(250) ? 8u : 32u;
+        if (now < next_frame_deadline || desktop_dirty || readback) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(next_frame_deadline - Clock::now()).count();
+            delay = std::min(delay, static_cast<uint32_t>(std::clamp<int64_t>(remaining, 0, 50)));
+        }
+        window.wait_for_work(delay);
     }
 }
 }

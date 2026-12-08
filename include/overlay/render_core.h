@@ -1,13 +1,15 @@
 #pragma once
 
 #include <overlay/scene.h>
-
-#include <slang-rhi.h>
-
+#include <overlay/surface_damage.h>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
+
+struct ID3D11Device;
+struct ID3D11RenderTargetView;
 
 namespace overlay {
 
@@ -24,15 +26,15 @@ public:
     RenderCore(const RenderCore&) = delete;
     RenderCore& operator=(const RenderCore&) = delete;
 
-    bool initialize(uint32_t width, uint32_t height, std::string* error = nullptr,
-                    rhi::Format target_format = rhi::Format::RGBA8Unorm);
+    bool initialize(uint32_t width, uint32_t height, std::string* error = nullptr);
     bool resize(uint32_t width, uint32_t height, std::string* error = nullptr);
-    void wait_idle();
     void release_native_color_target();
-    bool use_native_color_target(void* d3d12_resource, uint32_t width, uint32_t height,
+    bool use_native_color_target(ID3D11RenderTargetView* view, uint32_t width, uint32_t height,
                                 std::string* error = nullptr);
     bool copy_cef_shared_texture(ovl_id surface, void* shared_handle, uint32_t width,
-                                 uint32_t height, std::string* error = nullptr);
+                                 uint32_t height, std::string* error = nullptr,
+                                 std::span<const SurfaceDamageRect> dirty_rects = {});
+    void service_surface_frames();
     void release_surface(ovl_id surface);
     uint64_t request_surface_frame(ovl_id surface, uint32_t max_width, uint32_t max_height,
                                    std::string* error = nullptr);
@@ -41,15 +43,18 @@ public:
     bool has_pending_surface_frames() const;
     void cancel_surface_frame(uint64_t request);
     void collect_surface_frames();
+    // Applied once to the final premultiplied output, after all Views and overlays.
+    void set_global_opacity(float opacity);
+    float global_opacity() const;
+    bool last_frame_has_content() const;
     bool render(const SceneSnapshot& scene, ovl_id camera, ovl_id output = 0,
                 std::string* error = nullptr, ovl_id focused_view = 0);
     bool render(const SceneSnapshot& scene, ovl_id camera, std::string* error) {
         return render(scene, camera, 0, error);
     }
 
-    rhi::ITexture* color_target() const;
-    void* native_d3d12_device() const;
-    void* native_d3d12_queue() const;
+    ID3D11RenderTargetView* color_target() const;
+    ID3D11Device* native_device() const;
     uint32_t width() const;
     uint32_t height() const;
 

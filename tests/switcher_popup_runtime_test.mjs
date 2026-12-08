@@ -1,6 +1,7 @@
 // Opt-in real Win32 hook + CEF compositor regression. Uses an isolated data root.
 // node tests/switcher_popup_runtime_test.mjs build/overlay_host.exe
 import assert from 'node:assert/strict';
+import {installPageFixture, fixtureId, fixtureUrl} from './runtime_page_fixture.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {createConnection,createServer} from 'node:net';
 import {mkdtemp,writeFile} from 'node:fs/promises';
@@ -38,10 +39,11 @@ try {
  await eventually(()=>command('view-switcher.status'),'switcher registration');
  const ready=await eventually(async()=>{const s=await command('view-switcher.status');if(s.error)throw Error(s.error);return s.page&&!(await command('overlay.page.status',{page:s.page})).loading&&s;},'switcher document');
  const ui=await eventually(()=>connect('view_switcher/index.html'),'switcher CDP');connections.push(ui);
+ await installPageFixture(command, root);
  const inventory=await command('overlay.runtime.inventory');
- const sample=inventory.pages.find(p=>p.owner==='overlay_sample_plugin');assert(sample);
- const sampleView=inventory.views.find(v=>v.page===sample.id&&!v.automatic);assert(sampleView);
- await command('overlay.focus.set',{view:sampleView.id});
+ const fixture=inventory.pages.find(p=>p.owner===fixtureId);assert(fixture);
+ const fixtureView=inventory.views.find(v=>v.page===fixture.id&&!v.automatic);assert(fixtureView);
+ await command('overlay.focus.set',{view:fixtureView.id});
  // The first physical key sequence must work, with no prior synthetic host input.
  for(const alt of [164,165]) {
   await inject([[alt,false]]);
@@ -49,7 +51,7 @@ try {
   assert.equal((await command('view-switcher.status')).active,false,'Alt alone must not activate switcher');
   await inject([[83,false],[83,true]]);
   await eventually(async()=>{const v=(await command('overlay.runtime.inventory')).views.find(v=>v.id===ready.view);return v?.visible&&v.bound;},'Alt+S shows switcher');
-  assert.equal((await command('overlay.focus.get')).view,sampleView.id,'switcher must not take logical focus');
+  assert.equal((await command('overlay.focus.get')).view,fixtureView.id,'switcher must not take logical focus');
   assert.equal((await command('overlay.runtime.inventory')).views.find(v=>v.id===ready.view).interactive,false);
   await eventually(()=>ui.evaluate('document.querySelectorAll(".item").length>0'),'switcher items');
   await eventually(()=>ui.evaluate('[...document.querySelectorAll("canvas")].some(c=>c.width!==300)'), 'thumbnail readback');
@@ -73,52 +75,52 @@ try {
   await eventually(async()=>!(await command('overlay.runtime.inventory')).views.find(v=>v.id===ready.view).visible,'Alt up hides')
     .catch(async error=>{console.log(JSON.stringify({alt,switcher:await command('view-switcher.status'),input:await command('overlay.input.status'),focus:await command('overlay.focus.get')}));throw error;});
   assert.equal((await command('overlay.focus.get')).view,expected);
-  await command('overlay.focus.set',{view:sampleView.id});
+  await command('overlay.focus.set',{view:fixtureView.id});
  }
  console.log('PASS left/right Alt+S first press, topmost nonfocus switcher, thumbnail, S and Alt release commit');
- await command('overlay.view.update',{view:sampleView.id,visible:false});
+ await command('overlay.view.update',{view:fixtureView.id,visible:false});
  await command('overlay.focus.clear');
  await inject([[164,false],[83,false],[83,true]]);
  await eventually(()=>ui.evaluate('document.querySelectorAll(".item").length>0'),'hidden View inventory');
  for(let i=0;i<30;i++) {
-  if(await ui.evaluate(`Number(document.querySelector('.selected')?.dataset.view)===${sampleView.id}`)) break;
+  if(await ui.evaluate(`Number(document.querySelector('.selected')?.dataset.view)===${fixtureView.id}`)) break;
   await inject([[83,false],[83,true]]); await delay(30);
  }
- assert(await ui.evaluate(`Number(document.querySelector('.selected')?.dataset.view)===${sampleView.id}`));
+ assert(await ui.evaluate(`Number(document.querySelector('.selected')?.dataset.view)===${fixtureView.id}`));
  await inject([[164,true]]);
- await eventually(async()=> (await command('overlay.focus.get'))?.view===sampleView.id,'commit opens hidden View');
- assert((await command('overlay.runtime.inventory')).views.find(v=>v.id===sampleView.id).visible);
+ await eventually(async()=> (await command('overlay.focus.get'))?.view===fixtureView.id,'commit opens hidden View');
+ assert((await command('overlay.runtime.inventory')).views.find(v=>v.id===fixtureView.id).visible);
  console.log('PASS global Alt+S from outside focus reopens and focuses a hidden View');
  // Low render cap must not delay the command/input pump.
  await command('overlay.settings.update',{maxFrameRate:1});
  const began=Date.now();for(let i=0;i<8;i++)await command('overlay.focus.get');
  assert(Date.now()-began<700,'control requests must be independent of 1 FPS');
  await command('overlay.settings.update',{maxFrameRate:60});
- for(let i=0;i<24;i++){const r=await command('overlay.view.frame.request',{view:sampleView.id,maxWidth:80,maxHeight:40});await command('overlay.view.frame.cancel',{request:r.request});}
- const r=await command('overlay.view.frame.request',{view:sampleView.id,maxWidth:80,maxHeight:40});
+ for(let i=0;i<24;i++){const r=await command('overlay.view.frame.request',{view:fixtureView.id,maxWidth:80,maxHeight:40});await command('overlay.view.frame.cancel',{request:r.request});}
+ const r=await command('overlay.view.frame.request',{view:fixtureView.id,maxWidth:80,maxHeight:40});
  const frame=await eventually(async()=>{const f=await command('overlay.view.frame.poll',{request:r.request});return f.ready&&f;},'static readback after cancellations');assert(frame.width<=80&&frame.height<=40);
- for(let i=0;i<16;i++)await command('overlay.view.frame.request',{view:sampleView.id,maxWidth:80,maxHeight:40});
+ for(let i=0;i<16;i++)await command('overlay.view.frame.request',{view:fixtureView.id,maxWidth:80,maxHeight:40});
  await delay(5200); // Also expire completed requests that were never polled.
- const afterExpiry=await command('overlay.view.frame.request',{view:sampleView.id,maxWidth:80,maxHeight:40});
+ const afterExpiry=await command('overlay.view.frame.request',{view:fixtureView.id,maxWidth:80,maxHeight:40});
  await eventually(async()=> (await command('overlay.view.frame.poll',{request:afterExpiry.request})).ready,'abandoned readbacks reclaimed');
  console.log('PASS low-FPS command responsiveness, cancellation and abandoned-readback expiry');
  // This fixture tests a desktop View's own popup stacking. Keep the native
  // manager window from overlapping its click point or taking native focus.
  for(const window of await command('overlay.window.list'))await command('overlay.window.hide',{window:window.window});
- const sampleUi=await connect('/page.html');connections.push(sampleUi);
- await sampleUi.evaluate(`window.mouseTrace=[];for(const type of ['pointerdown','pointerup','click'])document.addEventListener(type,e=>window.mouseTrace.push({type,x:e.clientX,y:e.clientY,target:e.target.tagName}),true)`);
+ const fixtureUi=await connect(fixtureUrl);connections.push(fixtureUi);
+ await fixtureUi.evaluate(`window.mouseTrace=[];for(const type of ['pointerdown','pointerup','click'])document.addEventListener(type,e=>window.mouseTrace.push({type,x:e.clientX,y:e.clientY,target:e.target.tagName}),true)`);
  // Place the parent at a higher order than the old popup constant to reproduce occlusion.
- await command('overlay.view.update',{view:sampleView.id,topmost:true});
- let scene=await command('overlay.scene.query');const n=scene.nodes.find(n=>n.id===sampleView.node);
+ await command('overlay.view.update',{view:fixtureView.id,topmost:true});
+ let scene=await command('overlay.scene.query');const n=scene.nodes.find(n=>n.id===fixtureView.node);
  await command('overlay.scene.node.update',{id:n.id,matrix:n.matrix,order:20000});
  const desktop=scene.outputs.find(o=>o.kind==='desktop.overlay');
- const rect=await sampleUi.evaluate('(()=>{const s=document.querySelector("select");s.selectedIndex=0;const r=s.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,w:innerWidth,h:innerHeight}})()');
+ const rect=await fixtureUi.evaluate('(()=>{const s=document.querySelector("select");s.selectedIndex=0;const r=s.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,w:innerWidth,h:innerHeight}})()');
  const sx=desktop.width/2+n.matrix[12]-n.matrix[0]/2+rect.x*n.matrix[0]/rect.w;
  const sy=desktop.height/2-n.matrix[13]-n.matrix[5]/2+rect.y*n.matrix[5]/rect.h;
  for(let i=0;i<3;i++) {
   mouse(sx,sy,true);mouse(sx,sy,false);
   const popup=await eventually(async()=>{const s=await command('overlay.scene.query');const v=s.views.find(v=>v.visible&&s.surfaces.some(f=>f.id===v.surface&&f.source==='cef.popup'&&f.generation>0));return v&&{v,node:s.nodes.find(n=>n.id===v.node)};},'popup painted').catch(async error=>{
-   console.error('Menu diagnostics',JSON.stringify({iteration:i,sx,sy,rect,node:n,focus:await command('overlay.focus.get'),pick:await command('overlay.scene.pick',{camera:desktop.camera,x:sx,y:sy,width:desktop.width,height:desktop.height,output:desktop.id}),events:await sampleUi.evaluate('window.mouseTrace'),document:await sampleUi.evaluate('({visibility:document.visibilityState,active:document.activeElement?.outerHTML,focused:document.hasFocus()})'),popups:(await command('overlay.scene.query')).surfaces.filter(s=>s.source==='cef.popup')}));throw error;
+   console.error('Menu diagnostics',JSON.stringify({iteration:i,sx,sy,rect,node:n,focus:await command('overlay.focus.get'),pick:await command('overlay.scene.pick',{camera:desktop.camera,x:sx,y:sy,width:desktop.width,height:desktop.height,output:desktop.id}),events:await fixtureUi.evaluate('window.mouseTrace'),document:await fixtureUi.evaluate('({visibility:document.visibilityState,active:document.activeElement?.outerHTML,focused:document.hasFocus()})'),popups:(await command('overlay.scene.query')).surfaces.filter(s=>s.source==='cef.popup')}));throw error;
   });
   const p=popup.node.matrix;
   const px=desktop.width/2+n.matrix[12]+p[12]*n.matrix[0];
@@ -127,11 +129,11 @@ try {
   assert.equal(hit.view,popup.v.id,'popup must win picking above a topmost parent with order 20000');
   mouse(px,py,true);await delay(80);
   const menuFocus=await command('overlay.focus.get');
-  if(menuFocus?.view!==sampleView.id)console.error('Menu focus diagnostics',JSON.stringify({i,menuFocus,popup,px,py,scene:await command('overlay.scene.query'),events:await sampleUi.evaluate('window.mouseTrace')}));
-  assert.equal(menuFocus?.view,sampleView.id,'menu mousedown must retain parent focus');
+  if(menuFocus?.view!==fixtureView.id)console.error('Menu focus diagnostics',JSON.stringify({i,menuFocus,popup,px,py,scene:await command('overlay.scene.query'),events:await fixtureUi.evaluate('window.mouseTrace')}));
+  assert.equal(menuFocus?.view,fixtureView.id,'menu mousedown must retain parent focus');
   mouse(px,py,false);
-  await eventually(()=>sampleUi.evaluate('document.querySelector("select").selectedIndex===1'),'menu selection');
-  await sampleUi.evaluate('document.querySelector("select").selectedIndex=0');
+  await eventually(()=>fixtureUi.evaluate('document.querySelector("select").selectedIndex===1'),'menu selection');
+  await fixtureUi.evaluate('document.querySelector("select").selectedIndex=0');
  }
  console.log('PASS real mouse/Raw Input popup selection, parent focus retention, high-order topmost parent');
  // Synthetic about:blank native popup probe is opt-in; normal manager menus

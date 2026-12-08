@@ -1,6 +1,7 @@
 // Restart regression against the real host/CEF, using only an isolated profile.
 // node tests/view_persistence_runtime_test.mjs build/overlay_host.exe
 import assert from 'node:assert/strict';
+import {installPageFixture, fixtureId} from './runtime_page_fixture.mjs';
 import {spawn, execFileSync} from 'node:child_process';
 import {createConnection, createServer as netServer} from 'node:net';
 import {createServer} from 'node:http';
@@ -46,6 +47,8 @@ async function start(profile = '') {
   exited = new Promise(r => child.once('exit', r));
   child.stdout.resume(); child.stderr.on('data', b => stderr += b);
   await eventually(() => command('markdown-container.status'), 'plugins ready');
+  await eventually(async () => (await command('overlay.package.list'))
+    .filter(item => item.enabled && !item.shadowed).every(item => item.active), 'catalog restore');
 }
 async function stop(force = false) {
   if (!child || child.exitCode !== null) return;
@@ -54,16 +57,16 @@ async function stop(force = false) {
   await Promise.race([exited, delay(8000).then(() => { if (child.exitCode === null) throw Error('host failed to exit'); })]);
 }
 const inventory = () => command('overlay.runtime.inventory');
-const sample = async () => (await inventory()).views.find(v => v.owner === 'overlay_sample_plugin' && v.canTransform);
+const fixture = async () => (await inventory()).views.find(v => v.owner === fixtureId && v.canTransform);
 const markdown = () => eventually(async () => { const s = await command('markdown-container.status'); if (s.error) throw Error(s.error); return s.toolbarView && s; }, 'Markdown ready');
 const matrix = (w, h, x, y) => [w, 0, 0, 0, 0, h, 0, 0, 0, 0, 1, 0, x, y, 100, 1];
 const near = (actual, expected, label) => assert(actual.length === expected.length && actual.every((x, i) => Math.abs(x - expected[i]) < .001), label + ': ' + JSON.stringify(actual));
-const mdMatrix = matrix(790, 510, -380, -95), sampleMatrix = matrix(680, 430, 420, 205), tabMatrix = matrix(610, 390, 335, -290);
+const mdMatrix = matrix(790, 510, -380, -95), fixtureMatrix = matrix(680, 430, 420, 205), tabMatrix = matrix(610, 390, 335, -290);
 async function assertViews(hidden = false) {
   const state = await markdown();
-  const inv = await inventory(), md = inv.views.find(v => v.id === state.view), s = await sample();
+  const inv = await inventory(), md = inv.views.find(v => v.id === state.view), s = await fixture();
   const browser = inv.views.find(v => v.tab === tab);
-  near(md.transform, mdMatrix, 'Markdown transform'); near(s.transform, sampleMatrix, 'native transform'); near(browser.transform, tabMatrix, 'browser transform');
+  near(md.transform, mdMatrix, 'Markdown transform'); near(s.transform, fixtureMatrix, 'fixture plugin transform'); near(browser.transform, tabMatrix, 'browser transform');
   assert.equal(md.visible, !hidden); assert(Math.abs(md.opacity - .72) < .001); assert.equal(md.topmost, false);
   assert(Math.abs(s.opacity - .84) < .001); assert.equal(s.interactive, false);
   assert(Math.abs(browser.opacity - .91) < .001);
@@ -85,9 +88,10 @@ async function assertViews(hidden = false) {
 let tab;
 try {
   await start();
-  const initialSample = await eventually(sample, 'sample View');
-  await command('overlay.view.transform', {view: initialSample.id, matrix: sampleMatrix});
-  await command('overlay.view.update', {view: initialSample.id, opacity: .84, interactive: false});
+  await installPageFixture(command, root);
+  const initialFixture = await eventually(fixture, 'fixture View');
+  await command('overlay.view.transform', {view: initialFixture.id, matrix: fixtureMatrix});
+  await command('overlay.view.update', {view: initialFixture.id, opacity: .84, interactive: false});
   await command('markdown-container.show', {markdown: '# Main\n\n```mermaid\nflowchart LR\n A --> B\n```', autoScroll: false, scrollSpeed: 23});
   let md = await markdown();
   await command('markdown-container.tab.create', {tabId: 'notes', title: 'Notes', markdown: '# Notes\n\n$E=mc^2$', autoScroll: false});
@@ -117,11 +121,11 @@ try {
   assert.equal((await inventory()).views.find(v => v.id === md.view).topmost, false, 'show preserves other user settings');
   console.log('PASS forced termination: committed settings survive; hidden View stays hidden and can reopen');
   const saved = JSON.parse(await readFile(join(root, 'profiles/profile-default/views.json'), 'utf8'));
-  assert.deepEqual(Object.keys(saved.views).sort(), ['plugin:markdown-container:container', 'plugin:overlay_sample_plugin:main', `tab:${tab}`].sort());
+  assert.deepEqual(Object.keys(saved.views).sort(), ['plugin:markdown-container:container', `plugin:${fixtureId}:main`, `tab:${tab}`].sort());
   await command('overlay.profile.create', {id: 'other', name: 'Other'});
   await stop(); await start('other');
   assert.equal((await command('markdown-container.status')).page, 0);
-  assert.equal((await sample()).transform[12], 0);
+  assert.equal((await fixture()).transform[12], 0);
   console.log('PASS profile isolation and no persisted Switcher/View Edit/toolbar geometry');
   await stop(); await start(); await assertViews();
   await command('markdown-container.destroy');

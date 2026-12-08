@@ -13,13 +13,12 @@ function resources() {
   return context.window.OverlayManagerResources;
 }
 
-test('desktop bounds has two paired sliders, clamps crossing, and commits separately', () => {
+test('desktop bounds has paired sliders and drafts changes until the header saves', () => {
   const context = {window: {OverlayManagerResources: {}, OverlayManagerHotkeys: {}}, React: {createElement: h}};
   vm.runInNewContext(script('manager_views.js'), context);
   let settings = {desktopViewBounds: [.1, .2, .9, .8]};
-  const commits = [];
   const controller = {panel: 'settings', settings, profiles: {profiles: []}, profileForm: {},
-    setSettings: next => { settings = next; }, saveDesktopBounds: b => commits.push(b)};
+    setSettings: next => { settings = next; }};
   const app = context.window.OverlayManagerViews.AppView({controller});
   const pageNode = app.children.find(v => v.type?.name === 'SettingsPage');
   const page = pageNode.type(pageNode.props);
@@ -30,22 +29,114 @@ test('desktop bounds has two paired sliders, clamps crossing, and commits separa
   assert.equal(sliders.length, 4);
   sliders[0].props.onChange({target: {value: 99}});
   assert.equal(settings.desktopViewBounds[0], .89);
-  assert.equal(commits.length, 0);
-  sliders[3].props.onPointerUp({currentTarget: {value: 65}});
-  assert.equal(commits[0][3], .65);
+  assert(sliders.every(v => !v.props.onPointerUp && !v.props.onKeyUp && !v.props.onBlur));
+  sliders[3].props.onChange({target: {value: 65}});
+  assert.equal(settings.desktopViewBounds[3], .65);
   all(bounds).find(v => v.props?.id === 'desktop-bounds-reset').props.onClick();
-  assert.equal(JSON.stringify(commits.at(-1)), '[0,0,1,1]');
+  assert.equal(JSON.stringify(settings.desktopViewBounds), '[0,0,1,1]');
+});
+
+test('Settings has one header save for opacity and other fields; reset only edits the draft', () => {
+  const context = {window: {OverlayManagerResources: {}, OverlayManagerHotkeys: {}}, React: {createElement: h}};
+  vm.runInNewContext(script('manager_views.js'), context);
+  const commits = [];
+  const controller = {panel: 'settings', settings: {}, profiles: {profiles: []}, profileForm: {},
+    setSettings: next => { controller.settings = next; }, saveSettings: () => commits.push({...controller.settings})};
+  const all = node => [node, ...node.children.flatMap(v => typeof v === 'object' ? all(v) : [])];
+  const render = () => {
+    const app = context.window.OverlayManagerViews.AppView({controller});
+    const page = app.children.find(v => v.type?.name === 'SettingsPage');
+    return all(page.type(page.props));
+  };
+  const control = id => render().find(v => v.props.id === id);
+  assert.equal(render().filter(v => v.type === 'button' && v.props.onClick === controller.saveSettings).length, 1);
+  const header = render().find(v => v.type === 'header');
+  assert(all(header).some(v => v.props.id === 'settings-save'));
+  assert(!control('global-opacity-save'));
+  assert.equal(control('global-opacity').props.value, 100);
+  control('global-opacity').props.onChange({target: {value: '45'}});
+  assert.equal(controller.settings.globalOpacity, .45);
+  assert.equal(commits.length, 0);
+  control('max-frame-rate').props.onChange({target: {value: '90'}});
+  assert.equal(control('shared-keyboard-input').props.checked, false);
+  control('shared-keyboard-input').props.onChange({target: {checked: true}});
+  assert.equal(control('shared-keyboard-input').props.checked, true);
+  assert.equal(control('shared-mouse-input').props.checked, false);
+  control('shared-mouse-input').props.onChange({target: {checked: true}});
+  assert.equal(control('shared-keyboard-input').props.checked, true);
+  control('shared-keyboard-input').props.onChange({target: {checked: false}});
+  assert.equal(control('shared-mouse-input').props.checked, true);
+  assert.equal(commits.length, 0);
+  control('settings-save').props.onClick();
+  assert.deepEqual(commits, [{globalOpacity: .45, maxFrameRate: '90', sharedInput: false, sharedMouseInput: true}]);
+  control('global-opacity').props.onChange({target: {value: '0'}});
+  assert.equal(control('global-opacity').props.value, 0);
+  control('settings-save').props.onClick();
+  assert.equal(commits.at(-1).globalOpacity, 0);
+  control('global-opacity-reset').props.onClick();
+  assert.equal(commits.length, 2);
+  assert.equal(controller.settings.globalOpacity, 1);
+  controller.settingsSaving = true;
+  assert.equal(control('settings-save').props.disabled, true);
+  controller.error = 'save failed';
+  assert(all(render().find(v => v.type === 'header')).some(v => v.props.role === 'alert' && v.children.includes('save failed')));
+});
+
+test('one settings request includes bounds, opacity and general fields; failure retains the draft', async () => {
+  const states = []; let index = 0;
+  const context = {window: {}, React: {
+    useState: initial => {
+      const slot = index++;
+      if (!(slot in states)) states[slot] = initial;
+      return [states[slot], value => { states[slot] = typeof value === 'function' ? value(states[slot]) : value; }];
+    }, useCallback: fn => fn, useMemo: fn => fn(), useEffect: () => {}
+  }};
+  vm.runInNewContext(script('manager_controller.js'), context);
+  const calls = []; let fail = false;
+  const api = {updateSettings: async value => {
+    calls.push(JSON.parse(JSON.stringify(value)));
+    if (fail) throw Error('settings write failed');
+    return value;
+  }};
+  const render = () => { index = 0; return context.window.OverlayManagerController.useManagerController(api); };
+  let controller = render();
+  controller.setSettings({...controller.settings, globalOpacity: 0, maxFrameRate: '90',
+    desktopViewBounds: [.1, .2, .9, .8], excludeFromCapture: true, sharedInput: false, sharedMouseInput: true, tabIdleMinutes: '45'});
+  controller = render();
+  await controller.saveSettings();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].globalOpacity, 0);
+  assert.equal(calls[0].maxFrameRate, 90);
+  assert.equal(calls[0].tabIdleMinutes, 45);
+  assert.equal(calls[0].excludeFromCapture, true);
+  assert.equal(calls[0].sharedInput, false);
+  assert.equal(calls[0].sharedMouseInput, true);
+  assert.deepEqual(calls[0].desktopViewBounds, [.1, .2, .9, .8]);
+  fail = true;
+  controller = render();
+  controller.setSettings({...controller.settings, globalOpacity: .6, sharedInput: true, sharedMouseInput: false});
+  await render().saveSettings();
+  controller = render();
+  assert.equal(controller.settings.globalOpacity, .6);
+  assert.equal(controller.settings.sharedInput, true);
+  assert.equal(controller.settings.sharedMouseInput, false);
+  assert.equal(controller.settingsSaving, false);
+  assert.equal(controller.error, 'settings write failed');
+  controller.setSettings({...controller.settings, globalOpacity: 2});
+  await render().saveSettings();
+  assert.equal(calls.length, 2);
+  assert.match(render().error, /opacity/);
 });
 
 test('Runtime groups multiple live Pages under one owner and retains zero-Page services', () => {
   const controller = {panel: 'runtime', error: '', inventory: {
     pages: [
-      {id: 11, owner: 'sample', category: 'plugin', runtime: 'running', url: 'ovl-plugin://sample/a', viewIds: [31], presentation: {}},
-      {id: 12, owner: 'sample', category: 'plugin', runtime: 'running', url: 'ovl-plugin://sample/b', viewIds: [], presentation: {}},
+      {id: 11, owner: 'fixture-plugin', category: 'plugin', runtime: 'running', url: 'ovl-plugin://fixture-plugin/a', viewIds: [31], presentation: {}},
+      {id: 12, owner: 'fixture-plugin', category: 'plugin', runtime: 'running', url: 'ovl-plugin://fixture-plugin/b', viewIds: [], presentation: {}},
       {id: 13, owner: '', category: 'independent', runtime: 'running', url: 'about:blank', viewIds: [], presentation: {}, canClose: true}
     ],
     views: [], runtimes: [
-      {id: 'sample', kind: 'native-plugin', state: 'running', pages: [11, 12], views: [31]},
+      {id: 'fixture-plugin', kind: 'native-plugin', state: 'running', pages: [11, 12], views: [31]},
       {id: 4, name: 'worker', kind: 'local-process', state: 'running', pages: [], views: []}
     ]
   }};
@@ -78,12 +169,12 @@ test('Scene offers only supported actions, including restoring a hidden plugin V
   const calls = [];
   const controller = {
     panel: 'scene', error: '', inventory: {
-      pages: [{id: 7, owner: 'sample', category: 'plugin', url: 'ovl-plugin://sample/page'}],
+      pages: [{id: 7, owner: 'fixture-plugin', category: 'plugin', url: 'ovl-plugin://fixture-plugin/page'}],
       views: [
-        {id: 102, page: 7, owner: 'sample', category: 'plugin', surface: 1, node: 2,
+        {id: 102, page: 7, owner: 'fixture-plugin', category: 'plugin', surface: 1, node: 2,
           outputKind: '', visible: false, automatic: false, opacity: 1, interactive: true,
           canHide: true, canTransform: true, canSetOpacity: true, transform: [10,0,0,0,0,20,0,0,0,0,1,0,0,0,0,1]},
-        {id: 103, page: 7, owner: 'sample', category: 'plugin', surface: 1, node: 3,
+        {id: 103, page: 7, owner: 'fixture-plugin', category: 'plugin', surface: 1, node: 3,
           outputKind: 'desktop.overlay', visible: true, automatic: true, opacity: 1, interactive: true,
           canHide: false, canTransform: false, canSetOpacity: true, transform: []}
       ]

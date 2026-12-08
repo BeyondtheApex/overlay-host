@@ -4,7 +4,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#include <d3d12.h>
+#include <d3d11_4.h>
 #include <dcomp.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -14,17 +14,6 @@
 namespace overlay::platform {
 using Microsoft::WRL::ComPtr;
 
-struct DirectCompositionOutput::Impl {
-    HWND hwnd = nullptr;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    ComPtr<IDXGISwapChain3> swapchain;
-    ComPtr<IDCompositionDevice> composition_device;
-    ComPtr<IDCompositionTarget> target;
-    ComPtr<IDCompositionVisual> visual;
-    bool capture_protected = false;
-};
-
 namespace {
 
 void set_error(std::string* error, const char* message, HRESULT result = S_OK) {
@@ -33,7 +22,21 @@ void set_error(std::string* error, const char* message, HRESULT result = S_OK) {
     if (FAILED(result)) *error += " (HRESULT " + std::to_string(static_cast<unsigned long>(result)) + ")";
 }
 
+
 }
+
+struct DirectCompositionOutput::Impl {
+    HWND hwnd = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    ComPtr<IDXGISwapChain3> swapchain;
+    ComPtr<IDCompositionDevice> composition_device;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> visual;
+    ComPtr<ID3D11RenderTargetView> back_buffer;
+    bool capture_protected = false;
+    bool presented{};
+};
 
 DirectCompositionOutput::DirectCompositionOutput() : impl_(std::make_unique<Impl>()) {}
 DirectCompositionOutput::~DirectCompositionOutput() = default;
@@ -50,15 +53,14 @@ bool DirectCompositionOutput::initialize(void* hwnd, RenderCore& renderer, uint3
         set_error(error, "invalid DirectComposition output parameters");
         return false;
     }
-    auto* d3d_device = static_cast<ID3D12Device*>(renderer.native_d3d12_device());
-    auto* command_queue = static_cast<ID3D12CommandQueue*>(renderer.native_d3d12_queue());
-    if (!d3d_device || !command_queue) {
-        set_error(error, "RenderCore did not expose its D3D12 device and graphics queue");
+    auto* device = renderer.native_device();
+    if (!device) {
+        set_error(error, "renderer has no D3D11 device");
         return false;
     }
     impl_->hwnd = static_cast<HWND>(hwnd);
 
-    ComPtr<IDXGIFactory2> factory;
+    ComPtr<IDXGIFactory4> factory;
     HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
     if (FAILED(hr)) { set_error(error, "failed to create DXGI factory", hr); return false; }
 
@@ -74,7 +76,7 @@ bool DirectCompositionOutput::initialize(void* hwnd, RenderCore& renderer, uint3
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
     desc.Flags = capture_protected ? DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY : 0;
     ComPtr<IDXGISwapChain1> swapchain;
-    hr = factory->CreateSwapChainForComposition(command_queue, &desc, nullptr, &swapchain);
+    hr = factory->CreateSwapChainForComposition(device, &desc, nullptr, &swapchain);
     if (FAILED(hr)) { set_error(error, "failed to create premultiplied-alpha composition swapchain", hr); return false; }
     hr = swapchain.As(&impl_->swapchain);
     if (FAILED(hr)) { set_error(error, "composition swapchain does not support IDXGISwapChain3", hr); return false; }
@@ -106,9 +108,8 @@ bool DirectCompositionOutput::resize(RenderCore& renderer, uint32_t width, uint3
     }
     if (width == impl_->width && height == impl_->height) return true;
     renderer.release_native_color_target();
-    // RHI texture release queues a deferred deletion. Drain it before DXGI
-    // checks that every reference to the old swapchain buffers is gone.
-    renderer.wait_idle();
+    impl_->presented = false;
+    impl_->back_buffer.Reset();
     const UINT flags = impl_->capture_protected ? DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY : 0;
     HRESULT hr = impl_->swapchain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
     if (FAILED(hr)) { set_error(error, "failed to resize composition swapchain", hr); return false; }
@@ -125,7 +126,8 @@ bool DirectCompositionOutput::set_capture_protection(RenderCore& renderer, bool 
     }
     if (impl_->capture_protected == enabled) return true;
     renderer.release_native_color_target();
-    renderer.wait_idle();
+    impl_->presented = false;
+    impl_->back_buffer.Reset();
     const UINT flags = enabled ? DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY : 0;
     const HRESULT hr = impl_->swapchain->ResizeBuffers(0, impl_->width, impl_->height,
                                                         DXGI_FORMAT_UNKNOWN, flags);
@@ -137,6 +139,8 @@ bool DirectCompositionOutput::set_capture_protection(RenderCore& renderer, bool 
     return true;
 }
 
+bool DirectCompositionOutput::needs_present() const { return !impl_->presented; }
+
 bool DirectCompositionOutput::capture_protected() const {
     return impl_ && impl_->capture_protected;
 }
@@ -146,16 +150,21 @@ bool DirectCompositionOutput::begin_frame(RenderCore& renderer, std::string* err
         set_error(error, "DirectComposition output is not initialized");
         return false;
     }
-    const UINT index = impl_->swapchain->GetCurrentBackBufferIndex();
-    ComPtr<ID3D12Resource> resource;
-    HRESULT hr = impl_->swapchain->GetBuffer(index, IID_PPV_ARGS(&resource));
-    if (FAILED(hr)) { set_error(error, "failed to acquire composition back buffer", hr); return false; }
-    return renderer.use_native_color_target(resource.Get(), impl_->width, impl_->height, error);
+    if (!impl_->back_buffer) {
+        // D3D11 flip-model chains expose the current writable buffer as buffer zero.
+        ComPtr<ID3D11Texture2D> texture;
+        HRESULT hr = impl_->swapchain->GetBuffer(0, IID_PPV_ARGS(&texture));
+        if (SUCCEEDED(hr))
+            hr = renderer.native_device()->CreateRenderTargetView(texture.Get(), nullptr, &impl_->back_buffer);
+        if (FAILED(hr)) { set_error(error, "failed to acquire composition back buffer", hr); return false; }
+    }
+    return renderer.use_native_color_target(impl_->back_buffer.Get(), impl_->width, impl_->height, error);
 }
 
 bool DirectCompositionOutput::present(std::string* error) {
     if (!impl_->swapchain) return false;
     const HRESULT hr = impl_->swapchain->Present(1, 0);
+    impl_->presented = SUCCEEDED(hr);
     if (FAILED(hr)) { set_error(error, "DirectComposition present failed", hr); return false; }
     return true;
 }
@@ -170,6 +179,7 @@ bool DirectCompositionOutput::initialize(void*, RenderCore&, uint32_t, uint32_t,
 bool DirectCompositionOutput::initialize(void*, RenderCore&, uint32_t, uint32_t, std::string*) { return false; }
 bool DirectCompositionOutput::resize(RenderCore&, uint32_t, uint32_t, std::string*) { return false; }
 bool DirectCompositionOutput::set_capture_protection(RenderCore&, bool, std::string*) { return false; }
+bool DirectCompositionOutput::needs_present() const { return false; }
 bool DirectCompositionOutput::capture_protected() const { return false; }
 bool DirectCompositionOutput::begin_frame(RenderCore&, std::string*) { return false; }
 bool DirectCompositionOutput::present(std::string*) { return false; }

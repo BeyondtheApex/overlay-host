@@ -29,7 +29,9 @@ public:
 
     void install();
     void set_enabled(bool enabled);
-    void raw_mouse_button(uint32_t flags, int screen_x, int screen_y);
+    void set_shared_mouse(bool enabled);
+    bool shared_mouse() const { return shared_mouse_; }
+    void raw_mouse(const platform::InputEvent& event);
 
 private:
     struct PointerCapture {
@@ -50,6 +52,10 @@ private:
     bool view_has_frame(ovl_id view) const;
     std::optional<ovl_id> page_for_view_locked(ovl_id view) const;
     void mouse(uint32_t message, uintptr_t wparam, intptr_t lparam);
+    void raw_mouse_button(uint32_t flags, int screen_x, int screen_y);
+    void mouse_at(uint32_t message, uintptr_t wparam, int screen_x, int screen_y, uint64_t timestamp = 0);
+    void leave_hover();
+    void reset_pointer();
 
     ControlPlane& control_plane_;
     CefRuntime& cef_;
@@ -68,7 +74,11 @@ private:
     std::unordered_map<ovl_id, ovl_id>& surface_pages_;
     std::unordered_map<ovl_id, PopupSurface>& popup_surfaces_;
     PointerCapture capture_{};
+    PointerCapture last_click_{};
+    uint64_t last_click_time_{};
+    ovl_id hovered_page_{};
     bool enabled_{true};
+    bool shared_mouse_{};
 };
 
 } // namespace overlay

@@ -104,6 +104,9 @@ struct Output {
     uint32_t height{};
     bool transparent{true};
     OutputClip clip;
+    // Last pixel and layout updates affecting this output.
+    uint64_t surface_revision{};
+    uint64_t layout_revision{1};
 };
 
 struct SceneSnapshot {
@@ -159,6 +162,7 @@ public:
                        float near_plane, float far_plane);
     bool bind_output_camera(ovl_id output, ovl_id camera);
     bool resize_output(ovl_id output, uint32_t width, uint32_t height);
+    bool has_output(ovl_id id) const;
     bool set_output_clip(ovl_id output, OutputClip clip);
     bool output_contains(ovl_id output, float x, float y) const;
     bool bind_view_output(ovl_id view, ovl_id output);
@@ -173,6 +177,9 @@ public:
     std::string to_json() const;
 
 private:
+    ovl_id visible_output(const View& view) const;
+    void invalidate_view(const View& view);
+    void invalidate_node(ovl_id node);
     mutable std::shared_mutex mutex_;
     uint64_t generation_{1};
     uint64_t surface_generation_{1};

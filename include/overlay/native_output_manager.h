@@ -41,7 +41,7 @@ public:
 
     void register_commands();
     void collect_closed();
-    void render(const SceneSnapshot& snapshot);
+    bool render(const SceneSnapshot& snapshot);
     bool set_capture_protection(bool enabled, std::string* error = nullptr);
     bool output_visible(ovl_id output) const;
     // Resolve the native window under a screen point and convert to client pixels.
@@ -50,6 +50,9 @@ public:
 private:
     struct NativeOutput {
         ovl_id output{};
+        uint64_t presented_surface_revision{};
+        uint64_t presented_layout_revision{};
+        float presented_opacity{1};
         ovl_id camera_node{};
         ovl_id camera{};
         uint32_t width{};

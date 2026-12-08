@@ -2,6 +2,7 @@
 // user instance. All browser content/data is synthetic and uses a unique root.
 // Run: node tests/profile_runtime_test.mjs build/overlay_host.exe
 import assert from 'node:assert/strict';
+import {installPageFixture, fixtureId} from './runtime_page_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {mkdtemp, readFile, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -205,11 +206,12 @@ try {
   await eventually(async () => !(await tabState(tab.tab)).pinned, 'unpin browser tab from Scene UI');
   await command('overlay.tab.pin', {tab: tab.tab, pinned: true});
   assert.deepEqual((await tabState(tab.tab)).transform, savedTransform);
+  await installPageFixture(command, root);
   const pluginPages = await command('overlay.plugin.pages.list');
   const browserPages = new Set((await command('overlay.workspace.list')).flatMap(w => w.tabs).map(t => t.page));
   assert(!pluginPages.some(item => browserPages.has(item.page)), 'browser tabs must not appear as plugin pages');
-  const pluginPage = pluginPages.find(item => item.owner === 'overlay_sample_plugin');
-  assert(pluginPage, 'sample plugin Page is required for scene regression');
+  const pluginPage = pluginPages.find(item => item.owner === fixtureId);
+  assert(pluginPage, 'fixture plugin Page is required for scene regression');
   const pluginTransform = pluginPage.transform.slice();
   pluginTransform[12] = -333; pluginTransform[13] = 145;
   await command('overlay.plugin.page.view.update', {page: pluginPage.page, matrix: pluginTransform, visible: true});

@@ -2,6 +2,7 @@
 // node tests/view_editor_runtime_test.mjs build/overlay_host.exe
 // Set OVERLAY_TEST_PHYSICAL_SHORTCUT=1 to open using real Ctrl+Shift+R.
 import assert from 'node:assert/strict';
+import {installPageFixture, fixtureId} from './runtime_page_fixture.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {createConnection,createServer} from 'node:net';
 import {mkdtemp,writeFile} from 'node:fs/promises';
@@ -38,9 +39,10 @@ const child=spawn(resolve(process.argv[2]||'build/overlay_host.exe'),['--data-di
 let stderr='';child.stdout.resume();child.stderr.on('data',b=>stderr+=b);const exited=new Promise(r=>child.once('exit',r));const connections=[];
 try {
  await eventually(()=>command('view-editor.status'),'editor registration');
+ await installPageFixture(command, root);
  const inventory=await command('overlay.runtime.inventory');
- const sample=inventory.pages.find(p=>p.owner==='overlay_sample_plugin');
- const target=inventory.views.find(v=>v.page===sample.id&&!v.automatic);
+ const fixture=inventory.pages.find(p=>p.owner===fixtureId);
+ const target=inventory.views.find(v=>v.page===fixture.id&&!v.automatic);
  await eventually(async()=> (await command('overlay.hotkey.list')).bindings.some(b=>b.id==='view-editor.open'&&b.effective),'editor default ready');
  await command('overlay.input.shared.set',false);
  await command('overlay.focus.set',{view:target.id});
@@ -89,7 +91,7 @@ try {
  assert.equal(await ui.evaluate('window.commits'),2);
  const applied=await ui.evaluate(`overlay.host.call('view-editor.apply',{view:${target.id},opacity:.55,zoomLevel:2})`);
  assert(Math.abs(applied.opacity-.55)<1e-5);assert.equal(applied.zoomLevel,2);
- assert.equal((await command('overlay.page.status',{page:sample.id})).zoomLevel,2);
+ assert.equal((await command('overlay.page.status',{page:fixture.id})).zoomLevel,2);
  assert.equal((await command('view-editor.status')).target,target.id);
  // A fully transparent target must leave its editing controls usable.
  await ui.evaluate(`overlay.host.call('view-editor.apply',{view:${target.id},opacity:0})`);

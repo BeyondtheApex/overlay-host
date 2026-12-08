@@ -136,6 +136,7 @@ int overlay_main() {
     }
     clipboard_history.register_commands(control_plane.commands());
     overlay::RenderCore renderer;
+    renderer.set_global_opacity(runtime_settings.snapshot().global_opacity);
 #if defined(_WIN32)
     const auto desktop = virtual_desktop_bounds();
 #else
@@ -215,7 +216,7 @@ int overlay_main() {
         window.destroy();
         return 4;
     }
-    if (!renderer.initialize(scene_width, scene_height, &error, rhi::Format::BGRA8Unorm)) {
+    if (!renderer.initialize(scene_width, scene_height, &error)) {
         std::cerr << "3D renderer initialization failed: " << error << "\n";
         return 7;
     }
@@ -272,13 +273,16 @@ int overlay_main() {
         control_plane, cef, input_coordinator, renderer, dom_regions, dom_regions_mutex,
         page_views, view_pages, surface_pages, page_sizes, popup_surfaces, ime_ranges_mutex, ime_ranges,
         capture_protected);
-    overlay::register_settings_commands(control_plane, runtime_settings, cef, window, output, renderer, native_output_manager);
     native_output_manager.register_commands();
 
     overlay::DesktopInputBridge desktop_input(
         control_plane, cef, input_coordinator, window, camera_id, desktop_output_id, desktop.x, desktop.y,
         scene_width, scene_height, dom_regions, dom_regions_mutex, page_sizes, view_pages, surface_pages, popup_surfaces);
     desktop_input.install();
+    desktop_input.set_shared_mouse(runtime_settings.snapshot().shared_mouse_input);
+    input_coordinator.set_shared_input(runtime_settings.snapshot().shared_input);
+    overlay::register_settings_commands(control_plane, runtime_settings, cef, window, output, renderer,
+        native_output_manager, desktop_input, input_coordinator);
 
     bool desktop_enabled = true;
     overlay::register_input_commands(control_plane, cef, input_coordinator, desktop_input, window, keyboard_capture, desktop_enabled, native_output_manager);
@@ -290,7 +294,7 @@ int overlay_main() {
     overlay::HostLoop{control_plane, window, clipboard_history, runtime_settings, plugin_pages,
         native_output_manager, keyboard_capture, input_coordinator, desktop_input, cef,
         browser_workspaces, renderer, output, view_frames, desktop_enabled, catalog,
-        camera_id, desktop_output_id, page_surfaces, surface_pages, {}, 0, {}, {}, false}.run();
+        desktop_output_id, page_surfaces, surface_pages, {}, 0, {}, {}, false}.run();
     control_plane.set_main_thread_wake({});
 
 #else

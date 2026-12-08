@@ -60,6 +60,28 @@ export async function mountStartup(root,call,report){
   },report);
 }
 
+export async function mountAskSettings(root,call,report){
+  const policy=await call('acp.ask.settings.get');
+  root.replaceChildren(el('h3','Ask 会话管理'),hint('Ask 与普通会话分开保存和分页展示。归档保留历史，可恢复；删除只清理本地记录与附件缓存，不删除 Agent 自己保存的远端历史。运行中、待确认及当前选中的会话不会自动整理。'));
+  const enabled=input('','checkbox');enabled.checked=policy.enabled;field(root,'定期整理 Ask 会话',enabled);
+  const controls={};
+  for(const [key,label,description,max] of [
+    ['archiveAfterDays','闲置多少天后归档','0 表示不按时间归档。',3650],
+    ['maxActive','最多保留多少个活跃 Ask','超出后归档较早的空闲会话；0 表示不按数量归档。',100000],
+    ['deleteAfterDays','归档多少天后永久删除','默认 0，不自动删除；修改为正数后会永久清理到期的本地历史。',3650],
+    ['maxArchived','最多保留多少个 Ask 归档','默认 0，不限制；设为正数后会永久删除超出的旧归档。',1000000],
+    ['intervalMinutes','检查间隔（分钟）','每批最多处理 50 个，会分批完成，不阻塞整个会话列表。',10080],
+  ]){const control=input(policy[key],'number');control.min=key==='intervalMinutes'?1:0;control.max=max;control.step=1;controls[key]=field(root,label,control,description);}
+  const actions=el('div',undefined,'actions');root.append(actions);
+  action(actions,'保存 Ask 管理设置',async()=>{
+    for(const control of Object.values(controls))if(!control.reportValidity())return;
+    await call('acp.ask.settings.set',{enabled:enabled.checked,...Object.fromEntries(Object.entries(controls).map(([key,control])=>[key,Number(control.value)]))});report('Ask 管理设置已保存。');
+  },report);
+  action(actions,'按已保存规则立即整理',async()=>{
+    const result=await call('acp.ask.cleanup');report(`本批归档 ${result.archived} 个，删除 ${result.deleted} 个，保护 ${result.skipped} 个。${result.hasMore?'仍有会话待整理，可再次点击继续。':''}`);
+  },report,'quiet');
+}
+
 export class SettingsPanel {
   constructor(call,onError){
     this.call=call;this.onError=onError;this.dialog=document.getElementById('drawer');this.root=document.getElementById('drawer-content');this.status=document.getElementById('drawer-status');this.tab='session';this.state={};this.token=0;
@@ -71,12 +93,12 @@ export class SettingsPanel {
   async open(tab='session'){
     closeChoice();
     this.tab=tab;this.token++;this.detail=null;clearTimeout(this.detailTimer);this.status.textContent='';this.signature='';this.root.replaceChildren();
-    document.getElementById('tabs').hidden=!['session','startup','capabilities'].includes(tab);
+    document.getElementById('tabs').hidden=!['session','startup','ask','capabilities'].includes(tab);
     document.getElementById('drawer-title').textContent=({remote:'Agent 历史',details:'工具详情',resource:'添加资源链接',providers:'Agent 供应商配置'})[tab] || 'ACP 设置';
     for(const button of document.querySelectorAll('[data-tab]'))button.classList.toggle('selected',button.dataset.tab===tab);
     if(!this.dialog.open)this.dialog.showModal();
     const token=this.token;
-    try{if(tab==='startup'){const container=el('div');this.root.append(container);await mountStartup(container,this.call,text=>{if(token===this.token)this.report(text);});}else if(tab==='remote')await this.remote();else this.render(true);}catch(error){if(token===this.token)this.report(error.message);}
+    try{if(tab==='startup'){const container=el('div');this.root.append(container);await mountStartup(container,this.call,text=>{if(token===this.token)this.report(text);});}else if(tab==='ask'){const container=el('div');this.root.append(container);await mountAskSettings(container,this.call,text=>{if(token===this.token)this.report(text);});}else if(tab==='remote')await this.remote();else this.render(true);}catch(error){if(token===this.token)this.report(error.message);}
   }
   update(state){this.state=state;if(this.dialog.open && ['session','capabilities'].includes(this.tab))this.render();}
   render(force=false){
@@ -124,6 +146,7 @@ export class SettingsPanel {
   renderSessionForm(s){
     const form=el('section',undefined,'section');this.root.append(form);form.append(el('h3','会话与工作目录'));
     const title=field(form,'会话名称',input(s.title)),cwd=field(form,'主工作目录',input(s.cwd),'已建立的 Agent 会话不能更换主目录；如需更换，请新建会话。');cwd.disabled=Boolean(s.agentSessionId);cwd.dataset.cwd='';
+    const kind=field(form,'会话分类',select([{value:'chat',name:'普通会话'},{value:'ask',name:'Ask 问答'}],s.kind ?? 'chat'));kind.disabled=Boolean(s.archivedAt);
     const roots=field(form,'附加目录（每行一个绝对路径）',area((s.additionalDirectories ?? []).join('\n')),'连接后按 Agent 的 additionalDirectories 能力检查。保存目录或工具选择后，下次连接会重新加载会话。');
     roots.disabled=Boolean(s.agent && !available(s.agent.agentCapabilities?.sessionCapabilities?.additionalDirectories));roots.dataset.roots='';
     let chosen=new Set(s.tools ?? []);const tools=el('section');form.append(tools);tools.append(el('h3','Overlay 工具'));
@@ -135,7 +158,7 @@ export class SettingsPanel {
       search.oninput=()=>{for(const [row,text] of rows)row.hidden=!text.includes(search.value.toLowerCase());};tools.querySelector('.tool-picker')?.remove();tools.querySelector('input')?.remove();tools.append(search,picker);
     },this.report,'quiet');
     const actions=el('div',undefined,'actions');form.append(actions);
-    action(actions,'保存会话设置',async()=>{await this.call('acp.session.configure',{sessionId:s.id,title:title.value.trim() || '新会话',cwd:cwd.value.trim(),additionalDirectories:roots.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),tools:[...chosen]});this.report('会话设置已保存。');},this.report);
+    action(actions,'保存会话设置',async()=>{await this.call('acp.session.configure',{sessionId:s.id,kind:kind.value,title:title.value.trim() || '新会话',cwd:cwd.value.trim(),additionalDirectories:roots.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),tools:[...chosen]});this.report('会话设置已保存。');},this.report);
     const lifecycle=el('div',undefined,'actions');this.root.append(lifecycle);
     action(lifecycle,'断开连接',()=>this.call('acp.session.disconnect',{sessionId:s.id}),this.report,'quiet');
     const fork=action(lifecycle,'分支会话',()=>this.call('acp.session.fork',{sessionId:s.id}),this.report,'quiet');fork.dataset.fork='';fork.disabled=!available(s.agent?.agentCapabilities?.sessionCapabilities?.fork);

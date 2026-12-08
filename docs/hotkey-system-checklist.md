@@ -2,6 +2,13 @@
 
 日期：2026-10-01。
 
+## 2026-10-06 Alt 快捷键与系统菜单
+
+- 原生窗口将 `WM_SYSCHAR` 接入与 `WM_CHAR` 相同的快捷键字符抑制／CEF 路径，避免已消费的 Alt 组合继续落入默认菜单助记符处理；CEF 保留系统键标志，Alt+Space 与 Alt+F4 保留窗口系统行为。
+- 全局 Alt 组合成功捕获主键时，发送带私有标记的未分配虚拟键 `0xE8` 按下／松开，取消 Windows 的裸 Alt 菜单激活状态。原始 Alt 按键仍正常放行；重复按下不重复发送，队列拒绝或 Ctrl+Alt／AltGr 不发送。钩子、Raw Input 队列和原生窗口均过滤该私有事件，不投递给命令、输入法或页面。
+- `overlay_keyboard_menu_tests` 使用独立前台窗口记录 `SC_KEYMENU`／`WM_SYSCHAR`：修复前捕获 Alt+S 后仍出现一次菜单请求；修复后左右 Alt+S 均为零，单按 Alt、未绑定组合和队列拒绝仍保留系统路径。测试会短暂取得焦点，因此仅在 `OVERLAY_TEST_REAL_HOST` 下注册 CTest，也可直接运行 `build/overlay_keyboard_menu_tests.exe`。
+- 已验证的是实际 Win32 菜单／字符消息行为；没有录音确认用户偶发提示音的全部来源。已有 `overlay_keyboard_capture_tests` 继续验证 Alt+Tab、捕获配对、焦点切换，并检查私有事件不进入 Raw Input 队列。
+
 ## 2026-10-02 输入与切换器修复
 
 - 默认交互为 Alt+S 显示顶部缩略图条，保持 Alt 连续按 S 顺序切换，最后一个 Alt 松开提交并隐藏；单按 Alt 不显示，Alt+Tab 留给系统。隐藏的可操作 View 可以重新显示并聚焦。切换器使用 topmost、最高 order、interactive=false，不取得逻辑或 Win32 焦点。

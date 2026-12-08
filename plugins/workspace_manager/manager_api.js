@@ -52,7 +52,7 @@
           packages: Array.isArray(installed) ? installed : (installed && installed.packages) || [],
           scripts: scripts || [],
           nativePlugins: (status && status.plugins) || [],
-          settings: settings || {maxFrameRate: 60, excludeFromCapture: false}
+          settings: settings || {maxFrameRate: 60, globalOpacity: 1, excludeFromCapture: false, sharedInput: false, sharedMouseInput: false}
         };
       },
       selectTab(workspace, tab) { return call('overlay.tab.select', {workspace, tab, ...browserSize()}); },

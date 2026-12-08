@@ -1,0 +1,7 @@
+{
+  "id": "system",
+  "version": "0.1.0",
+  "kind": "native",
+  "entry": "system.dll",
+  "backgroundService": true
+}

@@ -29,7 +29,6 @@ struct HostLoop {
     ViewFrames& view_frames;
     bool& desktop_enabled;
     HostCatalog& catalog;
-    ovl_id camera_id;
     ovl_id desktop_output_id;
     const std::unordered_map<ovl_id, ovl_id>& page_surfaces;
     const std::unordered_map<ovl_id, ovl_id>& surface_pages;

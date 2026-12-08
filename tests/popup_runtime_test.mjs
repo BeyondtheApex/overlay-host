@@ -1,6 +1,7 @@
 // Opt-in real CEF popup regression. Uses a fresh profile and requires free ports.
 // node tests/popup_runtime_test.mjs build/overlay_host.exe
 import assert from 'node:assert/strict';
+import {installPageFixture, fixtureId, fixtureUrl} from './runtime_page_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {execFileSync} from 'node:child_process';
 import {createServer} from 'node:net';
@@ -32,8 +33,9 @@ try {
  await eventually(async()=> (await command('overlay.plugin.pages.list')).some(p=>p.owner==='fyde_rhythm'&&p.runtime==='running'));
  await eventually(async()=>{
    const owners=new Set((await command('overlay.runtime.inventory')).pages.map(page=>page.owner));
-   return ['workspace-manager','overlay_sample_plugin','fyde_rhythm'].every(owner=>owners.has(owner));
+   return ['workspace-manager','fyde_rhythm'].every(owner=>owners.has(owner));
  });
+ await installPageFixture(command, root);
  const baseline=await command('overlay.runtime.inventory');
  const baselineScene=await command('overlay.scene.query');
   const created=await command('overlay.page.create',{url:'about:blank#resize-test',width:180,height:90});
@@ -93,8 +95,8 @@ try {
    return !current.pages.some(page=>page.id===reopened.id)&&
      current.runtimes.find(item=>item.id==='fyde_rhythm')?.pages.length===1;
  });
- const sample=await connect('/page.html');connections.push(sample);
- for(const [page,selector] of [[sample,'select']]) {
+ const fixture=await connect(fixtureUrl);connections.push(fixture);
+ for(const [page,selector] of [[fixture,'select']]) {
   console.log('Testing',selector);
   const point=await page.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   for(let i=0;i<12;i++) {
@@ -123,17 +125,17 @@ u.SendMessageW(w,0x201,1,x|(y<<16));u.SendMessageW(w,0x202,0,x|(y<<16))
   await page.call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',windowsVirtualKeyCode:27});
  }
  assert(!stderr.includes('CEF surface import failed'),stderr);
- const samplePageId=baseline.pages.find(page=>page.owner==='overlay_sample_plugin')?.id;
- const sampleSurface=baseline.views.find(view=>view.page===samplePageId)?.surface;
- assert(samplePageId&&sampleSurface);
- sample.close();
- await command('overlay.plugin.stop',{id:'overlay_sample_plugin'});
+ const fixturePageId=baseline.pages.find(page=>page.owner===fixtureId)?.id;
+ const fixtureSurface=baseline.views.find(view=>view.page===fixturePageId)?.surface;
+ assert(fixturePageId&&fixtureSurface);
+ fixture.close();
+ await command('overlay.package.stop',{id:fixtureId});
  await eventually(async()=>{
    const current=await command('overlay.runtime.inventory');
    const scene=await command('overlay.scene.query');
-   return !current.runtimes.some(item=>item.id==='overlay_sample_plugin')&&
-     !current.pages.some(page=>page.id===samplePageId)&&
-     !scene.surfaces.some(surface=>surface.id===sampleSurface||surface.source==='cef.popup');
+   return !current.runtimes.some(item=>item.id===fixtureId && item.state==='running')&&
+     !current.pages.some(page=>page.id===fixturePageId)&&
+     !scene.surfaces.some(surface=>surface.id===fixtureSurface||surface.source==='cef.popup');
  });
  console.log('PASS: settings and plugin cleanup, multi-Page runtime, 12 popup paint cycles');
 } finally {

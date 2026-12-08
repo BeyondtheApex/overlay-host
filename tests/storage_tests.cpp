@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <thread>
 #include <nlohmann/json.hpp>
 
@@ -250,8 +251,13 @@ int main() {
         overlay::RuntimeSettings settings;
         settings.set_path(path);
         assert(settings.load(&error) && settings.snapshot().max_frame_rate == 120);
+        assert(settings.snapshot().global_opacity == 1.0f);
+        assert(!settings.snapshot().shared_input && !settings.snapshot().shared_mouse_input);
         auto configured = settings.snapshot();
         configured.clipboard_retention_days = 14;
+        configured.global_opacity = .45f;
+        configured.shared_input = true;
+        configured.shared_mouse_input = true;
         assert(configured.desktop_view_bounds == overlay::OutputClip{});
         configured.desktop_view_bounds.bounds = {.1f, .2f, .9f, .8f};
         assert(settings.update(configured, &error));
@@ -259,6 +265,67 @@ int main() {
         restored.set_path(path);
         assert(restored.load(&error) && restored.snapshot().clipboard_retention_days == 14);
         assert(restored.snapshot().desktop_view_bounds == configured.desktop_view_bounds);
+        assert(restored.snapshot().global_opacity == .45f);
+        assert(restored.snapshot().shared_input && restored.snapshot().shared_mouse_input);
+        const auto persisted = read(path);
+        for (const bool keyboard : {false, true}) for (const bool mouse : {false, true}) {
+            auto changed = configured;
+            changed.shared_input = keyboard;
+            changed.shared_mouse_input = mouse;
+            assert(restored.update(changed, &error));
+            overlay::RuntimeSettings restarted;
+            restarted.set_path(path);
+            assert(restarted.load(&error));
+            assert(restarted.snapshot().shared_input == keyboard && restarted.snapshot().shared_mouse_input == mouse);
+        }
+        for (float invalid : {-0.1f, 1.1f, std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::quiet_NaN()}) {
+            auto rejected = configured;
+            rejected.global_opacity = invalid;
+            assert(!restored.update(rejected, &error));
+            assert(restored.snapshot().global_opacity == .45f && read(path) == persisted);
+        }
+        for (float opacity : {0.0f, 1.0f}) {
+            auto boundary = configured;
+            boundary.global_opacity = opacity;
+            assert(restored.update(boundary, &error));
+            assert(restored.load(&error) && restored.snapshot().global_opacity == opacity);
+        }
+        assert(restored.update(configured, &error));
+        std::filesystem::create_directory(root / "settings.json.tmp");
+        auto unsaved = configured;
+        unsaved.global_opacity = .2f;
+        unsaved.shared_input = false;
+        unsaved.shared_mouse_input = false;
+        assert(!restored.update(unsaved, &error));
+        assert(restored.snapshot().global_opacity == .45f && read(path) == persisted);
+        assert(restored.snapshot().shared_input && restored.snapshot().shared_mouse_input);
+        std::filesystem::remove(root / "settings.json.tmp");
+        for (const json invalid : {json(-.1), json(1.1), json("0.5"), json(nullptr), json(true)}) {
+            auto corrupted = persisted;
+            corrupted["globalOpacity"] = invalid;
+            write(path, corrupted);
+            assert(!restored.load(&error));
+            assert(restored.snapshot().global_opacity == .45f);
+        }
+        write(path, {{"version", 2}, {"maxFrameRate", 120}});
+        assert(restored.load(&error) && restored.snapshot().global_opacity == 1.0f);
+        assert(!restored.snapshot().shared_input && !restored.snapshot().shared_mouse_input);
+        write(path, persisted);
+        assert(restored.load(&error));
+        auto combined = persisted;
+        combined.erase("sharedMouseInput");
+        write(path, combined);
+        assert(restored.load(&error) && restored.snapshot().shared_input && restored.snapshot().shared_mouse_input);
+        for (const char* field : {"sharedInput", "sharedMouseInput"})
+            for (const json invalid : {json(1), json("true"), json(nullptr)}) {
+                auto corrupted = persisted;
+                corrupted[field] = invalid;
+                write(path, corrupted);
+                assert(!restored.load(&error) && restored.snapshot().shared_input && restored.snapshot().shared_mouse_input);
+            }
+        write(path, persisted);
+        assert(restored.load(&error));
         auto invalid_bounds = configured;
         invalid_bounds.desktop_view_bounds.bounds[0] = 1;
         assert(!restored.update(invalid_bounds, &error));

@@ -185,14 +185,14 @@ void PageBackend::bind() {
                         const auto found = popup_surfaces.find(static_cast<ovl_id>(frame.browser_id));
                         if (found != popup_surfaces.end()) target_surface = found->second.surface;
                     }
-                    if (!target_surface || frame.width == 0 || frame.height == 0) return;
+                    if (!target_surface || frame.width == 0 || frame.height == 0) return false;
                     std::string frame_error;
                     if (!renderer.copy_cef_shared_texture(target_surface, frame.shared_texture_handle,
-                                                          frame.width, frame.height, &frame_error)) {
+                                                          frame.width, frame.height, &frame_error, frame.dirty_rects)) {
                         std::cerr << "CEF surface import failed (page " << frame.browser_id << ", element " << frame.element_type << "): " << frame_error << "\n";
-                        return;
+                        return false;
                     }
-                    control_plane.scene().update_surface(target_surface, frame.width, frame.height, frame.sequence);
+                    return control_plane.scene().update_surface(target_surface, frame.width, frame.height, frame.sequence);
                 },
                 [this](int64_t page, const std::string& payload) {
                     try {

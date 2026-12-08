@@ -180,11 +180,14 @@ ControlPlane::ControlPlane()
             return CommandResult{OVL_OK, result.dump(), {}};
         }, 0);
     commands_.register_command(
-        {"overlay.buffer.release", "Release a shared binary buffer", 0, {}, {}, {}, {},
-            R"({"additionalProperties":false,"properties":{"id":{"type":"integer","description":"Identifier of the shared buffer to address."}},"required":["id"],"type":"object"})"},
+        {"overlay.buffer.release", "Release shared binary buffers", 0, {}, {}, {}, {},
+            R"({"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"One shared buffer to release."},"ids":{"type":"array","maxItems":64,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Shared buffers to release together; an empty list is allowed."},"ignoreMissing":{"type":"boolean","description":"Treat already-released buffers as success; defaults to false."}},"oneOf":[{"required":["id"]},{"required":["ids"]}],"additionalProperties":false})"},
         [this, invalid](const std::string& arguments) {
+            const auto value=json::parse(arguments);
+            const auto ids=value.contains("id")?std::vector<uint64_t>{value.at("id").get<uint64_t>()}:value.at("ids").get<std::vector<uint64_t>>();
             std::string error;
-            if (!shared_buffers_.release(json::parse(arguments).at("id").get<uint64_t>(), &error)) return invalid(error);
+            for(const auto id:ids)
+                if(!shared_buffers_.release(id,&error)&&!value.value("ignoreMissing",false))return invalid(error);
             return CommandResult{OVL_OK, "{}", {}};
         }, 0);
     commands_.register_command(

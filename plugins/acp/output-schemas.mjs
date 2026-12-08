@@ -17,8 +17,12 @@ const turn=object({
 },['id','status','startedAt']);
 const nullableTurn={anyOf:[turn,{type:'null'}],description:'Most recent turn, or null if the session has never been prompted.'};
 const session=object({id,title:f('string','Display title.'),createdAt:f('number','Creation timestamp in Unix milliseconds.'),
+  kind:f('string','chat or ask collection.',{enum:['chat','ask']}),updatedAt:f('number','Last activity in Unix milliseconds.'),archivedAt:f(['number','null'],'Local archive timestamp, or null.'),
   cwd:f('string','Agent working directory.'),additionalDirectories:array(f('string','Absolute additional root.'),'Additional session roots.'),connection:f('string','Agent connection state.'),tools,status:f('string','Local session lifecycle state.'),turn:nullableTurn,
-  messageCount:f('integer','Number of saved messages.',{minimum:0})});
+  messageCount:f(['integer','null'],'Number of saved messages; null for legacy history not yet opened.',{minimum:0})});
+const collection=object({kind:f('string','Selected chat or ask collection.'),archived:f('boolean','Whether this page lists archives.'),limit:f('integer','Page size.'),
+  nextCursor:f(['string','null'],'Cursor for the next page, or null.'),revision:f('integer','Local summary revision used to refresh a visible page.'),
+  counts:object({chat:f('integer','Active normal sessions.'),ask:f('integer','Active Ask sessions.'),archived:f('integer','Local archived sessions.')})});
 const permission=object({id:f('string','Permission request UUID used by acp.permission.respond.'),sessionId:id,
   params:f('object','Agent-defined ACP permission request, including the offered options; extension fields are retained.',{additionalProperties:true})});
 const message=object({id:f('string','Stable message UUID.'),role:f('string','Message role: user, assistant, thought, tool or system.'),
@@ -31,7 +35,7 @@ export const config=object({command:f('string','Agent executable or ACP adapter.
   port:f('integer','Overlay control-server port; defaults to 43127 when absent.'),
   requestTimeoutMs:f('integer','ACP request timeout in milliseconds.'),turnTimeoutMs:f('integer','Complete turn timeout in milliseconds.')
 },['command','args','cwd','env','width','height','requestTimeoutMs','turnTimeoutMs']);
-export const state=object({page,view,visible,current,error:f('string','Latest local UI or persistence error; empty means none.'),
+export const state=object({page,view,visible,current,collection,error:f('string','Latest local UI or persistence error; empty means none.'),
   session:f(['object','null'],'Current session settings and Agent-advertised capability/configuration metadata; no history.',{additionalProperties:true}),clientCapabilities:f('object','Capabilities implemented and advertised by this ACP client.',{additionalProperties:true}),sessions:array(session,'Local session summaries without full message history.'),permissions:array(permission,'Pending Agent permission requests.')});
 export const created=object({sessionId:id,current,tools});
 export const selected=object({sessionId:current});

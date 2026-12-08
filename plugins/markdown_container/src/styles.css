@@ -7,6 +7,9 @@ body { overflow: hidden; background: #11161c; }
 .markdown { max-width: 100%; padding: 20px 24px 28px; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }
+.markdown-block + .markdown-block { margin-top: 24px; padding-top: 16px; border-top: 1px solid #364250; }
+.markdown-block > :first-child { margin-top: 0; }
+.markdown-block > :last-child { margin-bottom: 0; }
 h1, h2, h3, h4 { line-height: 1.25; margin: 1.2em 0 .5em; color: #f7fafc; }
 p, ul, ol, blockquote, pre, table { margin: .8em 0; }
 a { color: #7ec8ff; }
